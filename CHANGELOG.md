@@ -6,10 +6,13 @@
 
 ### Added
 
+- 项目说明书 1.4：统一主进程请求管线与语境就绪语义，新增对话会话与追问历史、独立审核窗口、L2 1.5 秒超时、结果面板握手超时释放、页面正文抓取时序、语境预算贪心分配与 70/30 截断、启用写入目标集合、截图 `imageRevision` / `ocrRevision` 并发控制、草稿修订查找、失败重试状态、错误码分层、IPC sender 白名单与窗口重载同步；拆分 `core` / `contracts` / `main` / `preload` / `renderer` 边界，补齐动作映射、验收项与阶段映射。第二轮收口补充审核字段规则与确认时去重复验、`drafts.jsonl` latest-wins 与 `draft:purge`、`sinkTargets` 与 `sink-retry.json` 损坏重建、结果视图准备态与 `AiDeltaPayload.progress`、结果面板重载握手、截图承载层 owner 规则、发送方矩阵修正与阶段映射更新。第三轮复核补齐 `app:getRuntimeConfig` / `app:runtimeConfigChanged`（`RuntimeConfigView`）、统一 `ai:cancel` 与重载中断的 `interrupted = true` 语义及重试/跳过自动草稿规则，并补充 `ResultContextView.preparationReason = 'contextL2'`。
+- 架构决策记录 0001 与规格决策记录 0002：记录模块化单体、主进程单一权威、独立审核窗口、停用写入目标与截图 OCR 会话作用域。
+- 项目说明书 1.3：统一 Obsidian frontmatter、截图 OCR 与失败语义、截图生命周期、长文预算、密钥末四位、多显示器截图、语境 L2 默认开启与设置开关、界面语言、当前模型档案、解释当前页面、重试与路由、引擎持久化、审核字段、写入顺序与崩溃恢复、隐私数据流、来源定位与里程碑拆分；补齐 IPC、响应类型、数据模型、错误码与验收项，并收口结果面板就绪/关闭/重试、截图完成时序与主进程合成、多覆盖层发送边界与截图失败分流、语境层更新、JSONL 真相源失败隔离与重放门禁、Obsidian 未托管文件保护、审核窗口加载与修订来源、`knowledge:approve` 状态校验、`knowledge:stopRetry`、草稿时间戳、搜索会话恢复、发送窗口边界与验收阶段映射。
 - 项目说明书 1.2：补充 Windows CI artifact 真机验收流程、M1-W 基础验证节点、发布门禁与公开仓库历史策略。
 - 开源仓库基础文档：README、贡献指南、安全策略、变更记录与 MIT 许可证。
 
 ### Changed
 
 - Windows 真机验收改为固定目录与 Actions artifact 流程，降低重复拉取仓库带来的操作成本。
-- 公开仓库采用首次公开快照提交策略，私有阶段保留完整开发历史。
+- 仓库从初始提交起按公开开源项目维护，所有提交遵循 Conventional Commits 与脱敏规范。

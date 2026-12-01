@@ -6,7 +6,7 @@ This repository is in the pre-implementation stage. [PROJECT-SPEC.md](PROJECT-SP
 
 ## Status
 
-- Specification baseline: 1.2
+- Specification baseline: 1.4
 - Phase: M0 has not started
 - Platforms: macOS 14+ (Apple Silicon), Windows 10 22H2+ / Windows 11 (x64)
 - License: MIT
@@ -15,8 +15,8 @@ This repository is in the pre-implementation stage. [PROJECT-SPEC.md](PROJECT-SP
 
 - macOS is used for development, unit tests, integration tests, end-to-end tests, and platform smoke testing.
 - Windows uses the `glossae-win-x64-<version>-<sha7>` GitHub Actions artifact for real-device acceptance. Source debugging checks out the same Git SHA.
-- Basic Windows smoke testing (M1-W) starts after M1. Full Windows acceptance is completed before the M5 release.
-- Engineering commands will be added to this file and [CONTRIBUTING.md](CONTRIBUTING.md) when M0 starts.
+- Basic Windows smoke testing (M1-W) starts after M1b. Full Windows acceptance is completed before the M5 release.
+- Installation, screenshots, quick start, and engineering commands will be added to this file and [CONTRIBUTING.md](CONTRIBUTING.md) when M0 starts.
 
 ## Documents
 
@@ -25,6 +25,8 @@ This repository is in the pre-implementation stage. [PROJECT-SPEC.md](PROJECT-SP
 - [Security policy](SECURITY.md)
 - [Changelog](CHANGELOG.md)
 - [Windows verification records](docs/verification/windows/README.md)
+- [Architecture decision: maintainable modular monolith](docs/decisions/0001-maintainable-architecture.md)
+- [Specification decision: 1.4 conflict resolutions](docs/decisions/0002-specification-resolutions.md)
 
 ## License
 

@@ -8,6 +8,7 @@
 - 提交信息使用 Conventional Commits，例如 `feat(selection): add toolbar placement`。
 - 每个 PR 说明变更目的、影响范围、测试命令、验证结果与已知限制。
 - 涉及产品行为、IPC、设置 schema、数据模型或验收标准的变更，同步更新 `PROJECT-SPEC.md`。
+- 涉及架构边界、IPC 权限、请求/截图/草稿状态机或写入目标的变更，在 `docs/decisions/` 新增或更新 ADR，并链接到 `PROJECT-SPEC.md` 对应章节。
 - 每个 PR 保持单一意图，功能、重构、格式化与生成物分开提交。
 
 ## 验证要求
