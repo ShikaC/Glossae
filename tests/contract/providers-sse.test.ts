@@ -1,0 +1,233 @@
+import http from 'node:http'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { ModelProfile } from '@core/routing/index'
+import { AnthropicMessagesProvider } from '@main/providers/anthropic'
+import { OpenAiCompatibleProvider } from '@main/providers/openai'
+
+/**
+ * OpenAI 兼容与 Anthropic Messages 协议 SSE 固定样本契约测试（使用本地 HTTP 服务器，无外部联网）。
+ */
+
+const servers: http.Server[] = []
+
+async function startLocalServer(
+  handler: (req: http.IncomingMessage, res: http.ServerResponse, body: string) => void,
+): Promise<string> {
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (chunk) => {
+      body += String(chunk)
+    })
+    req.on('end', () => {
+      handler(req, res, body)
+    })
+  })
+  servers.push(server)
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const address = server.address()
+  if (!address || typeof address === 'string') {
+    throw new Error('Failed to bind local test HTTP server')
+  }
+  return `http://127.0.0.1:${address.port}`
+}
+
+afterEach(async () => {
+  while (servers.length > 0) {
+    const srv = servers.pop()
+    if (srv) {
+      await new Promise<void>((resolve) => srv.close(() => resolve()))
+    }
+  }
+})
+
+describe('OpenAI 兼容协议契约测试', () => {
+  it('正确解析跨 chunk 半行缓冲、注释行、reasoning_content 与 content 流', async () => {
+    const baseUrl = await startLocalServer((req, res) => {
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ data: [{ id: 'gpt-4o-mini' }] }))
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      // 刻意拆分跨 chunk 的半行与 SSE 注释行
+      res.write(': keep-alive\n\n')
+      res.write('data: {"choices":[{"delta":{"reasoning_content":"思考中"}}]}\n\n')
+      res.write('data: {"choices":[{"delta":{"con')
+      res.write('tent":"{\\"coreMeaning\\":\\"释义\\"}"}}]}\n\n')
+      res.write('data: [DONE]\n\n')
+      res.end()
+    })
+
+    const profile: ModelProfile = {
+      id: 'openai-1',
+      name: 'Local OpenAI',
+      protocol: 'openai',
+      baseUrl: `${baseUrl}/v1`,
+      model: 'gpt-4o-mini',
+      apiKeyRef: 'ref-1',
+      contextWindow: 8192,
+      maxOutputTokens: 2048,
+      vision: false,
+      temperature: 0.7,
+      jsonMode: true,
+    }
+
+    const provider = new OpenAiCompatibleProvider({
+      getApiKey: () => 'sk-local-test',
+    })
+
+    const testRes = await provider.test(profile)
+    expect(testRes.ok).toBe(true)
+    expect(testRes.models).toEqual(['gpt-4o-mini'])
+
+    const deltas: Array<{ type: string; text?: string }> = []
+    for await (const delta of provider.stream(
+      {
+        profile,
+        system: 'sys',
+        messages: [{ role: 'user', content: 'hi' }],
+        maxOutputTokens: 256,
+        temperature: 0.5,
+        jsonMode: true,
+      },
+      new AbortController().signal,
+    )) {
+      deltas.push(delta)
+    }
+
+    expect(deltas).toEqual([
+      { type: 'reasoning', text: '思考中' },
+      { type: 'text', text: '{"coreMeaning":"释义"}' },
+      { type: 'done' },
+    ])
+  })
+
+  it('服务端 400 拒绝 response_format 时自动关闭 jsonMode 重试一次；429 遵守 Retry-After 重试', async () => {
+    let callCount = 0
+    const receivedBodies: Array<Record<string, unknown>> = []
+
+    const baseUrl = await startLocalServer((_req, res, body) => {
+      callCount += 1
+      receivedBodies.push(JSON.parse(body) as Record<string, unknown>)
+
+      if (callCount === 1) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'response_format json_object unsupported' } }))
+        return
+      }
+      if (callCount === 2) {
+        res.writeHead(429, { 'Retry-After': '0' })
+        res.end('rate limited')
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n')
+      res.write('data: [DONE]\n\n')
+      res.end()
+    })
+
+    const profile: ModelProfile = {
+      id: 'openai-2',
+      name: 'Retry OpenAI',
+      protocol: 'openai',
+      baseUrl: `${baseUrl}/v1`,
+      model: 'custom-model',
+      apiKeyRef: 'ref-2',
+      contextWindow: 8192,
+      maxOutputTokens: 2048,
+      vision: false,
+      temperature: 0.7,
+      jsonMode: true,
+    }
+
+    const provider = new OpenAiCompatibleProvider({
+      getApiKey: () => 'sk-local',
+      httpOptions: { baseBackoffMs: 5 },
+    })
+
+    let text = ''
+    for await (const delta of provider.stream(
+      {
+        profile,
+        system: 'sys',
+        messages: [{ role: 'user', content: 'hi' }],
+        maxOutputTokens: 256,
+        temperature: 0.5,
+        jsonMode: true,
+      },
+      new AbortController().signal,
+    )) {
+      if (delta.type === 'text') text += delta.text
+    }
+
+    expect(text).toBe('ok')
+    expect(callCount).toBe(3)
+    expect(receivedBodies[0]?.response_format).toEqual({ type: 'json_object' })
+    expect(receivedBodies[1]?.response_format).toBeUndefined()
+  })
+})
+
+describe('Anthropic Messages 协议契约测试', () => {
+  it('按 /v1/messages 传递 system 与 max_tokens，解析 thinking_delta 与 text_delta', async () => {
+    let capturedBody: Record<string, unknown> | null = null
+    let capturedKey = ''
+
+    const baseUrl = await startLocalServer((req, res, body) => {
+      capturedKey = String(req.headers['x-api-key'] ?? '')
+      capturedBody = JSON.parse(body) as Record<string, unknown>
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write(
+        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"分析上下文"}}\n\n',
+      )
+      res.write(
+        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\\"coreMeaning\\":\\"含义\\"}"}}\n\n',
+      )
+      res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n')
+      res.end()
+    })
+
+    const profile: ModelProfile = {
+      id: 'anth-1',
+      name: 'Local Claude',
+      protocol: 'anthropic',
+      baseUrl,
+      model: 'claude-3-7-sonnet',
+      apiKeyRef: 'ref-a',
+      contextWindow: 16384,
+      maxOutputTokens: 2048,
+      vision: true,
+      temperature: 0.5,
+      jsonMode: true,
+    }
+
+    const provider = new AnthropicMessagesProvider({
+      getApiKey: () => 'sk-ant-local',
+    })
+
+    const deltas: Array<{ type: string; text?: string }> = []
+    for await (const delta of provider.stream(
+      {
+        profile,
+        system: 'system-prompt',
+        messages: [{ role: 'user', content: 'explain muse' }],
+        maxOutputTokens: 1024,
+        temperature: 0.5,
+        jsonMode: true,
+      },
+      new AbortController().signal,
+    )) {
+      deltas.push(delta)
+    }
+
+    expect(capturedKey).toBe('sk-ant-local')
+    expect(capturedBody).not.toBeNull()
+    expect(capturedBody!['system']).toBe('system-prompt')
+    expect(capturedBody!['max_tokens']).toBe(1024)
+    expect(capturedBody!['response_format']).toBeUndefined()
+    expect(deltas).toEqual([
+      { type: 'reasoning', text: '分析上下文' },
+      { type: 'text', text: '{"coreMeaning":"含义"}' },
+      { type: 'done' },
+    ])
+  })
+})
