@@ -7,7 +7,7 @@ Glossae is a desktop reading assistant for macOS and Windows. Select text in any
 ## Status
 
 - Specification baseline: 1.4
-- Current milestone: M0 skeleton completed (next: M1a selection-to-answer pipeline)
+- Current milestone: M1a selection-to-answer pipeline completed (next: M1b search window baseline)
 - Platforms: macOS 14+ (Apple Silicon), Windows 10 22H2+ / Windows 11 (x64)
 - License: MIT
 

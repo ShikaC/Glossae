@@ -7,7 +7,7 @@ Glossae 是一款面向 macOS 与 Windows 的桌面阅读助手。用户在任�
 ## 当前状态
 
 - 文档基线：1.4
-- 当前里程碑：M0 骨架已完成（下一阶段：M1a 划词主链路）
+- 当前里程碑：M1a 划词主链路已完成（下一阶段：M1b 搜索窗口基础）
 - 平台：macOS 14+（Apple Silicon）、Windows 10 22H2+ / Windows 11（x64）
 - 许可证：MIT
 
