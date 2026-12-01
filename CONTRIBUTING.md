@@ -1,6 +1,19 @@
 # 贡献指南
 
-感谢参与 Glossae。当前仓库处于实现前阶段，提交前请先阅读 [项目说明书](PROJECT-SPEC.md)。
+感谢参与 Glossae。提交前请先阅读 [项目说明书](PROJECT-SPEC.md) 与 [行为准则](CODE_OF_CONDUCT.md)。
+
+## 本地开发与验证命令
+
+环境要求：Node.js 24+、pnpm 12.23.0。
+
+```bash
+pnpm install
+pnpm lint
+pnpm format:check
+pnpm typecheck
+pnpm test
+pnpm build
+```
 
 ## 工作方式
 
