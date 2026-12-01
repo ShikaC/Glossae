@@ -1,0 +1,237 @@
+import { createAppError, GlossaeError } from '@contracts/errors'
+import type {
+  ProviderDelta,
+  ProviderPort,
+  ProviderRequest,
+  ProviderTestResult,
+} from '@core/ports/index'
+import type { ModelProfile } from '@core/routing/index'
+import {
+  DEFAULT_HTTP_OPTIONS,
+  fetchWithRetryAndTimeout,
+  mapHttpStatusToGlossaeError,
+  stripTrailingSlashes,
+  type ProviderHttpOptions,
+} from './http'
+import { FirstTokenTimeoutError, parseSseStream } from './sse'
+
+/**
+ * OpenAI 兼容协议适配器：
+ * - POST {baseUrl}/chat/completions，stream: true
+ * - 可选 response_format: { type: "json_object" }；若服务端以 400 拒绝 response_format，自动关闭 jsonMode 重试一次
+ * - 支持思考型模型 delta.reasoning_content / delta.reasoning
+ * 严格遵循 PROJECT-SPEC.md 8.8。
+ */
+
+export interface OpenAiProviderConfig {
+  getApiKey: (profileId: string) => string | null
+  httpOptions?: ProviderHttpOptions
+}
+
+interface OpenAiChatChunk {
+  choices?: Array<{
+    delta?: {
+      content?: string | null
+      reasoning_content?: string | null
+      reasoning?: string | null
+    }
+    finish_reason?: string | null
+  }>
+}
+
+function buildOpenAiMessages(request: ProviderRequest): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [{ role: 'system', content: request.system }]
+
+  request.messages.forEach((msg, idx) => {
+    const isFirstUserWithImage = idx === 0 && msg.role === 'user' && Boolean(request.imageDataUrl)
+    if (isFirstUserWithImage && request.imageDataUrl) {
+      out.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: msg.content },
+          { type: 'image_url', image_url: { url: request.imageDataUrl } },
+        ],
+      })
+    } else {
+      out.push({ role: msg.role, content: msg.content })
+    }
+  })
+
+  return out
+}
+
+function isResponseFormatRejected(status: number, bodyText: string): boolean {
+  if (status !== 400) return false
+  const lower = bodyText.toLowerCase()
+  return lower.includes('response_format') || lower.includes('json_object')
+}
+
+export class OpenAiCompatibleProvider implements ProviderPort {
+  private readonly getApiKey: (profileId: string) => string | null
+  private readonly httpOptions?: ProviderHttpOptions
+
+  constructor(config: OpenAiProviderConfig) {
+    this.getApiKey = config.getApiKey
+    this.httpOptions = config.httpOptions
+  }
+
+  async *stream(request: ProviderRequest, signal: AbortSignal): AsyncIterable<ProviderDelta> {
+    const apiKey = this.requireApiKey(request.profile)
+    const url = `${stripTrailingSlashes(request.profile.baseUrl)}/chat/completions`
+    const firstTokenTimeoutMs =
+      this.httpOptions?.firstTokenTimeoutMs ?? DEFAULT_HTTP_OPTIONS.firstTokenTimeoutMs
+
+    let useJsonMode = request.jsonMode
+    let retriedWithoutJsonMode = false
+
+    while (true) {
+      const body: Record<string, unknown> = {
+        model: request.profile.model,
+        stream: true,
+        temperature: request.temperature,
+        max_tokens: request.maxOutputTokens,
+        messages: buildOpenAiMessages(request),
+      }
+      if (useJsonMode) {
+        body.response_format = { type: 'json_object' }
+      }
+
+      const { response, clearTotalTimeout, controller } = await fetchWithRetryAndTimeout({
+        url,
+        init: {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify(body),
+        },
+        signal,
+        options: this.httpOptions,
+      })
+
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '')
+        clearTotalTimeout()
+
+        // 8.8 规则：服务端以 400 拒绝 response_format 时，关闭 jsonMode 自动重试一次（不计入网络重试）
+        if (
+          useJsonMode &&
+          !retriedWithoutJsonMode &&
+          isResponseFormatRejected(response.status, errText)
+        ) {
+          useJsonMode = false
+          retriedWithoutJsonMode = true
+          continue
+        }
+
+        throw mapHttpStatusToGlossaeError(response.status, errText)
+      }
+
+      if (!response.body) {
+        clearTotalTimeout()
+        throw new GlossaeError('E_PROVIDER_BAD_REQUEST', '模型服务未返回流式响应体')
+      }
+
+      try {
+        for await (const sse of parseSseStream(response.body, {
+          signal: controller.signal,
+          firstChunkTimeoutMs: firstTokenTimeoutMs,
+        })) {
+          if (sse.data === '[DONE]') {
+            yield { type: 'done' }
+            return
+          }
+          let chunk: OpenAiChatChunk
+          try {
+            chunk = JSON.parse(sse.data) as OpenAiChatChunk
+          } catch {
+            continue
+          }
+          const delta = chunk.choices?.[0]?.delta
+          if (!delta) continue
+
+          const reasoning = delta.reasoning_content ?? delta.reasoning
+          if (typeof reasoning === 'string' && reasoning.length > 0) {
+            yield { type: 'reasoning', text: reasoning }
+          }
+          if (typeof delta.content === 'string' && delta.content.length > 0) {
+            yield { type: 'text', text: delta.content }
+          }
+        }
+
+        yield { type: 'done' }
+        return
+      } catch (err) {
+        if (err instanceof FirstTokenTimeoutError) {
+          throw new GlossaeError('E_PROVIDER_TIMEOUT', '等待模型首 token 超时')
+        }
+        throw err
+      } finally {
+        clearTotalTimeout()
+      }
+    }
+  }
+
+  async listModels(profile: ModelProfile): Promise<string[]> {
+    const apiKey = this.requireApiKey(profile)
+    const url = `${stripTrailingSlashes(profile.baseUrl)}/models`
+    const { response, clearTotalTimeout } = await fetchWithRetryAndTimeout({
+      url,
+      init: {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
+      },
+      options: this.httpOptions,
+    })
+
+    try {
+      if (!response.ok) {
+        const text = await response.text().catch(() => '')
+        throw mapHttpStatusToGlossaeError(response.status, text)
+      }
+      const json = (await response.json()) as { data?: Array<{ id?: string }> }
+      const ids = (json.data ?? [])
+        .map((item) => item.id)
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      return ids
+    } finally {
+      clearTotalTimeout()
+    }
+  }
+
+  async test(profile: ModelProfile): Promise<ProviderTestResult> {
+    const startedAt = Date.now()
+    try {
+      const models = await this.listModels(profile)
+      return {
+        ok: true,
+        latencyMs: Date.now() - startedAt,
+        models,
+      }
+    } catch (err) {
+      const appError =
+        err instanceof GlossaeError
+          ? err.appError
+          : createAppError(
+              'E_PROVIDER_TIMEOUT',
+              err instanceof Error ? err.message : '连接测试失败',
+            )
+      return {
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        error: appError,
+      }
+    }
+  }
+
+  private requireApiKey(profile: ModelProfile): string {
+    const key = this.getApiKey(profile.id)
+    if (!key) {
+      throw new GlossaeError('E_PROVIDER_AUTH', '当前模型档案尚未配置 API 密钥')
+    }
+    return key
+  }
+}

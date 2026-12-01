@@ -1,0 +1,223 @@
+import { createAppError, GlossaeError } from '@contracts/errors'
+import type {
+  ProviderDelta,
+  ProviderPort,
+  ProviderRequest,
+  ProviderTestResult,
+} from '@core/ports/index'
+import type { ModelProfile } from '@core/routing/index'
+import {
+  DEFAULT_HTTP_OPTIONS,
+  fetchWithRetryAndTimeout,
+  mapHttpStatusToGlossaeError,
+  stripTrailingSlashes,
+  type ProviderHttpOptions,
+} from './http'
+import { FirstTokenTimeoutError, parseSseStream } from './sse'
+
+/**
+ * Anthropic Messages 协议适配器：
+ * - POST {baseUrl}/v1/messages，stream: true
+ * - system 单独传递，max_tokens 必填，忽略 jsonMode 字段
+ * - 支持 thinking_delta -> reasoning 与 text_delta -> text
+ * 严格遵循 PROJECT-SPEC.md 8.8。
+ */
+
+const ANTHROPIC_VERSION = '2023-06-01'
+
+export interface AnthropicProviderConfig {
+  getApiKey: (profileId: string) => string | null
+  httpOptions?: ProviderHttpOptions
+}
+
+interface AnthropicDeltaEvent {
+  type?: string
+  delta?: {
+    type?: string
+    text?: string
+    thinking?: string
+  }
+}
+
+function parseDataUrl(dataUrl: string): { mediaType: string; data: string } | null {
+  const match = /^data:([^;]+);base64,(.+)$/i.exec(dataUrl)
+  if (!match || !match[1] || !match[2]) return null
+  return { mediaType: match[1], data: match[2] }
+}
+
+function buildAnthropicMessages(request: ProviderRequest): Array<Record<string, unknown>> {
+  return request.messages.map((msg, idx) => {
+    const isFirstUserWithImage = idx === 0 && msg.role === 'user' && Boolean(request.imageDataUrl)
+    if (isFirstUserWithImage && request.imageDataUrl) {
+      const parsed = parseDataUrl(request.imageDataUrl)
+      if (parsed) {
+        return {
+          role: 'user',
+          content: [
+            {
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: parsed.mediaType,
+                data: parsed.data,
+              },
+            },
+            { type: 'text', text: msg.content },
+          ],
+        }
+      }
+    }
+    return { role: msg.role, content: msg.content }
+  })
+}
+
+export class AnthropicMessagesProvider implements ProviderPort {
+  private readonly getApiKey: (profileId: string) => string | null
+  private readonly httpOptions?: ProviderHttpOptions
+
+  constructor(config: AnthropicProviderConfig) {
+    this.getApiKey = config.getApiKey
+    this.httpOptions = config.httpOptions
+  }
+
+  async *stream(request: ProviderRequest, signal: AbortSignal): AsyncIterable<ProviderDelta> {
+    const apiKey = this.requireApiKey(request.profile)
+    const url = `${stripTrailingSlashes(request.profile.baseUrl)}/v1/messages`
+    const firstTokenTimeoutMs =
+      this.httpOptions?.firstTokenTimeoutMs ?? DEFAULT_HTTP_OPTIONS.firstTokenTimeoutMs
+
+    const body = {
+      model: request.profile.model,
+      stream: true,
+      system: request.system,
+      max_tokens: request.maxOutputTokens,
+      temperature: request.temperature,
+      messages: buildAnthropicMessages(request),
+    }
+
+    const { response, clearTotalTimeout, controller } = await fetchWithRetryAndTimeout({
+      url,
+      init: {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': ANTHROPIC_VERSION,
+        },
+        body: JSON.stringify(body),
+      },
+      signal,
+      options: this.httpOptions,
+    })
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '')
+      clearTotalTimeout()
+      throw mapHttpStatusToGlossaeError(response.status, errText)
+    }
+
+    if (!response.body) {
+      clearTotalTimeout()
+      throw new GlossaeError('E_PROVIDER_BAD_REQUEST', 'Anthropic 服务未返回流式响应体')
+    }
+
+    try {
+      for await (const sse of parseSseStream(response.body, {
+        signal: controller.signal,
+        firstChunkTimeoutMs: firstTokenTimeoutMs,
+      })) {
+        if (!sse.data || sse.data === '[DONE]') continue
+        let evt: AnthropicDeltaEvent
+        try {
+          evt = JSON.parse(sse.data) as AnthropicDeltaEvent
+        } catch {
+          continue
+        }
+
+        if (evt.type === 'message_stop') {
+          yield { type: 'done' }
+          return
+        }
+
+        if (evt.type === 'content_block_delta' && evt.delta) {
+          if (evt.delta.type === 'thinking_delta' && typeof evt.delta.thinking === 'string') {
+            yield { type: 'reasoning', text: evt.delta.thinking }
+          } else if (evt.delta.type === 'text_delta' && typeof evt.delta.text === 'string') {
+            yield { type: 'text', text: evt.delta.text }
+          }
+        }
+      }
+
+      yield { type: 'done' }
+    } catch (err) {
+      if (err instanceof FirstTokenTimeoutError) {
+        throw new GlossaeError('E_PROVIDER_TIMEOUT', '等待模型首 token 超时')
+      }
+      throw err
+    } finally {
+      clearTotalTimeout()
+    }
+  }
+
+  async listModels(profile: ModelProfile): Promise<string[]> {
+    const apiKey = this.requireApiKey(profile)
+    const url = `${stripTrailingSlashes(profile.baseUrl)}/v1/models`
+    const { response, clearTotalTimeout } = await fetchWithRetryAndTimeout({
+      url,
+      init: {
+        method: 'GET',
+        headers: {
+          'x-api-key': apiKey,
+          'anthropic-version': ANTHROPIC_VERSION,
+        },
+      },
+      options: this.httpOptions,
+    })
+
+    try {
+      if (!response.ok) {
+        const text = await response.text().catch(() => '')
+        throw mapHttpStatusToGlossaeError(response.status, text)
+      }
+      const json = (await response.json()) as { data?: Array<{ id?: string }> }
+      return (json.data ?? [])
+        .map((item) => item.id)
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    } finally {
+      clearTotalTimeout()
+    }
+  }
+
+  async test(profile: ModelProfile): Promise<ProviderTestResult> {
+    const startedAt = Date.now()
+    try {
+      const models = await this.listModels(profile)
+      return {
+        ok: true,
+        latencyMs: Date.now() - startedAt,
+        models,
+      }
+    } catch (err) {
+      const appError =
+        err instanceof GlossaeError
+          ? err.appError
+          : createAppError(
+              'E_PROVIDER_TIMEOUT',
+              err instanceof Error ? err.message : '连接测试失败',
+            )
+      return {
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        error: appError,
+      }
+    }
+  }
+
+  private requireApiKey(profile: ModelProfile): string {
+    const key = this.getApiKey(profile.id)
+    if (!key) {
+      throw new GlossaeError('E_PROVIDER_AUTH', '当前模型档案尚未配置 API 密钥')
+    }
+    return key
+  }
+}

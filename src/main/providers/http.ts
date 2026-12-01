@@ -1,0 +1,177 @@
+import { GlossaeError } from '@contracts/errors'
+import { PROVIDER_FIRST_TOKEN_TIMEOUT_MS, PROVIDER_TIMEOUT_MS } from '@core/routing/index'
+
+/**
+ * Provider HTTP 工具：总超时、首 token 超时、429/网络重试（最多 2 次，支持 Retry-After）与错误码映射。
+ * 遵循 PROJECT-SPEC.md 6.4.3 与 8.8。
+ */
+
+export interface ProviderHttpOptions {
+  totalTimeoutMs?: number
+  firstTokenTimeoutMs?: number
+  maxNetworkRetries?: number
+  baseBackoffMs?: number
+  fetchImpl?: typeof fetch
+}
+
+export const DEFAULT_HTTP_OPTIONS: Required<Omit<ProviderHttpOptions, 'fetchImpl'>> = {
+  totalTimeoutMs: PROVIDER_TIMEOUT_MS,
+  firstTokenTimeoutMs: PROVIDER_FIRST_TOKEN_TIMEOUT_MS,
+  maxNetworkRetries: 2,
+  baseBackoffMs: 400,
+}
+
+export function stripTrailingSlashes(url: string): string {
+  return url.trim().replace(/\/+$/, '')
+}
+
+export function parseRetryAfterMs(headerValue: string | null): number | null {
+  if (!headerValue) return null
+  const trimmed = headerValue.trim()
+  const seconds = Number(trimmed)
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(30_000, Math.round(seconds * 1000))
+  }
+  const dateMs = Date.parse(trimmed)
+  if (!Number.isNaN(dateMs)) {
+    const delta = dateMs - Date.now()
+    return delta > 0 ? Math.min(30_000, delta) : 0
+  }
+  return null
+}
+
+function isContextTooLargeBody(bodyText: string): boolean {
+  const lower = bodyText.toLowerCase()
+  return (
+    lower.includes('context_length_exceeded') ||
+    lower.includes('maximum context length') ||
+    lower.includes('prompt is too long') ||
+    lower.includes('too many tokens') ||
+    lower.includes('input is too long')
+  )
+}
+
+export function mapHttpStatusToGlossaeError(status: number, bodyText: string): GlossaeError {
+  if (status === 401 || status === 403) {
+    return new GlossaeError('E_PROVIDER_AUTH', '模型服务鉴权失败，请检查 API 密钥与权限', {
+      details: { status },
+    })
+  }
+  if (status === 429) {
+    return new GlossaeError('E_PROVIDER_RATE_LIMIT', '模型服务触发速率限制，请稍后重试', {
+      details: { status },
+    })
+  }
+  if (isContextTooLargeBody(bodyText)) {
+    return new GlossaeError('E_CONTEXT_TOO_LARGE', '输入内容超出模型上下文上限', {
+      details: { status },
+    })
+  }
+  if (status >= 400 && status < 500) {
+    return new GlossaeError('E_PROVIDER_BAD_REQUEST', `模型服务拒绝请求（HTTP ${status}）`, {
+      details: { status },
+    })
+  }
+  return new GlossaeError('E_PROVIDER_TIMEOUT', `模型服务暂不可用（HTTP ${status}）`, {
+    retryable: true,
+    details: { status },
+  })
+}
+
+export function isAbortError(err: unknown): boolean {
+  return err instanceof Error && (err.name === 'AbortError' || err.message === 'Aborted')
+}
+
+/**
+ * 带超时与指数退避重试的 HTTP 请求封装：
+ * - 仅对网络异常与 HTTP 429 重试，最多 2 次
+ * - 429 优先遵守 Retry-After 头
+ * - 4xx（429 除外）直接返回响应供调用方处理（例如 OpenAI response_format 400 降级或图片 400/415 降级）
+ */
+export async function fetchWithRetryAndTimeout(params: {
+  url: string
+  init: RequestInit
+  signal?: AbortSignal
+  options?: ProviderHttpOptions
+}): Promise<{ response: Response; clearTotalTimeout: () => void; controller: AbortController }> {
+  const fetchFn = params.options?.fetchImpl ?? globalThis.fetch
+  const totalTimeoutMs = params.options?.totalTimeoutMs ?? DEFAULT_HTTP_OPTIONS.totalTimeoutMs
+  const maxRetries = params.options?.maxNetworkRetries ?? DEFAULT_HTTP_OPTIONS.maxNetworkRetries
+  const baseBackoffMs = params.options?.baseBackoffMs ?? DEFAULT_HTTP_OPTIONS.baseBackoffMs
+
+  let attempt = 0
+  while (true) {
+    const controller = new AbortController()
+    let timedOut = false
+
+    const onExternalAbort = () => controller.abort()
+    if (params.signal) {
+      if (params.signal.aborted) {
+        controller.abort()
+      } else {
+        params.signal.addEventListener('abort', onExternalAbort, { once: true })
+      }
+    }
+
+    const timeoutHandle = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, totalTimeoutMs)
+
+    const clearTotalTimeout = () => {
+      clearTimeout(timeoutHandle)
+      params.signal?.removeEventListener('abort', onExternalAbort)
+    }
+
+    try {
+      const response = await fetchFn(params.url, {
+        ...params.init,
+        signal: controller.signal,
+      })
+
+      if (response.status === 429 && attempt < maxRetries) {
+        const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))
+        const waitMs = retryAfter ?? baseBackoffMs * Math.pow(2, attempt)
+        clearTotalTimeout()
+        await sleepWithAbort(waitMs, params.signal)
+        attempt += 1
+        continue
+      }
+
+      return { response, clearTotalTimeout, controller }
+    } catch {
+      clearTotalTimeout()
+      if (timedOut) {
+        throw new GlossaeError('E_PROVIDER_TIMEOUT', '模型请求超时')
+      }
+      if (params.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError')
+      }
+      if (attempt < maxRetries) {
+        await sleepWithAbort(baseBackoffMs * Math.pow(2, attempt), params.signal)
+        attempt += 1
+        continue
+      }
+      throw new GlossaeError('E_PROVIDER_TIMEOUT', '连接模型服务失败，请检查网络或服务地址')
+    }
+  }
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return
+  await new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
