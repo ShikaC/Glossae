@@ -1,6 +1,8 @@
 import { WINDOW_SURFACES, type WindowSurface } from '@contracts/channels'
+import { ResultSurface } from '@renderer/surfaces/result/ResultSurface'
 import { SettingsSurface } from '@renderer/surfaces/settings/SettingsSurface'
 import { RuntimeSkeletonSurface } from '@renderer/surfaces/skeleton/RuntimeSkeletonSurface'
+import { ToolbarSurface } from '@renderer/surfaces/toolbar/ToolbarSurface'
 
 function resolveSurfaceFromQuery(): WindowSurface {
   const params = new URLSearchParams(window.location.search)
@@ -15,6 +17,12 @@ export function App() {
   const surface = resolveSurfaceFromQuery()
   if (surface === 'settings') {
     return <SettingsSurface />
+  }
+  if (surface === 'toolbar') {
+    return <ToolbarSurface />
+  }
+  if (surface === 'result') {
+    return <ResultSurface />
   }
   return <RuntimeSkeletonSurface surface={surface} />
 }

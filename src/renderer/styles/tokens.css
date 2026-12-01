@@ -63,6 +63,12 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
+html[data-transparent='true'],
+html[data-transparent='true'] body,
+html[data-transparent='true'] #root {
+  background: transparent;
+}
+
 button,
 input,
 select,
