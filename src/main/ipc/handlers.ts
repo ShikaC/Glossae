@@ -1,21 +1,26 @@
 import path from 'node:path'
 import { type InvokeChannel } from '@contracts/channels'
 import { createAppError, GlossaeError } from '@contracts/errors'
-import type { PermissionPort } from '@core/ports/index'
-import { validateSearchTemplate } from '@core/search/index'
 import type { SettingsSection } from '@contracts/types'
+import type { PermissionPort, ProviderPort } from '@core/ports/index'
+import { validateSearchTemplate } from '@core/search/index'
 import type { StructuredLogger } from '../services/logger'
+import type { RequestPipelineService } from '../services/requests'
+import type { SelectionContextService } from '../services/selection'
 import type { SettingsService } from '../services/settings'
 import { IpcRouter } from './router'
 
 /**
- * M0 阶段全部 56 个 invoke 通道的业务路由装配（不直接依赖 Electron，便于纯 Node 集成测试）。
+ * M0 + M1a 阶段全部 56 个 invoke 通道的业务路由装配（不直接依赖 Electron，便于纯 Node 集成测试）。
  */
 
 export interface MainIpcDependencies {
   userDataDir: string
   settingsService: SettingsService
   permissionPort: PermissionPort
+  providerPort?: ProviderPort
+  selectionService?: SelectionContextService
+  requestPipeline?: RequestPipelineService
   openSettingsWindow: (section: SettingsSection) => void
   openPath: (targetPath: string) => Promise<string>
   openExternal: (url: string) => Promise<void>
@@ -24,10 +29,10 @@ export interface MainIpcDependencies {
   logger?: StructuredLogger
 }
 
-export function createM0IpcRouter(deps: MainIpcDependencies): IpcRouter {
+export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
   const router = new IpcRouter()
 
-  // === M0 已完整实现的通道 ===
+  // === M0 设置、配置、权限与系统工具通道 ===
 
   router.register('settings:get', () => deps.settingsService.getSettingsView())
 
@@ -78,9 +83,10 @@ export function createM0IpcRouter(deps: MainIpcDependencies): IpcRouter {
     return { ok: true, resolvedUrl: check.resolvedUrl }
   })
 
-  router.register('model:test', ({ profileId }) => {
-    const view = deps.settingsService.getSettingsView()
-    const profile = view.profiles.find((p) => p.id === profileId)
+  // === M1a 模型连接、选区语境与统一请求管线通道 ===
+
+  router.register('model:test', async ({ profileId }) => {
+    const profile = deps.settingsService.getProfileById(profileId)
     if (!profile) {
       return {
         ok: false,
@@ -88,39 +94,104 @@ export function createM0IpcRouter(deps: MainIpcDependencies): IpcRouter {
         error: createAppError('E_MODEL_PROFILE_INVALID', '指定的模型档案不存在'),
       }
     }
-    return {
-      ok: false,
-      latencyMs: 0,
-      error: createAppError('E_PROVIDER_BAD_REQUEST', '模型连接测试将在 M1a 里程碑接入'),
+    if (!deps.providerPort) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        error: createAppError('E_PROVIDER_BAD_REQUEST', '模型适配器尚未初始化'),
+      }
     }
+    return deps.providerPort.test(profile)
   })
 
-  router.register('model:list', ({ profileId }) => {
-    const view = deps.settingsService.getSettingsView()
-    const profile = view.profiles.find((p) => p.id === profileId)
+  router.register('model:list', async ({ profileId }) => {
+    const profile = deps.settingsService.getProfileById(profileId)
     if (!profile) {
       throw new GlossaeError('E_MODEL_PROFILE_INVALID', '指定的模型档案不存在')
     }
-    throw new GlossaeError('E_PROVIDER_BAD_REQUEST', '模型列表拉取将在 M1a 里程碑接入')
+    if (!deps.providerPort) {
+      throw new GlossaeError('E_PROVIDER_BAD_REQUEST', '模型适配器尚未初始化')
+    }
+    return deps.providerPort.listModels(profile)
   })
 
-  // === M1–M4 预留通道（保持全部 56 通道完整注册与契约校验） ===
+  router.register('context:update', (payload) => {
+    if (!deps.selectionService) {
+      throw new GlossaeError('E_REQUEST_STATE', '选区服务尚未初始化')
+    }
+    deps.selectionService.updateContextLayer(payload)
+    return null
+  })
+
+  router.register('toolbar:run', (payload) => {
+    if (!deps.requestPipeline) {
+      throw new GlossaeError('E_REQUEST_STATE', '请求管线尚未初始化')
+    }
+    deps.requestPipeline.runToolbarAction(payload)
+    return null
+  })
+
+  router.register('toolbar:dismiss', ({ selectionId }) => {
+    deps.selectionService?.dismiss(selectionId)
+    return null
+  })
+
+  router.register('result:ready', ({ requestId }) => {
+    if (!deps.requestPipeline) {
+      throw new GlossaeError('E_REQUEST_STATE', '请求管线尚未初始化')
+    }
+    deps.requestPipeline.handleResultReady(requestId)
+    return null
+  })
+
+  router.register('result:close', ({ requestId }) => {
+    deps.requestPipeline?.closeResult(requestId)
+    return null
+  })
+
+  router.register('result:retry', ({ requestId }) => {
+    if (!deps.requestPipeline) {
+      throw new GlossaeError('E_REQUEST_STATE', '请求管线尚未初始化')
+    }
+    deps.requestPipeline.retryRequest(requestId)
+    return null
+  })
+
+  router.register('result:followUp', (input) => {
+    if (!deps.requestPipeline) {
+      throw new GlossaeError('E_REQUEST_STATE', '请求管线尚未初始化')
+    }
+    deps.requestPipeline.followUp(input)
+    return null
+  })
+
+  router.register('result:copy', ({ requestId }) => {
+    if (!deps.requestPipeline) {
+      throw new GlossaeError('E_REQUEST_STATE', '请求管线尚未初始化')
+    }
+    deps.requestPipeline.copyResult(requestId)
+    return null
+  })
+
+  router.register('result:revealSource', async (payload) => {
+    if (!deps.requestPipeline) {
+      throw new GlossaeError('E_REQUEST_STATE', '请求管线尚未初始化')
+    }
+    return deps.requestPipeline.revealSource(payload)
+  })
+
+  router.register('ai:cancel', ({ requestId }) => {
+    deps.requestPipeline?.cancelRequest(requestId)
+    return null
+  })
+
+  // === M1b–M4 预留通道（保持全部 56 通道完整注册与契约校验） ===
 
   const deferredChannels: Array<{
     channel: InvokeChannel
     code: 'E_REQUEST_STATE' | 'E_CAPTURE_NOT_READY' | 'E_DRAFT_STATE' | 'E_SINK_STATE'
     milestone: string
   }> = [
-    { channel: 'context:update', code: 'E_REQUEST_STATE', milestone: 'M1a' },
-    { channel: 'toolbar:run', code: 'E_REQUEST_STATE', milestone: 'M1a' },
-    { channel: 'toolbar:dismiss', code: 'E_REQUEST_STATE', milestone: 'M1a' },
-    { channel: 'ai:cancel', code: 'E_REQUEST_STATE', milestone: 'M1a' },
-    { channel: 'result:ready', code: 'E_REQUEST_STATE', milestone: 'M1a' },
-    { channel: 'result:close', code: 'E_REQUEST_STATE', milestone: 'M1a' },
-    { channel: 'result:retry', code: 'E_REQUEST_STATE', milestone: 'M1a' },
-    { channel: 'result:followUp', code: 'E_REQUEST_STATE', milestone: 'M1a' },
-    { channel: 'result:copy', code: 'E_REQUEST_STATE', milestone: 'M1a' },
-    { channel: 'result:revealSource', code: 'E_REQUEST_STATE', milestone: 'M1a' },
     { channel: 'search:open', code: 'E_REQUEST_STATE', milestone: 'M1b' },
     { channel: 'search:show', code: 'E_REQUEST_STATE', milestone: 'M1b' },
     { channel: 'search:update', code: 'E_REQUEST_STATE', milestone: 'M1b' },
@@ -164,3 +235,6 @@ export function createM0IpcRouter(deps: MainIpcDependencies): IpcRouter {
 
   return router
 }
+
+/** 兼容 M0 测试别名导出 */
+export const createM0IpcRouter = createAppIpcRouter

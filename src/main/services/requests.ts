@@ -1,0 +1,794 @@
+import { randomUUID } from 'node:crypto'
+import { createAppError, GlossaeError, type AppError } from '@contracts/errors'
+import type {
+  AiDeltaPayload,
+  AiDonePayload,
+  AiErrorPayload,
+  AiStartedPayload,
+  AnswerPayload,
+  ContextSnapshot,
+  ConversationSession,
+  ConversationTurn,
+  FollowUpInput,
+  ModelActionId,
+  Rect,
+  RequestKind,
+  ResultContextView,
+  ResultOpenPayload,
+} from '@contracts/types'
+import { ACTION_REGISTRY } from '@core/actions/index'
+import {
+  buildActionPrompt,
+  buildEvidenceRepairPrompt,
+  buildSchemaRepairPrompt,
+} from '@core/actions/prompts'
+import { buildInterruptedAnswerPlaceholder, extractStreamingCoreMeaning } from '@core/answer/index'
+import { collectEnabledEvidenceCorpus, verifyEvidenceAgainstContext } from '@core/answer/evidence'
+import { buildSchemaFallbackAnswer, parseModelAnswerJson } from '@core/answer/parser'
+import { SELECTION_PREVIEW_MAX_LENGTH, sliceByCodePoints } from '@core/context/index'
+import type { ProviderPort, WindowPort } from '@core/ports/index'
+import { isAbortError } from '../providers/http'
+import type { StructuredLogger } from './logger'
+import type { SelectionContextService } from './selection'
+import type { SettingsService } from './settings'
+
+/**
+ * 主进程统一请求注册表与执行管线（单一权威）：
+ * - 统一承载 toolbar:run、result:followUp、result:retry、ai:cancel、result:close、result:ready 与面板重载恢复
+ * - 严格遵守结果面板握手（result:ready 前不发 ai:*，超时 2s 自动释放并关闭）
+ * - 严格控制 schema 修复重试与证据修复重试合计最多 1 次
+ * - 维护最近 20 轮对话历史与精确来源窗口句柄（句柄绝不进入 IPC 或持久化）
+ * 遵循 PROJECT-SPEC.md 6.1.4、6.5、7.1、8.3、8.4、8.5、9.2 与 AC-01/11/12/29/39/40/47/55/58/59/70。
+ */
+
+const DEFAULT_READY_TIMEOUT_MS = 2000
+
+type RequestStatus = 'binding' | 'requesting' | 'streaming' | 'done' | 'error' | 'closed'
+
+interface ManagedRequestRecord {
+  requestId: string
+  baseRequestId: string
+  requestKind: RequestKind
+  actionId: ModelActionId
+  selectionId: string | null
+  instruction?: string
+  includeDocumentText: boolean
+  includeImage: boolean
+  status: RequestStatus
+  readyReceived: boolean
+  pendingReloadReplay: boolean
+  readyTimer: ReturnType<typeof setTimeout> | null
+  abortController: AbortController | null
+  rawStreamBuffer: string
+  answer?: AnswerPayload
+  error?: AppError
+}
+
+interface ActiveConversationState {
+  session: ConversationSession
+  sourceWindowHandle: unknown
+  anchorBounds?: Rect
+  currentRequestId: string
+  requests: Map<string, ManagedRequestRecord>
+  historyTurns: ConversationTurn[]
+}
+
+export interface RequestPipelineCallbacks {
+  openResultPanel: (payload: ResultOpenPayload, anchorBounds?: Rect) => void
+  closeResultPanel: () => void
+  hideToolbar: (selectionId: string) => void
+  sendAiStarted: (payload: AiStartedPayload) => void
+  sendAiDelta: (payload: AiDeltaPayload) => void
+  sendAiDone: (payload: AiDonePayload) => void
+  sendAiError: (payload: AiErrorPayload) => void
+  writeClipboardText: (text: string) => void
+  openExternalUrl: (url: string) => Promise<void>
+}
+
+export interface RequestPipelineOptions {
+  settingsService: Pick<SettingsService, 'getSettingsView' | 'getActiveProfile'>
+  selectionService: SelectionContextService
+  providerPort: ProviderPort
+  windowPort: WindowPort
+  callbacks: RequestPipelineCallbacks
+  logger?: StructuredLogger
+  readyTimeoutMs?: number
+}
+
+function buildResultContextView(
+  snapshot: ContextSnapshot,
+  preparation: ResultContextView['preparation'] = 'ready',
+): ResultContextView {
+  return {
+    mode: snapshot.mode,
+    origin: snapshot.origin,
+    ...(snapshot.sourceApp ? { sourceApp: snapshot.sourceApp } : {}),
+    ...(snapshot.windowTitle ? { windowTitle: snapshot.windowTitle } : {}),
+    ...(snapshot.pageUrl ? { pageUrl: snapshot.pageUrl } : {}),
+    ...(snapshot.captureSessionId ? { captureSessionId: snapshot.captureSessionId } : {}),
+    hasDocumentText: Boolean(snapshot.documentText),
+    hasOcrText: false,
+    selectionPreview: sliceByCodePoints(snapshot.selection, SELECTION_PREVIEW_MAX_LENGTH),
+    preparation,
+  }
+}
+
+export class RequestPipelineService {
+  private readonly settingsService: Pick<SettingsService, 'getSettingsView' | 'getActiveProfile'>
+  private readonly selectionService: SelectionContextService
+  private readonly providerPort: ProviderPort
+  private readonly windowPort: WindowPort
+  private readonly callbacks: RequestPipelineCallbacks
+  private readonly logger?: StructuredLogger
+  private readonly readyTimeoutMs: number
+  private conversation: ActiveConversationState | null = null
+
+  constructor(options: RequestPipelineOptions) {
+    this.settingsService = options.settingsService
+    this.selectionService = options.selectionService
+    this.providerPort = options.providerPort
+    this.windowPort = options.windowPort
+    this.callbacks = options.callbacks
+    this.logger = options.logger
+    this.readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS
+  }
+
+  getActiveRequestId(): string | null {
+    return this.conversation?.currentRequestId ?? null
+  }
+
+  getConversationSnapshot(): ConversationSession | null {
+    return this.conversation?.session ?? null
+  }
+
+  /**
+   * 工具栏模型动作入口：冻结语境、创建首轮请求、立即打开结果面板并等待 result:ready。
+   */
+  runToolbarAction(params: { actionId: ModelActionId; selectionId: string }): string {
+    const activeProfile = this.settingsService.getActiveProfile()
+    if (!activeProfile) {
+      throw new GlossaeError('E_MODEL_PROFILE_INVALID', '请先在设置中配置并选择当前模型档案')
+    }
+
+    const frozenRecord = this.selectionService.freezeForRun(params.selectionId)
+
+    // 新的首轮请求先中止并释放旧对话
+    this.disposeActiveConversation()
+
+    const requestId = randomUUID()
+    const now = new Date().toISOString()
+
+    const requestRecord: ManagedRequestRecord = {
+      requestId,
+      baseRequestId: requestId,
+      requestKind: 'first',
+      actionId: params.actionId,
+      selectionId: params.selectionId,
+      includeDocumentText: frozenRecord.context.mode === 'document',
+      includeImage: false,
+      status: 'binding',
+      readyReceived: false,
+      pendingReloadReplay: false,
+      readyTimer: null,
+      abortController: null,
+      rawStreamBuffer: '',
+    }
+
+    this.conversation = {
+      session: {
+        baseRequestId: requestId,
+        requestIds: [requestId],
+        contextSnapshot: frozenRecord.context,
+        answers: {},
+        captureSessionId: frozenRecord.context.captureSessionId ?? null,
+        createdAt: now,
+        updatedAt: now,
+      },
+      sourceWindowHandle: frozenRecord.sourceWindowHandle,
+      anchorBounds: frozenRecord.selection.bounds,
+      currentRequestId: requestId,
+      requests: new Map([[requestId, requestRecord]]),
+      historyTurns: [],
+    }
+
+    this.callbacks.hideToolbar(params.selectionId)
+    this.bindRequestToPanel(requestRecord)
+    return requestId
+  }
+
+  /**
+   * 追问入口（AC-58）：校验首轮快照、中止旧追问、复用语境与历史并打开新追问绑定。
+   */
+  followUp(input: FollowUpInput): string {
+    if (!this.conversation || this.conversation.session.baseRequestId !== input.baseRequestId) {
+      throw new GlossaeError('E_REQUEST_NOT_FOUND', '原对话语境快照已释放，请重新发起解释')
+    }
+
+    const firstAnswer = this.conversation.session.answers[input.baseRequestId]
+    if (!firstAnswer) {
+      throw new GlossaeError('E_REQUEST_STATE', '首轮回答尚未完成，暂无法发起追问')
+    }
+
+    const activeProfile = this.settingsService.getActiveProfile()
+    if (!activeProfile) {
+      throw new GlossaeError('E_MODEL_PROFILE_INVALID', '请先在设置中配置并选择当前模型档案')
+    }
+
+    const firstRecord = this.conversation.requests.get(input.baseRequestId)
+    if (!firstRecord) {
+      throw new GlossaeError('E_REQUEST_NOT_FOUND', '首轮请求记录不存在')
+    }
+
+    // 追问只中止当前展示请求，保留首轮快照与历史回答
+    const prevCurrent = this.conversation.requests.get(this.conversation.currentRequestId)
+    if (prevCurrent) {
+      this.clearReadyTimer(prevCurrent)
+      prevCurrent.abortController?.abort()
+      prevCurrent.abortController = null
+    }
+
+    const requestId = randomUUID()
+    const isCapture = this.conversation.session.contextSnapshot.origin === 'capture'
+    const record: ManagedRequestRecord = {
+      requestId,
+      baseRequestId: input.baseRequestId,
+      requestKind: 'followUp',
+      actionId: firstRecord.actionId,
+      selectionId: firstRecord.selectionId,
+      ...(input.instruction ? { instruction: input.instruction } : {}),
+      includeDocumentText: input.includeDocumentText ?? false,
+      includeImage: input.includeImage ?? isCapture,
+      status: 'binding',
+      readyReceived: false,
+      pendingReloadReplay: false,
+      readyTimer: null,
+      abortController: null,
+      rawStreamBuffer: '',
+    }
+
+    this.conversation.currentRequestId = requestId
+    this.conversation.session.requestIds.push(requestId)
+    this.conversation.session.updatedAt = new Date().toISOString()
+    this.conversation.requests.set(requestId, record)
+
+    this.bindRequestToPanel(record)
+    return requestId
+  }
+
+  /**
+   * 结果面板事件订阅就绪握手（AC-59 / AC-70）。
+   */
+  handleResultReady(requestId: string): void {
+    const record = this.getCurrentManagedRequest(requestId)
+    if (!record) {
+      throw new GlossaeError('E_REQUEST_STATE', '请求标识与当前结果面板绑定不一致或已释放')
+    }
+
+    this.clearReadyTimer(record)
+    record.readyReceived = true
+
+    if (record.pendingReloadReplay) {
+      record.pendingReloadReplay = false
+      if (record.status === 'done' && record.answer) {
+        this.callbacks.sendAiDone({ requestId, answer: record.answer })
+      } else if (record.status === 'error' && record.error) {
+        this.callbacks.sendAiError({ requestId, error: record.error })
+      }
+      return
+    }
+
+    if (record.status === 'binding') {
+      void this.executeModelRequest(record)
+    }
+  }
+
+  /**
+   * 结果面板意外重载后的状态同步（AC-70）：
+   * - 重发 result:open 并重新等待 result:ready
+   * - 正在流式时中止 provider 流、构造 interrupted = true 的回答，握手后重发 ai:done
+   * - 绝不由主进程自动调用 result:retry
+   */
+  handleResultPanelReloaded(): void {
+    if (!this.conversation) return
+    const record = this.conversation.requests.get(this.conversation.currentRequestId)
+    if (!record || record.status === 'closed') return
+
+    this.clearReadyTimer(record)
+
+    if (record.status === 'requesting' || record.status === 'streaming') {
+      record.abortController?.abort()
+      record.abortController = null
+      const partial = extractStreamingCoreMeaning(record.rawStreamBuffer) ?? ''
+      const fallbackTitle = this.getFallbackTitle(this.conversation.session.contextSnapshot)
+      record.answer = buildInterruptedAnswerPlaceholder({
+        actionId: record.actionId,
+        title: fallbackTitle,
+        partialCoreMeaning: partial,
+      })
+      record.status = 'done'
+    }
+
+    if (record.status === 'done' || record.status === 'error') {
+      record.pendingReloadReplay = true
+    }
+
+    record.readyReceived = false
+    this.bindRequestToPanel(record)
+  }
+
+  /**
+   * 取消生成（AC-12）：在 binding/requesting/streaming 阶段中止请求，保留已生成内容，
+   * 设置 interrupted = true 并通过 ai:done 下发；对已释放或已完成请求幂等返回 null。
+   */
+  cancelRequest(requestId: string): void {
+    if (!this.conversation) return
+    const record = this.conversation.requests.get(requestId)
+    if (!record) return
+    if (record.status === 'done' || record.status === 'error' || record.status === 'closed') {
+      return
+    }
+
+    const wasReady = record.readyReceived
+    this.clearReadyTimer(record)
+    record.abortController?.abort()
+    record.abortController = null
+
+    const partial = extractStreamingCoreMeaning(record.rawStreamBuffer) ?? ''
+    const fallbackTitle = this.getFallbackTitle(this.conversation.session.contextSnapshot)
+    const interruptedAnswer = buildInterruptedAnswerPlaceholder({
+      actionId: record.actionId,
+      title: fallbackTitle,
+      partialCoreMeaning: partial,
+    })
+
+    record.answer = interruptedAnswer
+    record.status = 'done'
+
+    if (wasReady && this.conversation.currentRequestId === requestId) {
+      this.callbacks.sendAiDone({ requestId, answer: interruptedAnswer })
+    }
+  }
+
+  /**
+   * 重试请求（AC-70）：仅对 retryable = true 错误或 interrupted = true 回答开放；
+   * 沿用同一 requestId、复用主进程快照、使用当前 activeProfileId 并清除 interrupted。
+   */
+  retryRequest(requestId: string): void {
+    if (!this.conversation) {
+      throw new GlossaeError('E_REQUEST_NOT_FOUND', '当前对话快照不存在或已释放')
+    }
+    const record = this.conversation.requests.get(requestId)
+    if (!record || this.conversation.currentRequestId !== requestId) {
+      throw new GlossaeError('E_REQUEST_NOT_FOUND', '指定请求的快照不存在或已释放')
+    }
+
+    const canRetryError = record.status === 'error' && Boolean(record.error?.retryable)
+    const canRetryInterrupted = record.status === 'done' && Boolean(record.answer?.interrupted)
+    if (!canRetryError && !canRetryInterrupted) {
+      throw new GlossaeError('E_REQUEST_STATE', '当前请求状态不允许重试')
+    }
+
+    const activeProfile = this.settingsService.getActiveProfile()
+    if (!activeProfile) {
+      throw new GlossaeError('E_MODEL_PROFILE_INVALID', '当前没有可用的模型档案，请先在设置中选择')
+    }
+
+    record.rawStreamBuffer = ''
+    record.error = undefined
+    record.answer = undefined
+    record.status = 'requesting'
+    void this.executeModelRequest(record)
+  }
+
+  /**
+   * 关闭结果面板并释放整个对话与语境快照（幂等）。
+   */
+  closeResult(requestId: string): void {
+    if (!this.conversation) return
+    if (!this.conversation.requests.has(requestId)) return
+    this.disposeActiveConversation()
+    this.callbacks.closeResultPanel()
+  }
+
+  /**
+   * 复制当前已完成回答的核心结果到剪贴板。
+   */
+  copyResult(requestId: string): void {
+    const record = this.requireCompletedRequest(requestId)
+    this.callbacks.writeClipboardText(record.answer.coreMeaning)
+  }
+
+  /**
+   * 定位原文 / 回到原文（AC-39 / AC-55）。
+   */
+  async revealSource(params: {
+    requestId: string
+    mode: 'activate' | 'copyEvidence' | 'openOriginal'
+  }): Promise<{ target: 'window' | 'clipboard' | 'browser' }> {
+    const record = this.requireCompletedRequest(params.requestId)
+    const conv = this.conversation
+    if (!conv) {
+      throw new GlossaeError('E_REQUEST_NOT_FOUND', '对话快照已释放')
+    }
+
+    if (params.mode === 'copyEvidence') {
+      this.callbacks.writeClipboardText(record.answer.evidenceSpan)
+      return { target: 'clipboard' }
+    }
+
+    if (conv.sourceWindowHandle) {
+      const activated = await this.windowPort
+        .activateWindow(conv.sourceWindowHandle)
+        .catch(() => false)
+      if (activated) {
+        return { target: 'window' }
+      }
+    }
+
+    if (params.mode === 'openOriginal') {
+      const snap = conv.session.contextSnapshot
+      if (snap.layers.l3 && snap.pageUrl && isSafeHttpUrl(snap.pageUrl)) {
+        await this.callbacks.openExternalUrl(snap.pageUrl)
+        return { target: 'browser' }
+      }
+    }
+
+    throw new GlossaeError('E_SOURCE_WINDOW_UNAVAILABLE', '来源窗口已关闭或不可激活')
+  }
+
+  private bindRequestToPanel(record: ManagedRequestRecord): void {
+    if (!this.conversation) return
+    const payload: ResultOpenPayload = {
+      requestId: record.requestId,
+      requestKind: record.requestKind,
+      actionId: record.actionId,
+      selectionId: record.selectionId,
+      view: buildResultContextView(this.conversation.session.contextSnapshot, 'ready'),
+    }
+
+    this.callbacks.openResultPanel(payload, this.conversation.anchorBounds)
+
+    record.readyTimer = setTimeout(() => {
+      if (!this.conversation || this.conversation.currentRequestId !== record.requestId) return
+      if (record.readyReceived) return
+      this.logger?.warn('requests', {
+        requestId: record.requestId,
+        baseRequestId: record.baseRequestId,
+        code: 'E_RENDERER_TIMEOUT',
+        message: '结果面板未在 2 秒握手期限内发送 result:ready，已中止对话并释放快照',
+      })
+      this.disposeActiveConversation()
+      this.callbacks.closeResultPanel()
+    }, this.readyTimeoutMs)
+  }
+
+  private async executeModelRequest(record: ManagedRequestRecord): Promise<void> {
+    const conv = this.conversation
+    if (!conv || conv.currentRequestId !== record.requestId) return
+
+    const profile = this.settingsService.getActiveProfile()
+    if (!profile) {
+      const err = createAppError('E_MODEL_PROFILE_INVALID', '当前没有可用的模型档案')
+      record.error = err
+      record.status = 'error'
+      this.callbacks.sendAiError({ requestId: record.requestId, error: err })
+      return
+    }
+
+    const settings = this.settingsService.getSettingsView()
+    const snapshot = conv.session.contextSnapshot
+    const prompt = buildActionPrompt({
+      actionId: record.actionId,
+      context: snapshot,
+      translationTargetLanguage: settings.translationTargetLanguage,
+      instruction: record.instruction,
+      history: record.requestKind === 'followUp' ? conv.historyTurns : undefined,
+      includeDocumentText: record.includeDocumentText,
+    })
+
+    const abortController = new AbortController()
+    record.abortController = abortController
+    record.status = 'requesting'
+    record.rawStreamBuffer = ''
+
+    const startedAt = Date.now()
+    const actionDef = ACTION_REGISTRY[record.actionId]
+    this.callbacks.sendAiStarted({
+      requestId: record.requestId,
+      actionId: record.actionId,
+      estimatedInputTokens: prompt.estimatedInputTokens,
+      degradedReasons: [],
+    })
+
+    try {
+      record.status = 'streaming'
+      for await (const delta of this.providerPort.stream(
+        {
+          profile,
+          system: prompt.system,
+          messages: prompt.messages,
+          maxOutputTokens: profile.maxOutputTokens,
+          temperature: profile.temperature,
+          jsonMode: profile.jsonMode,
+        },
+        abortController.signal,
+      )) {
+        if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
+          return
+        }
+        if (delta.type === 'text') {
+          record.rawStreamBuffer += delta.text
+          this.callbacks.sendAiDelta({
+            requestId: record.requestId,
+            type: 'text',
+            text: delta.text,
+          })
+        } else if (delta.type === 'reasoning') {
+          this.callbacks.sendAiDelta({
+            requestId: record.requestId,
+            type: 'reasoning',
+            text: delta.text,
+          })
+        }
+      }
+
+      if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
+        return
+      }
+
+      // 解析 JSON + 证据校验（schema 修复与证据修复的模型重试合计最多 1 次）
+      const finalAnswer = await this.finalizeAndVerifyAnswer(
+        record,
+        snapshot,
+        profile,
+        abortController.signal,
+      )
+      if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
+        return
+      }
+
+      record.answer = finalAnswer
+      record.status = 'done'
+      record.abortController = null
+      conv.session.answers[record.requestId] = finalAnswer
+      conv.session.updatedAt = new Date().toISOString()
+
+      // 追加对话历史供后续追问使用（首轮记录助手摘要，追问记录用户指令 + 助手摘要）
+      if (record.requestKind === 'followUp' && record.instruction?.trim()) {
+        conv.historyTurns.push({ role: 'user', content: record.instruction.trim() })
+      }
+      const assistantSummary = finalAnswer.evidenceSpan
+        ? `${finalAnswer.coreMeaning}\n证据：${finalAnswer.evidenceSpan}`
+        : finalAnswer.coreMeaning
+      conv.historyTurns.push({ role: 'assistant', content: assistantSummary })
+
+      this.logger?.info('requests', {
+        requestId: record.requestId,
+        baseRequestId: record.baseRequestId,
+        provider: profile.protocol,
+        model: profile.model,
+        promptVersion: actionDef.promptVersion ?? undefined,
+        durationMs: Date.now() - startedAt,
+        usage: { inputTokens: prompt.estimatedInputTokens },
+      })
+
+      this.callbacks.sendAiDone({ requestId: record.requestId, answer: finalAnswer })
+    } catch (err) {
+      if (
+        abortController.signal.aborted ||
+        isAbortError(err) ||
+        !this.isCurrentRequest(record.requestId)
+      ) {
+        return
+      }
+      const appError =
+        err instanceof GlossaeError
+          ? err.appError
+          : createAppError(
+              'E_PROVIDER_TIMEOUT',
+              err instanceof Error ? err.message : '模型请求失败',
+            )
+      record.error = appError
+      record.status = 'error'
+      record.abortController = null
+
+      this.logger?.error('requests', {
+        requestId: record.requestId,
+        baseRequestId: record.baseRequestId,
+        provider: profile.protocol,
+        model: profile.model,
+        code: appError.code,
+        durationMs: Date.now() - startedAt,
+      })
+
+      this.callbacks.sendAiError({ requestId: record.requestId, error: appError })
+    }
+  }
+
+  private async finalizeAndVerifyAnswer(
+    record: ManagedRequestRecord,
+    snapshot: ContextSnapshot,
+    profile: NonNullable<ReturnType<SettingsService['getActiveProfile']>>,
+    signal: AbortSignal,
+  ): Promise<AnswerPayload> {
+    const fallbackTitle = this.getFallbackTitle(snapshot)
+    let modelRetryUsed = false
+
+    let parsed = parseModelAnswerJson(record.rawStreamBuffer, record.actionId, fallbackTitle)
+    if (parsed.ok && parsed.repairedLocally) {
+      this.logger?.info('requests', {
+        requestId: record.requestId,
+        code: 'E_SCHEMA_INVALID',
+        retryKind: 'local',
+        message: '本地 JSON 修复成功',
+      })
+    }
+
+    // Schema 模型修复重试（最多 1 次，且与证据修复共享配额）
+    if (!parsed.ok) {
+      modelRetryUsed = true
+      this.logger?.warn('requests', {
+        requestId: record.requestId,
+        code: 'E_SCHEMA_INVALID',
+        retryKind: 'model',
+        message: '发起一次模型 JSON 修复重试',
+      })
+      const repairPrompt = buildSchemaRepairPrompt(record.rawStreamBuffer)
+      const repairedRaw = await this.collectStreamText(
+        {
+          profile,
+          system: repairPrompt.system,
+          messages: repairPrompt.messages,
+          maxOutputTokens: profile.maxOutputTokens,
+          temperature: 0,
+          jsonMode: profile.jsonMode,
+        },
+        signal,
+      )
+      parsed = parseModelAnswerJson(repairedRaw, record.actionId, fallbackTitle)
+      if (!parsed.ok) {
+        return buildSchemaFallbackAnswer(record.rawStreamBuffer, record.actionId, fallbackTitle)
+      }
+    }
+
+    let answer = parsed.answer
+    const verification = verifyEvidenceAgainstContext(answer.evidenceSpan, snapshot)
+
+    if (verification.status === 'matched') {
+      if (verification.matchMode === 'punctuationLocal') {
+        this.logger?.info('requests', {
+          requestId: record.requestId,
+          code: 'E_EVIDENCE_MISMATCH',
+          retryKind: 'local',
+          message: '标点空白归一化本地重匹配成功',
+        })
+      }
+      return answer
+    }
+
+    if (verification.status === 'empty') {
+      return {
+        ...answer,
+        evidenceUnverified: true,
+      }
+    }
+
+    // 证据未匹配：若尚未消耗模型修复配额，发起一次证据模型重试
+    if (!modelRetryUsed) {
+      this.logger?.warn('requests', {
+        requestId: record.requestId,
+        code: 'E_EVIDENCE_MISMATCH',
+        retryKind: 'model',
+        message: '发起一次证据模型修复重试',
+      })
+      const corpus = collectEnabledEvidenceCorpus(snapshot)
+      const repairPrompt = buildEvidenceRepairPrompt({
+        previousJson: JSON.stringify(answer),
+        evidenceSources: corpus,
+      })
+      const repairedRaw = await this.collectStreamText(
+        {
+          profile,
+          system: repairPrompt.system,
+          messages: repairPrompt.messages,
+          maxOutputTokens: profile.maxOutputTokens,
+          temperature: 0,
+          jsonMode: profile.jsonMode,
+        },
+        signal,
+      )
+      const repairedParsed = parseModelAnswerJson(repairedRaw, record.actionId, fallbackTitle)
+      if (repairedParsed.ok) {
+        const recheck = verifyEvidenceAgainstContext(repairedParsed.answer.evidenceSpan, snapshot)
+        if (recheck.status === 'matched') {
+          return repairedParsed.answer
+        }
+        answer = repairedParsed.answer
+      }
+    }
+
+    // 重试后仍未匹配：置信度降为 low 并标记 evidenceUnverified
+    return {
+      ...answer,
+      confidence: 'low',
+      evidenceUnverified: true,
+    }
+  }
+
+  private async collectStreamText(
+    req: Parameters<ProviderPort['stream']>[0],
+    signal: AbortSignal,
+  ): Promise<string> {
+    let out = ''
+    try {
+      for await (const delta of this.providerPort.stream(req, signal)) {
+        if (signal.aborted) break
+        if (delta.type === 'text') {
+          out += delta.text
+        }
+      }
+    } catch {
+      // 模型修复重试异常时退回上一次降级处理，不覆盖主流程错误
+    }
+    return out
+  }
+
+  private disposeActiveConversation(): void {
+    if (!this.conversation) return
+    for (const req of this.conversation.requests.values()) {
+      this.clearReadyTimer(req)
+      req.abortController?.abort()
+      req.abortController = null
+      req.status = 'closed'
+    }
+    this.conversation.requests.clear()
+    this.conversation = null
+  }
+
+  private clearReadyTimer(record: ManagedRequestRecord): void {
+    if (record.readyTimer) {
+      clearTimeout(record.readyTimer)
+      record.readyTimer = null
+    }
+  }
+
+  private isCurrentRequest(requestId: string): boolean {
+    return this.conversation?.currentRequestId === requestId
+  }
+
+  private getCurrentManagedRequest(requestId: string): ManagedRequestRecord | null {
+    if (!this.conversation || this.conversation.currentRequestId !== requestId) {
+      return null
+    }
+    return this.conversation.requests.get(requestId) ?? null
+  }
+
+  private requireCompletedRequest(
+    requestId: string,
+  ): ManagedRequestRecord & { answer: AnswerPayload } {
+    if (!this.conversation) {
+      throw new GlossaeError('E_REQUEST_NOT_FOUND', '当前对话快照不存在或已释放')
+    }
+    const record = this.conversation.requests.get(requestId)
+    if (!record) {
+      throw new GlossaeError('E_REQUEST_NOT_FOUND', '指定请求不存在或已释放')
+    }
+    if (record.status !== 'done' || !record.answer) {
+      throw new GlossaeError('E_REQUEST_STATE', '当前回答尚未完成')
+    }
+    return record as ManagedRequestRecord & { answer: AnswerPayload }
+  }
+
+  private getFallbackTitle(snapshot: ContextSnapshot): string {
+    return sliceByCodePoints(snapshot.selection.trim() || snapshot.windowTitle || 'Glossae', 40)
+  }
+}
+
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}

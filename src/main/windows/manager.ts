@@ -1,8 +1,22 @@
 import path from 'node:path'
-import { BrowserWindow, nativeTheme, shell, type BrowserWindowConstructorOptions } from 'electron'
+import {
+  BrowserWindow,
+  nativeTheme,
+  screen,
+  shell,
+  type BrowserWindowConstructorOptions,
+} from 'electron'
 import { isSendAllowedForSurface, type SendChannel, type WindowSurface } from '@contracts/channels'
 import type { IpcSendMap } from '@contracts/ipc'
-import type { RuntimeConfigView, SettingsSection } from '@contracts/types'
+import type {
+  ContextSnapshot,
+  Rect,
+  ResultOpenPayload,
+  RuntimeConfigView,
+  SelectionSnapshot,
+  SettingsSection,
+} from '@contracts/types'
+import { computeFloatingWindowPosition } from '@core/context/placement'
 import type { IpcSenderContext } from '../ipc/router'
 import type { StructuredLogger } from '../services/logger'
 
@@ -38,8 +52,8 @@ const SURFACE_SPECS: Readonly<Record<WindowSurface, WindowSizeSpec>> = {
     resizable: true,
   },
   toolbar: {
-    width: 360,
-    height: 52,
+    width: 480,
+    height: 260,
     frame: false,
     transparent: true,
     alwaysOnTop: true,
@@ -94,6 +108,7 @@ interface ManagedWindowEntry {
   surface: WindowSurface
   window: BrowserWindow
   loaded: boolean
+  loadCount: number
   pendingSends: Array<{ channel: SendChannel; payload: unknown }>
 }
 
@@ -103,6 +118,8 @@ export interface WindowManagerOptions {
   rendererDevUrl?: string
   isDev: boolean
   logger?: StructuredLogger
+  onResultPanelReloaded?: () => void
+  onToolbarReloaded?: () => void
 }
 
 export class WindowManager {
@@ -111,9 +128,13 @@ export class WindowManager {
   private readonly senderToSurface = new Map<number, WindowSurface>()
   private currentSettingsSection: SettingsSection = 'general'
   private isQuitting = false
+  private onResultPanelReloaded?: () => void
+  private onToolbarReloaded?: () => void
 
   constructor(options: WindowManagerOptions) {
     this.options = options
+    this.onResultPanelReloaded = options.onResultPanelReloaded
+    this.onToolbarReloaded = options.onToolbarReloaded
     nativeTheme.on('updated', () => {
       const bg = nativeTheme.shouldUseDarkColors ? '#11141a' : '#f7f8fa'
       for (const [surface, entry] of this.singleWindows.entries()) {
@@ -122,6 +143,14 @@ export class WindowManager {
         }
       }
     })
+  }
+
+  setReloadCallbacks(callbacks: {
+    onResultPanelReloaded?: () => void
+    onToolbarReloaded?: () => void
+  }): void {
+    this.onResultPanelReloaded = callbacks.onResultPanelReloaded
+    this.onToolbarReloaded = callbacks.onToolbarReloaded
   }
 
   markQuitting(): void {
@@ -171,6 +200,62 @@ export class WindowManager {
       entry.window.focus()
     }
     return entry.window
+  }
+
+  /**
+   * 在选区附近以 showInactive() 显示悬浮工具栏（不抢焦点），并推送选区与语境快照。
+   */
+  showToolbarAt(selection: SelectionSnapshot, context: ContextSnapshot): BrowserWindow {
+    const entry = this.ensureSingleWindow('toolbar', { show: false })
+    this.positionNearAnchor(entry.window, selection.bounds)
+    entry.window.setAlwaysOnTop(true, 'floating')
+    entry.window.showInactive()
+    this.sendToEntry(entry, 'selection:changed', selection)
+    this.sendToEntry(entry, 'context:changed', context)
+    return entry.window
+  }
+
+  /**
+   * 隐藏悬浮工具栏并向工具栏发送 toolbar:hide。
+   */
+  hideToolbar(selectionId: string): void {
+    const entry = this.singleWindows.get('toolbar')
+    if (!entry || entry.window.isDestroyed()) return
+    this.sendToEntry(entry, 'toolbar:hide', { selectionId })
+    entry.window.hide()
+  }
+
+  /**
+   * 以 showInactive() 打开结果面板（首次出现不抢焦点，AC-11），贴近选区定位并推送 result:open。
+   */
+  openResultPanel(payload: ResultOpenPayload, anchorBounds?: Rect): BrowserWindow {
+    const entry = this.ensureSingleWindow('result', { show: false })
+    if (!entry.window.isVisible()) {
+      this.positionNearAnchor(entry.window, anchorBounds)
+    }
+    entry.window.setAlwaysOnTop(true, 'floating')
+    entry.window.showInactive()
+    this.sendToEntry(entry, 'result:open', payload)
+    return entry.window
+  }
+
+  hideResultPanel(): void {
+    const entry = this.singleWindows.get('result')
+    if (!entry || entry.window.isDestroyed()) return
+    entry.window.hide()
+  }
+
+  private positionNearAnchor(win: BrowserWindow, anchorBounds?: Rect): void {
+    const cursor = screen.getCursorScreenPoint()
+    const anchor: Rect = anchorBounds ?? { x: cursor.x, y: cursor.y, width: 12, height: 18 }
+    const display = screen.getDisplayNearestPoint({ x: anchor.x, y: anchor.y })
+    const [width, height] = win.getSize()
+    const pos = computeFloatingWindowPosition({
+      anchorBounds: anchor,
+      windowSize: { width: width ?? 480, height: height ?? 320 },
+      workArea: display.workArea,
+    })
+    win.setPosition(pos.x, pos.y, false)
   }
 
   getWindow(surface: WindowSurface): BrowserWindow | null {
@@ -254,6 +339,7 @@ export class WindowManager {
       surface,
       window: win,
       loaded: false,
+      loadCount: 0,
       pendingSends: [],
     }
     this.singleWindows.set(surface, entry)
@@ -295,6 +381,9 @@ export class WindowManager {
 
     win.webContents.on('did-finish-load', () => {
       entry.loaded = true
+      entry.loadCount += 1
+      const isReload = entry.loadCount > 1
+
       const queue = entry.pendingSends.splice(0, entry.pendingSends.length)
       for (const msg of queue) {
         if (!win.isDestroyed()) {
@@ -303,6 +392,12 @@ export class WindowManager {
       }
       if (surface === 'settings' && queue.every((m) => m.channel !== 'settings:navigate')) {
         win.webContents.send('settings:navigate', { section: this.currentSettingsSection })
+      }
+      if (isReload && surface === 'result') {
+        this.onResultPanelReloaded?.()
+      }
+      if (isReload && surface === 'toolbar') {
+        this.onToolbarReloaded?.()
       }
     })
 

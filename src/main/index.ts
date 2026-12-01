@@ -1,17 +1,23 @@
 import path from 'node:path'
 import { app, Menu, nativeTheme, Tray } from 'electron'
+import type { SelectionSnapshot } from '@contracts/types'
 import { bindRouterToElectronIpc, createElectronIpcPlatformHelpers } from './ipc/electron-ipc'
-import { createM0IpcRouter } from './ipc/handlers'
+import { createAppIpcRouter } from './ipc/handlers'
 import { ElectronPermissionAdapter } from './platform/permission'
 import { ElectronSecretAdapter } from './platform/secret'
+import { ElectronSelectionAdapter } from './platform/selection'
 import { createTrayNativeImage } from './platform/tray-icon'
+import { ElectronWindowAdapter } from './platform/window'
+import { CompositeProviderAdapter } from './providers/registry'
 import { StructuredLogger } from './services/logger'
+import { RequestPipelineService } from './services/requests'
+import { SelectionContextService } from './services/selection'
 import { SettingsService } from './services/settings'
 import { resolvePreloadPath, resolveRendererHtmlPath, WindowManager } from './windows/manager'
 
 /**
- * Glossae 主进程入口：单实例锁、日志、安全存储、设置服务、IPC 路由、7 窗口管理器与系统托盘。
- * 遵循 PROJECT-SPEC.md 4.1、6.8、8.2、8.4 与 M0 验收退出条件。
+ * Glossae 主进程入口：单实例锁、日志、安全存储、设置服务、划词监听、双协议模型适配、
+ * 统一请求管线、IPC 路由、7 窗口管理器与系统托盘。
  */
 
 if (process.env.GLOSSAE_USER_DATA_DIR) {
@@ -20,6 +26,7 @@ if (process.env.GLOSSAE_USER_DATA_DIR) {
 
 let tray: Tray | null = null
 let windowManager: WindowManager | null = null
+let selectionAdapter: ElectronSelectionAdapter | null = null
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 
@@ -35,11 +42,12 @@ if (!hasSingleInstanceLock) {
   })
 
   app.on('before-quit', () => {
+    selectionAdapter?.stop()
     windowManager?.markQuitting()
   })
 
   app.on('window-all-closed', () => {
-    // 桌面阅读助手常驻托盘，关闭所有窗口后不退出应用
+    // 桌面阅读助手常驻托盘，关闭所有窗口后保持后台运行
   })
 
   app.on('activate', () => {
@@ -55,6 +63,7 @@ function bootstrapMainProcess(): void {
   const logger = new StructuredLogger(path.join(userDataDir, 'logs'), appVersion)
   const secretPort = new ElectronSecretAdapter()
   const permissionPort = new ElectronPermissionAdapter()
+  const windowPort = new ElectronWindowAdapter()
 
   windowManager = new WindowManager({
     preloadPath: resolvePreloadPath(__dirname),
@@ -83,14 +92,81 @@ function bootstrapMainProcess(): void {
     },
   })
 
-  // 启动时立即将持久化主题同步到 Electron 原生窗口主题，使 macOS/Windows 标题栏与内容区一致
+  // 启动时立即同步持久化主题到 Electron 原生窗口主题
   nativeTheme.themeSource = settingsService.getSettingsView().theme
 
+  const providerPort = new CompositeProviderAdapter({
+    getApiKey: (profileId) => settingsService.getDecryptedApiKey(profileId),
+  })
+
+  const selectionService = new SelectionContextService({
+    settingsService,
+    onSelectionShow: (selection, context) => {
+      windowManager?.showToolbarAt(selection, context)
+    },
+    onContextChanged: (context) => {
+      windowManager?.sendToSurface('toolbar', 'context:changed', context)
+    },
+    onToolbarHide: (selectionId) => {
+      windowManager?.hideToolbar(selectionId)
+    },
+  })
+
   const platformHelpers = createElectronIpcPlatformHelpers(windowManager)
-  const router = createM0IpcRouter({
+
+  const requestPipeline = new RequestPipelineService({
+    settingsService,
+    selectionService,
+    providerPort,
+    windowPort,
+    logger,
+    callbacks: {
+      openResultPanel: (payload, anchorBounds) => {
+        windowManager?.openResultPanel(payload, anchorBounds)
+      },
+      closeResultPanel: () => {
+        windowManager?.hideResultPanel()
+      },
+      hideToolbar: (selectionId) => {
+        windowManager?.hideToolbar(selectionId)
+      },
+      sendAiStarted: (payload) => {
+        windowManager?.sendToSurface('result', 'ai:started', payload)
+      },
+      sendAiDelta: (payload) => {
+        windowManager?.sendToSurface('result', 'ai:delta', payload)
+      },
+      sendAiDone: (payload) => {
+        windowManager?.sendToSurface('result', 'ai:done', payload)
+      },
+      sendAiError: (payload) => {
+        windowManager?.sendToSurface('result', 'ai:error', payload)
+      },
+      writeClipboardText: platformHelpers.writeClipboardText,
+      openExternalUrl: platformHelpers.openExternal,
+    },
+  })
+
+  windowManager.setReloadCallbacks({
+    onResultPanelReloaded: () => {
+      requestPipeline.handleResultPanelReloaded()
+    },
+    onToolbarReloaded: () => {
+      const current = selectionService.getCurrent()
+      if (current && !current.frozen) {
+        windowManager?.sendToSurface('toolbar', 'selection:changed', current.selection)
+        windowManager?.sendToSurface('toolbar', 'context:changed', current.context)
+      }
+    },
+  })
+
+  const router = createAppIpcRouter({
     userDataDir,
     settingsService,
     permissionPort,
+    providerPort,
+    selectionService,
+    requestPipeline,
     openSettingsWindow: (section) => {
       windowManager?.openSettings(section)
     },
@@ -101,10 +177,39 @@ function bootstrapMainProcess(): void {
   bindRouterToElectronIpc(router, windowManager, logger)
   createAppTray(windowManager)
 
-  // M0 阶段及首次启动引导（onboardingCompleted = false）默认打开设置窗口
-  windowManager.openSettings('general')
+  // 启动全局划词监听
+  selectionAdapter = new ElectronSelectionAdapter({
+    windowPort,
+    logger,
+    onExternalScroll: () => {
+      selectionService.hideActiveToolbar()
+    },
+  })
+  selectionAdapter.start((snapshot, handle) => {
+    selectionService.handleSelectionDetected(snapshot, handle)
+  })
 
-  logger.info('app', { message: 'Glossae M0 main process ready' })
+  // 仅在 E2E 测试环境下暴露主进程选区注入钩子，不面向 renderer 或生产环境
+  if (process.env.GLOSSAE_E2E_HOOKS === '1') {
+    ;(
+      globalThis as unknown as {
+        __glossaeE2e?: {
+          emitSelection: (snapshot: SelectionSnapshot, handle?: unknown) => boolean
+        }
+      }
+    ).__glossaeE2e = {
+      emitSelection: (snapshot, handle) =>
+        selectionService.handleSelectionDetected(snapshot, handle),
+    }
+  }
+
+  // 首次启动引导或尚未配置模型档案时打开设置窗口；已有配置时静默常驻托盘
+  const initialView = settingsService.getSettingsView()
+  if (!initialView.onboardingCompleted || !initialView.activeProfileId) {
+    windowManager.openSettings('general')
+  }
+
+  logger.info('app', { message: 'Glossae M1a main process ready' })
 }
 
 function createAppTray(manager: WindowManager): void {
@@ -130,6 +235,7 @@ function createAppTray(manager: WindowManager): void {
     {
       label: '退出 Glossae',
       click: () => {
+        selectionAdapter?.stop()
         manager.markQuitting()
         app.quit()
       },

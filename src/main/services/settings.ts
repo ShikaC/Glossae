@@ -148,6 +148,10 @@ export class SettingsService {
     return this.state.profiles.find((p) => p.id === this.state.activeProfileId) ?? null
   }
 
+  getProfileById(profileId: string): ModelProfile | null {
+    return this.state.profiles.find((p) => p.id === profileId) ?? null
+  }
+
   /**
    * 仅由搜索首次选择引擎时写入默认引擎，并广播 RuntimeConfigView。
    */
