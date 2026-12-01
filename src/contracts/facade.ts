@@ -1,0 +1,51 @@
+/**
+ * renderer 可用的纯领域规则重导出门面，严禁在此复制业务逻辑。
+ * 遵循 PROJECT-SPEC.md 8.2 与 8.3。
+ */
+export {
+  ACTION_IDS,
+  ACTION_REGISTRY,
+  getActionDefinition,
+  isModelActionId,
+  MODEL_ACTION_IDS,
+} from '../core/actions/index'
+export { extractStreamingCoreMeaning } from '../core/answer/index'
+export {
+  codePointLength,
+  DEFAULT_CONTEXT_BUDGET_TOKENS,
+  DOCUMENT_ANCHOR_LENGTH,
+  estimateTokens,
+  LONG_SELECTION_THRESHOLD,
+} from '../core/context/index'
+export {
+  buildDedupeKey,
+  normalizeDomain,
+  normalizeTerm,
+  sanitizeFileNameSegment,
+} from '../core/glossary/index'
+export {
+  canPurgeDraft,
+  DEFAULT_DRAFT_RETENTION_DAYS,
+  DRAFT_BATCH_LIMIT,
+  DRAFT_QUEUE_LIMIT,
+  DRAFT_STATUSES,
+  validateDraftReview,
+} from '../core/review/index'
+export {
+  MIN_AVAILABLE_CONTEXT_WINDOW,
+  MODEL_PROFILE_DEFAULTS,
+  validateModelProfileInput,
+} from '../core/routing/index'
+export {
+  BUILTIN_SEARCH_ENGINES,
+  createDefaultSearchEngines,
+  resolveSearchUrl,
+  validateSearchTemplate,
+} from '../core/search/index'
+export {
+  CURRENT_CONFIG_VERSION,
+  extractApiKeyLastFour,
+  isValidObsidianFileNameTemplate,
+  isValidObsidianRelativeFolder,
+  resolveUiLanguage,
+} from '../core/settings/index'
