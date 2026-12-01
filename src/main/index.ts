@@ -1,9 +1,10 @@
 import path from 'node:path'
-import { app, Menu, nativeImage, Tray } from 'electron'
+import { app, Menu, nativeTheme, Tray } from 'electron'
 import { bindRouterToElectronIpc, createElectronIpcPlatformHelpers } from './ipc/electron-ipc'
 import { createM0IpcRouter } from './ipc/handlers'
 import { ElectronPermissionAdapter } from './platform/permission'
 import { ElectronSecretAdapter } from './platform/secret'
+import { createTrayNativeImage } from './platform/tray-icon'
 import { StructuredLogger } from './services/logger'
 import { SettingsService } from './services/settings'
 import { resolvePreloadPath, resolveRendererHtmlPath, WindowManager } from './windows/manager'
@@ -12,6 +13,10 @@ import { resolvePreloadPath, resolveRendererHtmlPath, WindowManager } from './wi
  * Glossae 主进程入口：单实例锁、日志、安全存储、设置服务、IPC 路由、7 窗口管理器与系统托盘。
  * 遵循 PROJECT-SPEC.md 4.1、6.8、8.2、8.4 与 M0 验收退出条件。
  */
+
+if (process.env.GLOSSAE_USER_DATA_DIR) {
+  app.setPath('userData', process.env.GLOSSAE_USER_DATA_DIR)
+}
 
 let tray: Tray | null = null
 let windowManager: WindowManager | null = null
@@ -73,7 +78,13 @@ function bootstrapMainProcess(): void {
         logger.warn('app', { message: '同步开机自启设置失败' })
       }
     },
+    onThemeChanged: (theme) => {
+      nativeTheme.themeSource = theme
+    },
   })
+
+  // 启动时立即将持久化主题同步到 Electron 原生窗口主题，使 macOS/Windows 标题栏与内容区一致
+  nativeTheme.themeSource = settingsService.getSettingsView().theme
 
   const platformHelpers = createElectronIpcPlatformHelpers(windowManager)
   const router = createM0IpcRouter({
@@ -97,18 +108,7 @@ function bootstrapMainProcess(): void {
 }
 
 function createAppTray(manager: WindowManager): void {
-  // 使用内联 16x16 极简模板图标，避免外部资源缺失导致托盘创建失败
-  const iconSvg =
-    '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">' +
-    '<rect x="1.5" y="1.5" width="13" height="13" rx="3.5" fill="#111827"/>' +
-    '<text x="8" y="11.5" text-anchor="middle" font-size="9" font-family="sans-serif" fill="#ffffff">G</text>' +
-    '</svg>'
-  const icon = nativeImage.createFromDataURL(
-    `data:image/svg+xml;base64,${Buffer.from(iconSvg).toString('base64')}`,
-  )
-  if (process.platform === 'darwin') {
-    icon.setTemplateImage(true)
-  }
+  const icon = createTrayNativeImage()
 
   tray = new Tray(icon)
   tray.setToolTip('Glossae')

@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { BrowserWindow, shell, type BrowserWindowConstructorOptions } from 'electron'
+import { BrowserWindow, nativeTheme, shell, type BrowserWindowConstructorOptions } from 'electron'
 import { isSendAllowedForSurface, type SendChannel, type WindowSurface } from '@contracts/channels'
 import type { IpcSendMap } from '@contracts/ipc'
 import type { RuntimeConfigView, SettingsSection } from '@contracts/types'
@@ -114,6 +114,14 @@ export class WindowManager {
 
   constructor(options: WindowManagerOptions) {
     this.options = options
+    nativeTheme.on('updated', () => {
+      const bg = nativeTheme.shouldUseDarkColors ? '#11141a' : '#f7f8fa'
+      for (const [surface, entry] of this.singleWindows.entries()) {
+        if (!SURFACE_SPECS[surface].transparent && !entry.window.isDestroyed()) {
+          entry.window.setBackgroundColor(bg)
+        }
+      }
+    })
   }
 
   markQuitting(): void {
@@ -217,6 +225,9 @@ export class WindowManager {
       minHeight: spec.minHeight,
       frame: spec.frame,
       transparent: spec.transparent ?? false,
+      ...(spec.transparent
+        ? {}
+        : { backgroundColor: nativeTheme.shouldUseDarkColors ? '#11141a' : '#f7f8fa' }),
       alwaysOnTop: spec.alwaysOnTop ?? false,
       resizable: spec.resizable,
       show: false,

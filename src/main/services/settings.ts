@@ -41,6 +41,7 @@ export interface SettingsServiceOptions {
   knowledgeStatusProvider?: () => KnowledgeStatus
   onRuntimeConfigChanged?: (config: RuntimeConfigView) => void
   onLaunchAtLoginChanged?: (enabled: boolean) => void
+  onThemeChanged?: (theme: PersistedSettings['theme']) => void
 }
 
 export class SettingsService {
@@ -51,6 +52,7 @@ export class SettingsService {
   private readonly knowledgeStatusProvider: () => KnowledgeStatus
   private readonly onRuntimeConfigChanged?: (config: RuntimeConfigView) => void
   private readonly onLaunchAtLoginChanged?: (enabled: boolean) => void
+  private readonly onThemeChanged?: (theme: PersistedSettings['theme']) => void
   private state: PersistedSettings
 
   constructor(options: SettingsServiceOptions) {
@@ -60,6 +62,7 @@ export class SettingsService {
     this.logger = options.logger
     this.onRuntimeConfigChanged = options.onRuntimeConfigChanged
     this.onLaunchAtLoginChanged = options.onLaunchAtLoginChanged
+    this.onThemeChanged = options.onThemeChanged
     this.knowledgeStatusProvider =
       options.knowledgeStatusProvider ?? (() => this.createDefaultKnowledgeStatus())
 
@@ -285,11 +288,16 @@ export class SettingsService {
     }
 
     const launchAtLoginChanged = this.state.launchAtLogin !== validated.data.launchAtLogin
+    const themeChanged = this.state.theme !== validated.data.theme
     this.state = validated.data
     this.persistAtomic(this.state)
 
     if (launchAtLoginChanged) {
       this.onLaunchAtLoginChanged?.(this.state.launchAtLogin)
+    }
+
+    if (themeChanged) {
+      this.onThemeChanged?.(this.state.theme)
     }
 
     this.onRuntimeConfigChanged?.(this.getRuntimeConfigView())

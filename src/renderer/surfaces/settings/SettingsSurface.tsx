@@ -72,10 +72,23 @@ export function SettingsSurface() {
   const [permissions, setPermissions] = useState<PermissionStatus | null>(null)
   const [section, setSection] = useState<SettingsSection>('general')
   const [statusMessage, setStatusMessage] = useState<{
+    id: number
     kind: 'success' | 'error'
     text: string
   } | null>(null)
   const [saving, setSaving] = useState(false)
+
+  function showToast(kind: 'success' | 'error', text: string): void {
+    setStatusMessage({ id: Date.now(), kind, text })
+  }
+
+  useEffect(() => {
+    if (!statusMessage) return
+    const timer = window.setTimeout(() => {
+      setStatusMessage((prev) => (prev?.id === statusMessage.id ? null : prev))
+    }, 4500)
+    return () => window.clearTimeout(timer)
+  }, [statusMessage])
 
   // 模型密钥暂存编辑态：仅在用户点击保存时经 apiKeyWrites 传入主进程，不写回持久化视图
   const [pendingApiKeys, setPendingApiKeys] = useState<Record<string, string>>({})
@@ -101,7 +114,7 @@ export function SettingsSurface() {
       } catch (err) {
         if (!active) return
         const appErr = err as AppError
-        setStatusMessage({ kind: 'error', text: appErr.message || '加载设置失败' })
+        showToast('error', appErr.message || '加载设置失败')
       }
     }
     void load()
@@ -140,13 +153,10 @@ export function SettingsSurface() {
       setExcludedAppsText(updated.excludedApps.join('\n'))
       setOcrLanguagesText(updated.context.ocrLanguages.join(', '))
       setPendingApiKeys({})
-      setStatusMessage({ kind: 'success', text: successText ?? t.app.saved })
+      showToast('success', successText ?? t.app.saved)
     } catch (err) {
       const appErr = err as AppError
-      setStatusMessage({
-        kind: 'error',
-        text: `${appErr.code ?? 'ERROR'}: ${appErr.message ?? '保存失败'}`,
-      })
+      showToast('error', `${appErr.code ?? 'ERROR'}: ${appErr.message ?? '保存失败'}`)
     } finally {
       setSaving(false)
     }
@@ -206,7 +216,7 @@ export function SettingsSurface() {
     for (const input of inputs) {
       const err = validateModelProfileInput(input)
       if (err) {
-        setStatusMessage({ kind: 'error', text: `${err.code}: ${err.message}` })
+        showToast('error', `${err.code}: ${err.message}`)
         return
       }
     }
@@ -233,16 +243,13 @@ export function SettingsSurface() {
     try {
       const result = await window.glossae.invoke('model:test', { profileId })
       if (result.ok) {
-        setStatusMessage({ kind: 'success', text: `OK (${result.latencyMs}ms)` })
+        showToast('success', `OK (${result.latencyMs}ms)`)
       } else {
-        setStatusMessage({
-          kind: 'error',
-          text: result.error?.message ?? '测试连接失败',
-        })
+        showToast('error', result.error?.message ?? '测试连接失败')
       }
     } catch (err) {
       const appErr = err as AppError
-      setStatusMessage({ kind: 'error', text: appErr.message ?? '测试连接失败' })
+      showToast('error', appErr.message ?? '测试连接失败')
     }
   }
 
@@ -267,15 +274,15 @@ export function SettingsSurface() {
 
   async function handleCopyObsidianTemplate(): Promise<void> {
     await window.glossae.invoke('clipboard:writeText', { text: OBSIDIAN_TEMPLATE_PREVIEW })
-    setStatusMessage({ kind: 'success', text: t.app.copied })
+    showToast('success', t.app.copied)
   }
 
   async function handleTestSearchTemplate(): Promise<void> {
     const res = await window.glossae.invoke('search:test', { template: customEngineTemplate })
     if (res.ok) {
-      setStatusMessage({ kind: 'success', text: `OK: ${res.resolvedUrl ?? ''}` })
+      showToast('success', `OK: ${res.resolvedUrl ?? ''}`)
     } else {
-      setStatusMessage({ kind: 'error', text: res.error?.message ?? '模板校验失败' })
+      showToast('error', res.error?.message ?? '模板校验失败')
     }
   }
 
@@ -285,10 +292,7 @@ export function SettingsSurface() {
     const template = customEngineTemplate.trim()
     const check = await window.glossae.invoke('search:test', { template })
     if (!check.ok || !name) {
-      setStatusMessage({
-        kind: 'error',
-        text: !name ? '引擎名称不能为空' : (check.error?.message ?? '模板无效'),
-      })
+      showToast('error', !name ? '引擎名称不能为空' : (check.error?.message ?? '模板无效'))
       return
     }
     const maxOrder = settings.search.engines.reduce((m, e) => Math.max(m, e.order), 0)
@@ -396,17 +400,6 @@ export function SettingsSurface() {
           </section>
         )}
 
-        {statusMessage && (
-          <div
-            role="status"
-            className={`${styles.statusBar} ${
-              statusMessage.kind === 'success' ? styles.statusSuccess : styles.statusError
-            }`}
-          >
-            {statusMessage.text}
-          </div>
-        )}
-
         {section === 'general' && (
           <section className={styles.card}>
             <h2 className={styles.sectionTitle}>{t.nav.general}</h2>
@@ -435,12 +428,15 @@ export function SettingsSurface() {
                 <select
                   className={styles.select}
                   value={settings.theme}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const nextTheme = e.target.value as AppSettingsView['theme']
                     setSettings({
                       ...settings,
-                      theme: e.target.value as AppSettingsView['theme'],
+                      theme: nextTheme,
                     })
-                  }
+                    // 立即同步原生窗口主题（macOS/Windows 标题栏），避免内容区与标题栏割裂
+                    void savePatch({ theme: nextTheme })
+                  }}
                 >
                   <option value="system">{t.general.themeSystem}</option>
                   <option value="light">{t.general.themeLight}</option>
@@ -1177,6 +1173,27 @@ export function SettingsSurface() {
           </section>
         )}
       </main>
+
+      {statusMessage && (
+        <div className={styles.toastContainer} aria-live="polite">
+          <div
+            role="status"
+            className={`${styles.statusBar} ${
+              statusMessage.kind === 'success' ? styles.statusSuccess : styles.statusError
+            }`}
+          >
+            <span>{statusMessage.text}</span>
+            <button
+              type="button"
+              className={styles.toastClose}
+              aria-label={t.app.close}
+              onClick={() => setStatusMessage(null)}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
