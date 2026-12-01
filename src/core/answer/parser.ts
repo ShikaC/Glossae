@@ -1,0 +1,153 @@
+import { ACTION_REGISTRY, type AnswerKind, type ModelActionId } from '../actions/index'
+import type { AnswerPayload, Confidence } from './index'
+
+/**
+ * 模型 JSON 输出解析、一次本地修复（剥离 Markdown 围栏与首尾说明）与降级构造纯逻辑。
+ * 严格遵循 PROJECT-SPEC.md 6.5 与 9.2 JSON 输出契约。
+ */
+
+const VALID_KINDS = new Set<AnswerKind>(['term', 'phrase', 'sentence', 'passage', 'document'])
+const VALID_CONFIDENCES = new Set<Confidence>(['high', 'medium', 'low'])
+
+export type ParseAnswerResult =
+  | { ok: true; answer: AnswerPayload; repairedLocally: boolean }
+  | { ok: false; rawText: string; reason: string }
+
+function normalizeParsedObject(
+  value: unknown,
+  actionId: ModelActionId,
+  fallbackTitle: string,
+): AnswerPayload | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return null
+  }
+
+  const obj = value as Record<string, unknown>
+  if (typeof obj.coreMeaning !== 'string' || !obj.coreMeaning.trim()) {
+    return null
+  }
+
+  const defaultKind = ACTION_REGISTRY[actionId].defaultKind ?? 'term'
+  const rawKind = typeof obj.kind === 'string' ? (obj.kind as AnswerKind) : defaultKind
+  const kind: AnswerKind = VALID_KINDS.has(rawKind) ? rawKind : defaultKind
+
+  const rawConfidence =
+    typeof obj.confidence === 'string' ? (obj.confidence as Confidence) : 'medium'
+  const confidence: Confidence = VALID_CONFIDENCES.has(rawConfidence) ? rawConfidence : 'medium'
+
+  const title =
+    typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : fallbackTitle.trim()
+
+  const keyPoints = Array.isArray(obj.keyPoints)
+    ? obj.keyPoints.filter(
+        (item): item is string => typeof item === 'string' && item.trim().length > 0,
+      )
+    : []
+
+  const alternatives = Array.isArray(obj.alternatives)
+    ? obj.alternatives.filter(
+        (item): item is string => typeof item === 'string' && item.trim().length > 0,
+      )
+    : []
+
+  const evidenceSpan = typeof obj.evidenceSpan === 'string' ? obj.evidenceSpan.trim() : ''
+
+  const domain = typeof obj.domain === 'string' && obj.domain.trim() ? obj.domain.trim() : null
+
+  return {
+    title,
+    kind,
+    coreMeaning: obj.coreMeaning.trim(),
+    keyPoints,
+    evidenceSpan,
+    confidence,
+    alternatives,
+    domain,
+  }
+}
+
+/**
+ * 尝试剥离 Markdown 围栏与首尾解释文字，提取最外层 JSON 对象文本。
+ */
+export function repairRawJsonLocally(rawText: string): string | null {
+  let candidate = rawText.trim()
+  if (!candidate) return null
+
+  // 去除 ```json ... ``` 或 ``` ... ``` 代码块围栏
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(candidate)
+  if (fenced && fenced[1]) {
+    candidate = fenced[1].trim()
+  }
+
+  const firstBrace = candidate.indexOf('{')
+  const lastBrace = candidate.lastIndexOf('}')
+  if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
+    return null
+  }
+
+  return candidate.slice(firstBrace, lastBrace + 1).trim()
+}
+
+/**
+ * 解析模型输出 JSON：
+ * 1. 先直接 JSON.parse；
+ * 2. 失败时做一次本地修复（去围栏与首尾非 JSON 说明）后再解析；
+ * 3. 仍失败返回 ok: false，交由主进程决定是否发起最多 1 次模型修复重试。
+ */
+export function parseModelAnswerJson(
+  rawText: string,
+  actionId: ModelActionId,
+  fallbackTitle: string,
+): ParseAnswerResult {
+  const trimmed = rawText.trim()
+  if (!trimmed) {
+    return { ok: false, rawText, reason: '模型输出为空' }
+  }
+
+  try {
+    const direct = JSON.parse(trimmed) as unknown
+    const normalized = normalizeParsedObject(direct, actionId, fallbackTitle)
+    if (normalized) {
+      return { ok: true, answer: normalized, repairedLocally: false }
+    }
+  } catch {
+    // 进入本地修复分支
+  }
+
+  const repaired = repairRawJsonLocally(trimmed)
+  if (repaired) {
+    try {
+      const parsed = JSON.parse(repaired) as unknown
+      const normalized = normalizeParsedObject(parsed, actionId, fallbackTitle)
+      if (normalized) {
+        return { ok: true, answer: normalized, repairedLocally: true }
+      }
+    } catch {
+      // 本地修复后仍无法解析
+    }
+  }
+
+  return { ok: false, rawText, reason: '模型输出不符合 AnswerPayload JSON 契约' }
+}
+
+/**
+ * 当本地修复与模型修复重试仍无法解析合法 JSON 时，按 9.2 规则降级为原始文本回答。
+ */
+export function buildSchemaFallbackAnswer(
+  rawText: string,
+  actionId: ModelActionId,
+  fallbackTitle: string,
+): AnswerPayload {
+  const defaultKind = ACTION_REGISTRY[actionId].defaultKind ?? 'term'
+  return {
+    title: fallbackTitle.trim(),
+    kind: defaultKind,
+    coreMeaning: rawText.trim(),
+    keyPoints: [],
+    evidenceSpan: '',
+    confidence: 'low',
+    alternatives: [],
+    domain: null,
+    evidenceUnverified: true,
+  }
+}
