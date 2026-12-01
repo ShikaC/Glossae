@@ -1,0 +1,50 @@
+appId: com.glossae.app
+productName: Glossae
+copyright: Copyright © 2026 Glossae contributors
+
+directories:
+  output: release
+
+files:
+  - out/**/*
+  - package.json
+  - LICENSE
+
+asarUnpack:
+  - node_modules/selection-hook/**/*
+  - node_modules/active-win/**/*
+  - node_modules/better-sqlite3/**/*
+  - node_modules/onnxruntime-node/**/*
+  - node_modules/@gutenye/ocr-node/**/*
+  - node_modules/sharp/**/*
+
+npmRebuild: true
+
+mac:
+  category: public.app-category.productivity
+  target:
+    - target: dmg
+      arch:
+        - arm64
+    - target: zip
+      arch:
+        - arm64
+  hardenedRuntime: true
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  artifactName: ${productName}-Setup-${version}-${arch}.${ext}
+
+portable:
+  artifactName: ${productName}-Portable-${version}-${arch}.${ext}

@@ -1,0 +1,9 @@
+allowBuilds:
+  active-win: true
+  better-sqlite3: true
+  electron: true
+  electron-winstaller: false
+  esbuild: true
+  onnxruntime-node: true
+  selection-hook: true
+  sharp: true
