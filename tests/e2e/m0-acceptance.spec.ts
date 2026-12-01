@@ -34,7 +34,9 @@ test('M0 完整端到端真机验收', async () => {
     // 1. 验证设置窗口加载、尺寸与引导横幅可见
     await expect(page.getByRole('region', { name: 'Onboarding' })).toBeVisible()
     const winBounds = await electronApp.evaluate(({ BrowserWindow }) => {
-      const win = BrowserWindow.getAllWindows()[0]
+      const win = BrowserWindow.getAllWindows().find((w) =>
+        w.webContents.getURL().includes('surface=settings'),
+      )
       return win ? win.getBounds() : null
     })
     expect(winBounds).not.toBeNull()
@@ -57,9 +59,12 @@ test('M0 完整端到端真机验收', async () => {
     expect(trayCheck.isEmpty).toBe(false)
     expect(trayCheck.size).toEqual({ width: 16, height: 16 })
 
-    // 点击完成引导，确认横幅收起
+    // 点击完成引导，确认横幅收起，但通用页常驻的系统权限卡片仍清晰可见
     await page.getByRole('button', { name: /完成引导|Finish Setup/ }).click()
     await expect(page.getByRole('region', { name: 'Onboarding' })).toHaveCount(0)
+    await expect(page.getByRole('region', { name: 'System Permissions' })).toBeVisible()
+    await page.getByRole('button', { name: /刷新状态|Refresh Status/ }).click()
+    await expect(page.getByRole('status')).toBeVisible()
 
     // 2. 验证深色模式切换：内容区 + Electron 原生标题栏（nativeTheme）同步切换
     const themeSelect = page.locator('select').nth(1)

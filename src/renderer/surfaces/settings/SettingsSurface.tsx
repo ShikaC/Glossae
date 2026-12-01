@@ -258,6 +258,17 @@ export function SettingsSurface() {
     setPermissions(next)
   }
 
+  async function handleRefreshPermissions(): Promise<void> {
+    const next = await window.glossae.invoke('permission:status')
+    setPermissions(next)
+    showToast(
+      'success',
+      locale === 'en-US'
+        ? 'Permission status refreshed'
+        : '已刷新系统权限状态（若刚勾选辅助功能未立即生效，重启应用即可）',
+    )
+  }
+
   async function handlePickVault(): Promise<void> {
     if (!settings) return
     const res = await window.glossae.invoke('dialog:pickDirectory', { purpose: 'obsidianVault' })
@@ -401,109 +412,160 @@ export function SettingsSurface() {
         )}
 
         {section === 'general' && (
-          <section className={styles.card}>
-            <h2 className={styles.sectionTitle}>{t.nav.general}</h2>
+          <>
+            {permissions && (
+              <section className={styles.card} aria-label="System Permissions">
+                <div className={styles.profileHeader}>
+                  <h2 className={styles.sectionTitle}>
+                    {locale === 'en-US' ? 'System Permissions' : '系统权限'}
+                  </h2>
+                  <button
+                    type="button"
+                    className={styles.btn}
+                    onClick={() => void handleRefreshPermissions()}
+                  >
+                    {locale === 'en-US' ? 'Refresh Status' : '刷新状态'}
+                  </button>
+                </div>
+                <div className={styles.hint}>
+                  {locale === 'en-US'
+                    ? 'macOS requires Accessibility permission for global text selection monitoring, and Screen Recording permission for screenshot / L2 context.'
+                    : 'macOS 全局划词监听需要“辅助功能”权限，截图与 L2 前后文需要“屏幕录制”权限；授权后点击刷新状态，如系统要求生效可重启一次应用。'}
+                </div>
+                <div className={styles.actions}>
+                  <span className={styles.badge}>
+                    {t.onboarding.accessibility}: {permissions.accessibility}
+                  </span>
+                  {permissions.accessibility !== 'notRequired' && (
+                    <button
+                      type="button"
+                      className={styles.btn}
+                      onClick={() => void handleRequestPermission('accessibility')}
+                    >
+                      {t.onboarding.requestPermission}
+                    </button>
+                  )}
+                  <span className={styles.badge}>
+                    {t.onboarding.screenRecording}: {permissions.screen}
+                  </span>
+                  {permissions.screen !== 'notRequired' && (
+                    <button
+                      type="button"
+                      className={styles.btn}
+                      onClick={() => void handleRequestPermission('screen')}
+                    >
+                      {t.onboarding.requestPermission}
+                    </button>
+                  )}
+                </div>
+              </section>
+            )}
 
-            <div className={styles.fieldRow}>
-              <label className={styles.field}>
-                <span className={styles.label}>{t.general.language}</span>
-                <select
-                  className={styles.select}
-                  value={settings.language}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      language: e.target.value as AppSettingsView['language'],
-                    })
-                  }
-                >
-                  <option value="system">{t.general.languageSystem}</option>
-                  <option value="zh-CN">{t.general.languageZh}</option>
-                  <option value="en-US">{t.general.languageEn}</option>
-                </select>
-              </label>
+            <section className={styles.card}>
+              <h2 className={styles.sectionTitle}>{t.nav.general}</h2>
 
-              <label className={styles.field}>
-                <span className={styles.label}>{t.general.theme}</span>
-                <select
-                  className={styles.select}
-                  value={settings.theme}
-                  onChange={(e) => {
-                    const nextTheme = e.target.value as AppSettingsView['theme']
-                    setSettings({
-                      ...settings,
-                      theme: nextTheme,
-                    })
-                    // 立即同步原生窗口主题（macOS/Windows 标题栏），避免内容区与标题栏割裂
-                    void savePatch({ theme: nextTheme })
-                  }}
-                >
-                  <option value="system">{t.general.themeSystem}</option>
-                  <option value="light">{t.general.themeLight}</option>
-                  <option value="dark">{t.general.themeDark}</option>
-                </select>
-              </label>
-            </div>
+              <div className={styles.fieldRow}>
+                <label className={styles.field}>
+                  <span className={styles.label}>{t.general.language}</span>
+                  <select
+                    className={styles.select}
+                    value={settings.language}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        language: e.target.value as AppSettingsView['language'],
+                      })
+                    }
+                  >
+                    <option value="system">{t.general.languageSystem}</option>
+                    <option value="zh-CN">{t.general.languageZh}</option>
+                    <option value="en-US">{t.general.languageEn}</option>
+                  </select>
+                </label>
 
-            <div className={styles.fieldRow}>
-              <label className={styles.field}>
-                <span className={styles.label}>{t.general.translationTarget}</span>
+                <label className={styles.field}>
+                  <span className={styles.label}>{t.general.theme}</span>
+                  <select
+                    className={styles.select}
+                    value={settings.theme}
+                    onChange={(e) => {
+                      const nextTheme = e.target.value as AppSettingsView['theme']
+                      setSettings({
+                        ...settings,
+                        theme: nextTheme,
+                      })
+                      // 立即同步原生窗口主题（macOS/Windows 标题栏），避免内容区与标题栏割裂
+                      void savePatch({ theme: nextTheme })
+                    }}
+                  >
+                    <option value="system">{t.general.themeSystem}</option>
+                    <option value="light">{t.general.themeLight}</option>
+                    <option value="dark">{t.general.themeDark}</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className={styles.fieldRow}>
+                <label className={styles.field}>
+                  <span className={styles.label}>{t.general.translationTarget}</span>
+                  <input
+                    className={styles.input}
+                    value={settings.translationTargetLanguage}
+                    onChange={(e) =>
+                      setSettings({ ...settings, translationTargetLanguage: e.target.value })
+                    }
+                  />
+                </label>
+
+                <div className={styles.field}>
+                  <span className={styles.label}>{t.general.singleInstance}</span>
+                  <span className={styles.badge}>{t.general.singleInstanceAlwaysOn}</span>
+                </div>
+              </div>
+
+              <label className={styles.checkboxRow}>
                 <input
-                  className={styles.input}
-                  value={settings.translationTargetLanguage}
-                  onChange={(e) =>
-                    setSettings({ ...settings, translationTargetLanguage: e.target.value })
-                  }
+                  type="checkbox"
+                  checked={settings.launchAtLogin}
+                  onChange={(e) => setSettings({ ...settings, launchAtLogin: e.target.checked })}
+                />
+                <span>{t.general.launchAtLogin}</span>
+              </label>
+
+              <label className={styles.field}>
+                <span className={styles.label}>{t.general.excludedApps}</span>
+                <span className={styles.hint}>{t.general.excludedAppsHint}</span>
+                <textarea
+                  className={styles.textarea}
+                  value={excludedAppsText}
+                  onChange={(e) => setExcludedAppsText(e.target.value)}
                 />
               </label>
 
-              <div className={styles.field}>
-                <span className={styles.label}>{t.general.singleInstance}</span>
-                <span className={styles.badge}>{t.general.singleInstanceAlwaysOn}</span>
+              <div className={styles.actions}>
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnPrimary}`}
+                  disabled={saving}
+                  onClick={() =>
+                    void savePatch({
+                      language: settings.language,
+                      theme: settings.theme,
+                      translationTargetLanguage:
+                        settings.translationTargetLanguage.trim() || 'zh-CN',
+                      launchAtLogin: settings.launchAtLogin,
+                      excludedApps: excludedAppsText
+                        .split(/\r?\n/)
+                        .map((item) => item.trim())
+                        .filter(Boolean),
+                    })
+                  }
+                >
+                  {t.app.save}
+                </button>
               </div>
-            </div>
-
-            <label className={styles.checkboxRow}>
-              <input
-                type="checkbox"
-                checked={settings.launchAtLogin}
-                onChange={(e) => setSettings({ ...settings, launchAtLogin: e.target.checked })}
-              />
-              <span>{t.general.launchAtLogin}</span>
-            </label>
-
-            <label className={styles.field}>
-              <span className={styles.label}>{t.general.excludedApps}</span>
-              <span className={styles.hint}>{t.general.excludedAppsHint}</span>
-              <textarea
-                className={styles.textarea}
-                value={excludedAppsText}
-                onChange={(e) => setExcludedAppsText(e.target.value)}
-              />
-            </label>
-
-            <div className={styles.actions}>
-              <button
-                type="button"
-                className={`${styles.btn} ${styles.btnPrimary}`}
-                disabled={saving}
-                onClick={() =>
-                  void savePatch({
-                    language: settings.language,
-                    theme: settings.theme,
-                    translationTargetLanguage: settings.translationTargetLanguage.trim() || 'zh-CN',
-                    launchAtLogin: settings.launchAtLogin,
-                    excludedApps: excludedAppsText
-                      .split(/\r?\n/)
-                      .map((item) => item.trim())
-                      .filter(Boolean),
-                  })
-                }
-              >
-                {t.app.save}
-              </button>
-            </div>
-          </section>
+            </section>
+          </>
         )}
 
         {section === 'model' && (

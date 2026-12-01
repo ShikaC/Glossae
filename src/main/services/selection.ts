@@ -29,24 +29,29 @@ export interface SelectionContextServiceOptions {
   onSelectionShow: (selection: SelectionSnapshot, context: ContextSnapshot) => void
   onContextChanged: (context: ContextSnapshot) => void
   onToolbarHide: (selectionId: string) => void
+  isOwnWindowFocused?: () => boolean
   ownAppNames?: readonly string[]
 }
 
-const DEFAULT_OWN_APP_NAMES = ['glossae', 'electron']
+const DEFAULT_OWN_APP_NAMES = ['glossae']
+const SCROLL_HIDE_GRACE_MS = 300
 
 export class SelectionContextService {
   private readonly settingsService: Pick<SettingsService, 'getSettingsView'>
   private readonly onSelectionShow: (selection: SelectionSnapshot, context: ContextSnapshot) => void
   private readonly onContextChanged: (context: ContextSnapshot) => void
   private readonly onToolbarHide: (selectionId: string) => void
+  private readonly isOwnWindowFocused: () => boolean
   private readonly ownAppNames: Set<string>
   private current: ActiveSelectionRecord | null = null
+  private lastShownAt = 0
 
   constructor(options: SelectionContextServiceOptions) {
     this.settingsService = options.settingsService
     this.onSelectionShow = options.onSelectionShow
     this.onContextChanged = options.onContextChanged
     this.onToolbarHide = options.onToolbarHide
+    this.isOwnWindowFocused = options.isOwnWindowFocused ?? (() => false)
     this.ownAppNames = new Set(
       (options.ownAppNames ?? DEFAULT_OWN_APP_NAMES).map((name) => name.toLowerCase()),
     )
@@ -104,6 +109,7 @@ export class SelectionContextService {
       sourceWindowHandle: sourceWindowHandle ?? null,
       frozen: false,
     }
+    this.lastShownAt = Date.now()
 
     this.onSelectionShow(selection, context)
     return true
@@ -191,16 +197,18 @@ export class SelectionContextService {
   }
 
   /**
-   * 主进程检测到选区消失或页面滚动时隐藏工具栏。
+   * 主进程检测到选区消失或页面滚动时隐藏工具栏（选区刚弹出 300ms 内忽略触控板惯性滚轮）。
    */
   hideActiveToolbar(): void {
     if (!this.current) return
+    if (Date.now() - this.lastShownAt < SCROLL_HIDE_GRACE_MS) return
     const id = this.current.selection.id
     this.current = null
     this.onToolbarHide(id)
   }
 
   private isOwnShellApp(selection: SelectionSnapshot): boolean {
+    if (this.isOwnWindowFocused()) return true
     const appLower = selection.sourceApp.trim().toLowerCase()
     const idLower = (selection.sourceAppId ?? '').trim().toLowerCase()
     if (idLower === 'com.glossae.app') return true

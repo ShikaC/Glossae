@@ -35,6 +35,8 @@ export class ElectronSelectionAdapter implements SelectionPort {
   private readonly onExternalScroll?: () => void
   private readonly enableClipboardFallback: boolean
   private hook: SelectionHookInstance | null = null
+  private lastCallback: ((snapshot: SelectionSnapshot, handle?: unknown) => void) | null = null
+  private running = false
 
   constructor(options: ElectronSelectionAdapterOptions) {
     this.windowPort = options.windowPort
@@ -44,10 +46,15 @@ export class ElectronSelectionAdapter implements SelectionPort {
   }
 
   start(onSelection: (snapshot: SelectionSnapshot, handle?: unknown) => void): void {
-    if (this.hook) return
+    this.lastCallback = onSelection
+    if (this.running && this.hook?.isRunning()) return
     if (process.env.GLOSSAE_DISABLE_SELECTION_HOOK === '1') {
       this.logger?.info('selection', { message: 'selection-hook 已通过环境变量禁用（测试模式）' })
       return
+    }
+
+    if (this.hook) {
+      this.stop()
     }
 
     try {
@@ -78,14 +85,18 @@ export class ElectronSelectionAdapter implements SelectionPort {
         enableClipboard: this.enableClipboardFallback,
         enableMouseMoveEvent: false,
       })
+      this.running = started
 
       if (!started) {
         this.logger?.warn('selection', {
           code: 'E_PERMISSION_ACCESSIBILITY',
           message: 'selection-hook 启动未就绪，可能缺少辅助功能权限',
         })
+      } else {
+        this.logger?.info('selection', { message: 'selection-hook 划词监听已启动' })
       }
     } catch (err) {
+      this.running = false
       this.logger?.warn('selection', {
         code: 'E_SELECTION_UNAVAILABLE',
         message: err instanceof Error ? err.message : '加载 selection-hook 失败',
@@ -93,7 +104,15 @@ export class ElectronSelectionAdapter implements SelectionPort {
     }
   }
 
+  ensureStarted(): void {
+    if (this.running && this.hook?.isRunning()) return
+    if (this.lastCallback) {
+      this.start(this.lastCallback)
+    }
+  }
+
   stop(): void {
+    this.running = false
     if (!this.hook) return
     try {
       this.hook.stop()
@@ -114,12 +133,21 @@ export class ElectronSelectionAdapter implements SelectionPort {
 
     const activeWin = await this.windowPort.getActiveWindow()
     const bounds = extractSelectionDipBounds(data)
+    const activePid =
+      typeof activeWin?.handle === 'object' && activeWin.handle !== null
+        ? (activeWin.handle as { pid?: number }).pid
+        : undefined
+    const isOwnProcess = activePid === process.pid
 
     const snapshot: SelectionSnapshot = {
       id: randomUUID(),
       text: data.text,
       sourceApp: activeWin?.appName || data.programName || 'Unknown',
-      ...(activeWin?.appId ? { sourceAppId: activeWin.appId } : {}),
+      ...(isOwnProcess
+        ? { sourceAppId: 'com.glossae.app' }
+        : activeWin?.appId
+          ? { sourceAppId: activeWin.appId }
+          : {}),
       ...(activeWin?.windowTitle ? { windowTitle: activeWin.windowTitle } : {}),
       surface: 'external',
       ...(bounds ? { bounds } : {}),

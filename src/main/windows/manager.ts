@@ -203,15 +203,28 @@ export class WindowManager {
   }
 
   /**
+   * 静默预热工具栏与结果面板窗口（不显示），确保首次划词时 20ms 内弹出且无冷加载闪烁。
+   */
+  prewarmFloatingWindows(): void {
+    this.ensureSingleWindow('toolbar', { show: false })
+    this.ensureSingleWindow('result', { show: false })
+  }
+
+  /**
    * 在选区附近以 showInactive() 显示悬浮工具栏（不抢焦点），并推送选区与语境快照。
    */
   showToolbarAt(selection: SelectionSnapshot, context: ContextSnapshot): BrowserWindow {
     const entry = this.ensureSingleWindow('toolbar', { show: false })
     this.positionNearAnchor(entry.window, selection.bounds)
-    entry.window.setAlwaysOnTop(true, 'floating')
-    entry.window.showInactive()
+    if (process.platform === 'darwin') {
+      entry.window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+      entry.window.setAlwaysOnTop(true, 'pop-up-menu')
+    } else {
+      entry.window.setAlwaysOnTop(true, 'floating')
+    }
     this.sendToEntry(entry, 'selection:changed', selection)
     this.sendToEntry(entry, 'context:changed', context)
+    entry.window.showInactive()
     return entry.window
   }
 
@@ -233,9 +246,12 @@ export class WindowManager {
     if (!entry.window.isVisible()) {
       this.positionNearAnchor(entry.window, anchorBounds)
     }
+    if (process.platform === 'darwin') {
+      entry.window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+    }
     entry.window.setAlwaysOnTop(true, 'floating')
-    entry.window.showInactive()
     this.sendToEntry(entry, 'result:open', payload)
+    entry.window.showInactive()
     return entry.window
   }
 

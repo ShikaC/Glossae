@@ -167,6 +167,9 @@ function bootstrapMainProcess(): void {
     providerPort,
     selectionService,
     requestPipeline,
+    onAccessibilityGranted: () => {
+      selectionAdapter?.ensureStarted()
+    },
     openSettingsWindow: (section) => {
       windowManager?.openSettings(section)
     },
@@ -207,6 +210,13 @@ function bootstrapMainProcess(): void {
   const initialView = settingsService.getSettingsView()
   if (!initialView.onboardingCompleted || !initialView.activeProfileId) {
     windowManager.openSettings('general')
+  }
+
+  // 启动后异步静默预热悬浮工具栏与结果面板，消除首次划词冷启动延迟（不影响首窗顺序）
+  if (process.env.GLOSSAE_E2E_HOOKS !== '1') {
+    setTimeout(() => {
+      windowManager?.prewarmFloatingWindows()
+    }, 300)
   }
 
   logger.info('app', { message: 'Glossae M1a main process ready' })

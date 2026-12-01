@@ -11,6 +11,9 @@ import type { GlossaeBridgeApi, IpcInvokeMap, IpcSendMap } from '@contracts/ipc'
 /**
  * 窄桥接预加载脚本（运行在 sandbox: true 隔离上下文）。
  * 严禁暴露 ipcRenderer；仅允许调用声明在 INVOKE_CHANNELS / SEND_CHANNELS 中的通道。
+ *
+ * 架构保护：内置状态事件前置缓冲（bufferedBeforeSubscribe），
+ * 根治主进程 did-finish-load 推送早于 React useEffect 订阅导致的首次事件丢失问题。
  */
 
 interface WireResult<T> {
@@ -21,6 +24,38 @@ interface WireResult<T> {
 
 const allowedInvokeSet = new Set<string>(INVOKE_CHANNELS)
 const allowedSendSet = new Set<string>(SEND_CHANNELS)
+
+/** 需要在窗口首次挂载前保留最新快照的状态类通道 */
+const REPLAYABLE_STATE_CHANNELS = new Set<SendChannel>([
+  'selection:changed',
+  'context:changed',
+  'result:open',
+  'settings:navigate',
+  'draft:init',
+  'knowledge:init',
+  'search:state',
+  'capture:start',
+  'capture:activate',
+  'app:runtimeConfigChanged',
+])
+
+const activeListeners = new Map<SendChannel, Set<(payload: unknown) => void>>()
+const bufferedBeforeSubscribe = new Map<SendChannel, unknown>()
+
+for (const channel of SEND_CHANNELS) {
+  ipcRenderer.on(channel, (_event: IpcRendererEvent, payload: unknown) => {
+    const listeners = activeListeners.get(channel)
+    if (listeners && listeners.size > 0) {
+      for (const fn of listeners) {
+        fn(payload)
+      }
+      return
+    }
+    if (REPLAYABLE_STATE_CHANNELS.has(channel)) {
+      bufferedBeforeSubscribe.set(channel, payload)
+    }
+  })
+}
 
 const glossaeApi: GlossaeBridgeApi = {
   async invoke<C extends InvokeChannel>(
@@ -56,12 +91,27 @@ const glossaeApi: GlossaeBridgeApi = {
     if (!allowedSendSet.has(channel)) {
       return () => undefined
     }
-    const wrapped = (_event: IpcRendererEvent, payload: IpcSendMap[C]) => {
-      listener(payload)
+    let set = activeListeners.get(channel)
+    if (!set) {
+      set = new Set()
+      activeListeners.set(channel, set)
     }
-    ipcRenderer.on(channel, wrapped)
+    const typedListener = listener as (payload: unknown) => void
+    set.add(typedListener)
+
+    // 若主进程在组件挂载前已推送过状态事件，立即同步回放一次，确保首帧不丢状态
+    if (bufferedBeforeSubscribe.has(channel)) {
+      const pending = bufferedBeforeSubscribe.get(channel) as IpcSendMap[C]
+      bufferedBeforeSubscribe.delete(channel)
+      queueMicrotask(() => {
+        if (set?.has(typedListener)) {
+          listener(pending)
+        }
+      })
+    }
+
     return () => {
-      ipcRenderer.removeListener(channel, wrapped)
+      set?.delete(typedListener)
     }
   },
 

@@ -21,6 +21,7 @@ export interface MainIpcDependencies {
   providerPort?: ProviderPort
   selectionService?: SelectionContextService
   requestPipeline?: RequestPipelineService
+  onAccessibilityGranted?: () => void
   openSettingsWindow: (section: SettingsSection) => void
   openPath: (targetPath: string) => Promise<string>
   openExternal: (url: string) => Promise<void>
@@ -45,9 +46,21 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
 
   router.register('app:getRuntimeConfig', () => deps.settingsService.getRuntimeConfigView())
 
-  router.register('permission:status', () => deps.permissionPort.getStatus())
+  router.register('permission:status', () => {
+    const status = deps.permissionPort.getStatus()
+    if (status.accessibility === 'granted' || status.accessibility === 'notRequired') {
+      deps.onAccessibilityGranted?.()
+    }
+    return status
+  })
 
-  router.register('permission:request', ({ kind }) => deps.permissionPort.request(kind))
+  router.register('permission:request', async ({ kind }) => {
+    const status = await deps.permissionPort.request(kind)
+    if (status.accessibility === 'granted' || status.accessibility === 'notRequired') {
+      deps.onAccessibilityGranted?.()
+    }
+    return status
+  })
 
   router.register('dialog:pickDirectory', async ({ purpose }) => {
     const selected = await deps.pickDirectory(purpose)
