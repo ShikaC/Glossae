@@ -1,0 +1,436 @@
+import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { GlossaeError } from '@contracts/errors'
+import {
+  createDefaultPersistedSettings,
+  persistedSettingsSchema,
+  settingsPatchSchema,
+} from '@contracts/settings'
+import type {
+  AppSettingsView,
+  KnowledgeStatus,
+  ModelProfile,
+  ModelProfileInput,
+  ModelProfileView,
+  PersistedSettings,
+  RuntimeConfigView,
+  SecretRecord,
+  SettingsPatch,
+} from '@contracts/types'
+import type { SecretPort } from '@core/ports/index'
+import { validateModelProfileInput } from '@core/routing/index'
+import {
+  CURRENT_CONFIG_VERSION,
+  extractApiKeyLastFour,
+  isValidObsidianFileNameTemplate,
+  isValidObsidianRelativeFolder,
+} from '@core/settings/index'
+import type { StructuredLogger } from './logger'
+
+/**
+ * 设置服务（单一权威）：负责 {userData}/settings.json 的加载、迁移、校验、原子持久化、
+ * 模型档案与安全密钥合并、AppSettingsView 与 RuntimeConfigView 派生及变更广播。
+ * 严格遵循 PROJECT-SPEC.md 6.8、8.9、9.4 与 AC-34。
+ */
+
+export interface SettingsServiceOptions {
+  userDataDir: string
+  secretPort: SecretPort
+  logger?: StructuredLogger
+  knowledgeStatusProvider?: () => KnowledgeStatus
+  onRuntimeConfigChanged?: (config: RuntimeConfigView) => void
+  onLaunchAtLoginChanged?: (enabled: boolean) => void
+}
+
+export class SettingsService {
+  private readonly userDataDir: string
+  private readonly settingsPath: string
+  private readonly secretPort: SecretPort
+  private readonly logger?: StructuredLogger
+  private readonly knowledgeStatusProvider: () => KnowledgeStatus
+  private readonly onRuntimeConfigChanged?: (config: RuntimeConfigView) => void
+  private readonly onLaunchAtLoginChanged?: (enabled: boolean) => void
+  private state: PersistedSettings
+
+  constructor(options: SettingsServiceOptions) {
+    this.userDataDir = options.userDataDir
+    this.settingsPath = path.join(options.userDataDir, 'settings.json')
+    this.secretPort = options.secretPort
+    this.logger = options.logger
+    this.onRuntimeConfigChanged = options.onRuntimeConfigChanged
+    this.onLaunchAtLoginChanged = options.onLaunchAtLoginChanged
+    this.knowledgeStatusProvider =
+      options.knowledgeStatusProvider ?? (() => this.createDefaultKnowledgeStatus())
+
+    fs.mkdirSync(this.userDataDir, { recursive: true })
+    this.state = this.loadOrInitialize()
+  }
+
+  getSettingsPath(): string {
+    return this.settingsPath
+  }
+
+  /**
+   * 仅供 settings 窗口调用：返回不含 secrets 与 apiKeyRef 的 AppSettingsView。
+   */
+  getSettingsView(): AppSettingsView {
+    const profiles: ModelProfileView[] = this.state.profiles.map((profile) => {
+      const secret = this.state.secrets[profile.apiKeyRef]
+      const { apiKeyRef: _ref, ...rest } = profile
+      void _ref
+      return {
+        ...rest,
+        apiKeyLastFour: secret ? secret.lastFour : null,
+      }
+    })
+
+    const { secrets: _secrets, profiles: _rawProfiles, ...appFields } = this.state
+    void _secrets
+    void _rawProfiles
+
+    return {
+      ...appFields,
+      profiles,
+      knowledgeStatus: this.knowledgeStatusProvider(),
+    }
+  }
+
+  /**
+   * 供非设置窗口使用的只读最小运行时配置视图（不含任何密钥与末四位）。
+   */
+  getRuntimeConfigView(): RuntimeConfigView {
+    const activeProfile = this.state.activeProfileId
+      ? this.state.profiles.find((p) => p.id === this.state.activeProfileId)
+      : undefined
+
+    return {
+      language: this.state.language,
+      theme: this.state.theme,
+      translationTargetLanguage: this.state.translationTargetLanguage,
+      shortcuts: { ...this.state.shortcuts },
+      model: {
+        hasProfiles: this.state.profiles.length > 0,
+        hasActiveProfile: Boolean(activeProfile),
+        activeProfileVision: Boolean(activeProfile?.vision),
+      },
+      search: {
+        activeEngineId: this.state.search.activeEngineId,
+        engines: this.state.search.engines.map((engine) => ({ ...engine })),
+      },
+      knowledge: {
+        jsonlPath: path.join(this.userDataDir, 'glossary.jsonl'),
+        obsidian: { ...this.state.knowledge.obsidian },
+        sqlite: { ...this.state.knowledge.sqlite },
+      },
+    }
+  }
+
+  /**
+   * 仅供主进程内部服务读取解密后的密钥明文，严禁透传至 IPC 或日志。
+   */
+  getDecryptedApiKey(profileId: string): string | null {
+    const profile = this.state.profiles.find((p) => p.id === profileId)
+    if (!profile) return null
+    const record = this.state.secrets[profile.apiKeyRef]
+    if (!record) return null
+    return this.secretPort.decrypt(record.ciphertext)
+  }
+
+  /**
+   * 仅供主进程内部读取完整档案（含 apiKeyRef）。
+   */
+  getActiveProfile(): ModelProfile | null {
+    if (!this.state.activeProfileId) return null
+    return this.state.profiles.find((p) => p.id === this.state.activeProfileId) ?? null
+  }
+
+  /**
+   * 仅由搜索首次选择引擎时写入默认引擎，并广播 RuntimeConfigView。
+   */
+  setActiveSearchEngineIfUnset(engineId: string): boolean {
+    if (this.state.search.activeEngineId !== null) return false
+    const exists = this.state.search.engines.some((e) => e.id === engineId && e.enabled)
+    if (!exists) return false
+
+    this.state = {
+      ...this.state,
+      search: {
+        ...this.state.search,
+        activeEngineId: engineId,
+      },
+    }
+    this.persistAtomic(this.state)
+    this.onRuntimeConfigChanged?.(this.getRuntimeConfigView())
+    return true
+  }
+
+  /**
+   * 按顶层分组替换规则更新设置，并按 9.4 规则合并 profiles 与 apiKeyWrites。
+   */
+  updateSettings(rawPatch: SettingsPatch): AppSettingsView {
+    const parsed = settingsPatchSchema.safeParse(rawPatch)
+    if (!parsed.success) {
+      // 区分模型档案参数错误与其他契约错误
+      const isModelProfileIssue = parsed.error.issues.some((issue) => issue.path[0] === 'profiles')
+      throw new GlossaeError(
+        isModelProfileIssue ? 'E_MODEL_PROFILE_INVALID' : 'E_CONTRACT_INVALID',
+        parsed.error.issues[0]?.message ?? '设置更新载荷校验失败',
+      )
+    }
+
+    const patch = parsed.data
+    const nextSecrets: Record<string, SecretRecord> = { ...this.state.secrets }
+    let nextProfiles: ModelProfile[] = this.state.profiles.map((p) => ({ ...p }))
+    let nextActiveProfileId: string | null =
+      patch.activeProfileId !== undefined ? patch.activeProfileId : this.state.activeProfileId
+
+    // 1. 合并 profiles（按 id 复用 apiKeyRef，新增生成 apiKeyRef，删除时清理 SecretRecord）
+    if (patch.profiles !== undefined) {
+      nextProfiles = this.mergeProfiles(patch.profiles, this.state.profiles, nextSecrets)
+
+      // 若原 activeProfileId 被删除，清空 activeProfileId
+      if (
+        nextActiveProfileId !== null &&
+        !nextProfiles.some((profile) => profile.id === nextActiveProfileId)
+      ) {
+        if (patch.activeProfileId !== undefined) {
+          throw new GlossaeError('E_MODEL_PROFILE_INVALID', '指定的当前模型档案不存在')
+        }
+        nextActiveProfileId = null
+      }
+    } else if (
+      patch.activeProfileId !== undefined &&
+      patch.activeProfileId !== null &&
+      !nextProfiles.some((profile) => profile.id === patch.activeProfileId)
+    ) {
+      throw new GlossaeError('E_MODEL_PROFILE_INVALID', '指定的当前模型档案不存在')
+    }
+
+    // 2. 在 profiles 合并之后处理 apiKeyWrites
+    if (patch.apiKeyWrites !== undefined) {
+      for (const write of patch.apiKeyWrites) {
+        const target = nextProfiles.find((profile) => profile.id === write.profileId)
+        if (!target) {
+          throw new GlossaeError(
+            'E_CONTRACT_INVALID',
+            `apiKeyWrites 引用了不存在的模型档案: ${write.profileId}`,
+          )
+        }
+        const trimmedKey = write.apiKey.trim()
+        if (!trimmedKey) {
+          delete nextSecrets[target.apiKeyRef]
+        } else {
+          const lastFour = extractApiKeyLastFour(trimmedKey)
+          if (!lastFour) {
+            delete nextSecrets[target.apiKeyRef]
+          } else {
+            const ciphertext = this.secretPort.encrypt(trimmedKey)
+            nextSecrets[target.apiKeyRef] = {
+              ciphertext,
+              lastFour,
+            }
+          }
+        }
+      }
+    }
+
+    // 3. 校验知识库 Obsidian 路径安全边界（防路径穿越）
+    const nextKnowledge = patch.knowledge ?? this.state.knowledge
+    if (!isValidObsidianRelativeFolder(nextKnowledge.obsidian.folder)) {
+      throw new GlossaeError('E_CONTRACT_INVALID', 'Obsidian 子目录必须为 Vault 内的合法相对路径')
+    }
+    if (!isValidObsidianFileNameTemplate(nextKnowledge.obsidian.fileNameTemplate)) {
+      throw new GlossaeError(
+        'E_CONTRACT_INVALID',
+        'Obsidian 文件名模板必须包含 {{term}} 且扩展名为 .md',
+      )
+    }
+    if (nextKnowledge.obsidian.vaultPath !== null) {
+      const vaultRoot = path.resolve(nextKnowledge.obsidian.vaultPath)
+      const resolvedFolder = path.resolve(
+        vaultRoot,
+        nextKnowledge.obsidian.folder.replaceAll('{{domain}}', 'general'),
+      )
+      const relative = path.relative(vaultRoot, resolvedFolder)
+      if (relative.startsWith('..') || path.isAbsolute(relative)) {
+        throw new GlossaeError('E_CONTRACT_INVALID', 'Obsidian 子目录解析后超出了 Vault 根目录')
+      }
+    }
+
+    const nextState: PersistedSettings = {
+      configVersion: CURRENT_CONFIG_VERSION,
+      language: patch.language ?? this.state.language,
+      translationTargetLanguage:
+        patch.translationTargetLanguage ?? this.state.translationTargetLanguage,
+      theme: patch.theme ?? this.state.theme,
+      launchAtLogin: patch.launchAtLogin ?? this.state.launchAtLogin,
+      onboardingCompleted: patch.onboardingCompleted ?? this.state.onboardingCompleted,
+      profiles: nextProfiles,
+      activeProfileId: nextActiveProfileId,
+      context: patch.context ?? this.state.context,
+      knowledge: nextKnowledge,
+      shortcuts: patch.shortcuts ?? this.state.shortcuts,
+      search: patch.search ?? this.state.search,
+      excludedApps: patch.excludedApps ?? this.state.excludedApps,
+      secrets: nextSecrets,
+    }
+
+    const validated = persistedSettingsSchema.safeParse(nextState)
+    if (!validated.success) {
+      throw new GlossaeError(
+        'E_CONTRACT_INVALID',
+        validated.error.issues[0]?.message ?? '合并后的设置未通过 schema 校验',
+      )
+    }
+
+    const launchAtLoginChanged = this.state.launchAtLogin !== validated.data.launchAtLogin
+    this.state = validated.data
+    this.persistAtomic(this.state)
+
+    if (launchAtLoginChanged) {
+      this.onLaunchAtLoginChanged?.(this.state.launchAtLogin)
+    }
+
+    this.onRuntimeConfigChanged?.(this.getRuntimeConfigView())
+    return this.getSettingsView()
+  }
+
+  private mergeProfiles(
+    incoming: ModelProfileInput[],
+    existing: ModelProfile[],
+    secrets: Record<string, SecretRecord>,
+  ): ModelProfile[] {
+    const seenIds = new Set<string>()
+    const existingById = new Map(existing.map((profile) => [profile.id, profile]))
+    const merged: ModelProfile[] = []
+
+    for (const input of incoming) {
+      if (seenIds.has(input.id)) {
+        throw new GlossaeError('E_MODEL_PROFILE_INVALID', `模型档案标识重复: ${input.id}`)
+      }
+      seenIds.add(input.id)
+
+      const profileErr = validateModelProfileInput(input)
+      if (profileErr) {
+        throw new GlossaeError(profileErr.code, profileErr.message)
+      }
+
+      const prev = existingById.get(input.id)
+      const apiKeyRef = prev ? prev.apiKeyRef : `secret_${randomUUID()}`
+      merged.push({
+        ...input,
+        apiKeyRef,
+      })
+    }
+
+    // 清理被删除档案的密钥密文记录
+    for (const prev of existing) {
+      if (!seenIds.has(prev.id)) {
+        delete secrets[prev.apiKeyRef]
+      }
+    }
+
+    return merged
+  }
+
+  private loadOrInitialize(): PersistedSettings {
+    if (!fs.existsSync(this.settingsPath)) {
+      const defaults = createDefaultPersistedSettings()
+      this.persistAtomic(defaults)
+      return defaults
+    }
+
+    try {
+      const rawText = fs.readFileSync(this.settingsPath, 'utf8')
+      const rawJson: unknown = JSON.parse(rawText)
+      const migrated = migrateSettingsObject(rawJson)
+      const parsed = persistedSettingsSchema.safeParse(migrated)
+      if (parsed.success) {
+        // 如果发生了版本迁移，写回迁移后的最新版
+        if (
+          typeof rawJson === 'object' &&
+          rawJson !== null &&
+          (rawJson as Record<string, unknown>).configVersion !== parsed.data.configVersion
+        ) {
+          this.persistAtomic(parsed.data)
+        }
+        return parsed.data
+      }
+    } catch {
+      // 解析失败时备份损坏文件并加载默认设置
+    }
+
+    this.backupCorruptSettings()
+    const defaults = createDefaultPersistedSettings()
+    this.persistAtomic(defaults)
+    return defaults
+  }
+
+  private backupCorruptSettings(): void {
+    try {
+      const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
+      const backupPath = path.join(this.userDataDir, `settings.corrupt-${timestamp}.json`)
+      fs.copyFileSync(this.settingsPath, backupPath)
+      this.logger?.warn('settings', {
+        code: 'E_STORE_CORRUPT',
+        message: 'settings.json 校验失败，已备份并重置为默认值',
+      })
+    } catch {
+      // 备份失败时仍继续回退默认值以保证应用可启动
+    }
+  }
+
+  private persistAtomic(settings: PersistedSettings): void {
+    const tmpPath = `${this.settingsPath}.tmp-${process.pid}-${Date.now()}`
+    const content = `${JSON.stringify(settings, null, 2)}\n`
+    const fd = fs.openSync(tmpPath, 'w', 0o600)
+    try {
+      fs.writeFileSync(fd, content, 'utf8')
+      fs.fsyncSync(fd)
+    } finally {
+      fs.closeSync(fd)
+    }
+    fs.renameSync(tmpPath, this.settingsPath)
+  }
+
+  private createDefaultKnowledgeStatus(): KnowledgeStatus {
+    return {
+      jsonlPath: path.join(this.userDataDir, 'glossary.jsonl'),
+      jsonlOk: true,
+      draftStoreOk: true,
+      sinkRetryOk: true,
+      sqliteEnabled: this.state?.knowledge.sqlite.enabled ?? true,
+      sqlitePath: path.join(this.userDataDir, 'glossary.db'),
+      indexVersion: 0,
+      entryCount: 0,
+      draftCount: 0,
+      incompleteSinkCount: 0,
+      lastRebuiltAt: null,
+    }
+  }
+}
+
+/**
+ * 设置版本号幂等迁移入口：按版本号顺序升级旧配置。
+ * 当前版本为 v1，预留清晰迁移管线以便后续版本无损演进。
+ */
+export function migrateSettingsObject(raw: unknown): unknown {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return raw
+  }
+
+  const obj = { ...(raw as Record<string, unknown>) }
+  const version = typeof obj.configVersion === 'number' ? obj.configVersion : 0
+
+  if (version < 1) {
+    const defaults = createDefaultPersistedSettings()
+    return {
+      ...defaults,
+      ...obj,
+      configVersion: CURRENT_CONFIG_VERSION,
+    }
+  }
+
+  return obj
+}

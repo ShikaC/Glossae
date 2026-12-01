@@ -1,0 +1,380 @@
+import path from 'node:path'
+import { BrowserWindow, shell, type BrowserWindowConstructorOptions } from 'electron'
+import { isSendAllowedForSurface, type SendChannel, type WindowSurface } from '@contracts/channels'
+import type { IpcSendMap } from '@contracts/ipc'
+import type { RuntimeConfigView, SettingsSection } from '@contracts/types'
+import type { IpcSenderContext } from '../ipc/router'
+import type { StructuredLogger } from '../services/logger'
+
+/**
+ * 7 窗口表面统一生命周期管理器。
+ * 遵循 PROJECT-SPEC.md 6.5–6.8、7.4、8.4、8.7 与 8.13：
+ * - 所有窗口均启用 contextIsolation: true、nodeIntegration: false、sandbox: true
+ * - 生产模式关闭 DevTools，阻断外壳导航，setWindowOpenHandler 仅放行 http/https 至系统浏览器
+ * - 单实例窗口（settings / knowledge / review / result / search / toolbar）关闭时隐藏并保留会话状态
+ */
+
+const SHELL_CSP_PROD =
+  "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+
+interface WindowSizeSpec {
+  width: number
+  height: number
+  minWidth?: number
+  minHeight?: number
+  frame: boolean
+  transparent?: boolean
+  alwaysOnTop?: boolean
+  resizable: boolean
+}
+
+const SURFACE_SPECS: Readonly<Record<WindowSurface, WindowSizeSpec>> = {
+  settings: {
+    width: 880,
+    height: 640,
+    minWidth: 720,
+    minHeight: 480,
+    frame: true,
+    resizable: true,
+  },
+  toolbar: {
+    width: 360,
+    height: 52,
+    frame: false,
+    transparent: true,
+    alwaysOnTop: true,
+    resizable: false,
+  },
+  result: {
+    width: 560,
+    height: 420,
+    minWidth: 420,
+    minHeight: 320,
+    frame: false,
+    transparent: true,
+    alwaysOnTop: true,
+    resizable: true,
+  },
+  search: {
+    width: 720,
+    height: 560,
+    minWidth: 480,
+    minHeight: 360,
+    frame: false,
+    alwaysOnTop: true,
+    resizable: true,
+  },
+  knowledge: {
+    width: 960,
+    height: 640,
+    minWidth: 720,
+    minHeight: 480,
+    frame: true,
+    resizable: true,
+  },
+  review: {
+    width: 720,
+    height: 720,
+    minWidth: 560,
+    minHeight: 520,
+    frame: true,
+    resizable: true,
+  },
+  capture: {
+    width: 800,
+    height: 600,
+    frame: false,
+    transparent: true,
+    alwaysOnTop: true,
+    resizable: false,
+  },
+}
+
+interface ManagedWindowEntry {
+  surface: WindowSurface
+  window: BrowserWindow
+  loaded: boolean
+  pendingSends: Array<{ channel: SendChannel; payload: unknown }>
+}
+
+export interface WindowManagerOptions {
+  preloadPath: string
+  rendererHtmlPath: string
+  rendererDevUrl?: string
+  isDev: boolean
+  logger?: StructuredLogger
+}
+
+export class WindowManager {
+  private readonly options: WindowManagerOptions
+  private readonly singleWindows = new Map<WindowSurface, ManagedWindowEntry>()
+  private readonly senderToSurface = new Map<number, WindowSurface>()
+  private currentSettingsSection: SettingsSection = 'general'
+  private isQuitting = false
+
+  constructor(options: WindowManagerOptions) {
+    this.options = options
+  }
+
+  markQuitting(): void {
+    this.isQuitting = true
+  }
+
+  /**
+   * 依据 IPC event.sender.id 解析发送方上下文（供 IpcRouter 执行白名单校验）。
+   */
+  resolveSenderContext(senderId: number): IpcSenderContext | null {
+    const surface = this.senderToSurface.get(senderId)
+    if (!surface) return null
+    return {
+      senderId,
+      surface,
+      ...(surface === 'capture' ? { isActiveCaptureOwner: true } : {}),
+    }
+  }
+
+  /**
+   * 打开并聚焦设置窗口；窗口尚未加载完成时将 settings:navigate 排队至 did-finish-load。
+   */
+  openSettings(section: SettingsSection = 'general'): BrowserWindow {
+    this.currentSettingsSection = section
+    const entry = this.ensureSingleWindow('settings', { show: true })
+    if (entry.window.isMinimized()) {
+      entry.window.restore()
+    }
+    entry.window.show()
+    entry.window.focus()
+    this.sendToEntry(entry, 'settings:navigate', { section })
+    return entry.window
+  }
+
+  /**
+   * 获取或创建指定表面的窗口骨架（用于 M0 验证与后续里程碑复用）。
+   */
+  openSurfaceSkeleton(surface: Exclude<WindowSurface, 'capture'>): BrowserWindow {
+    const entry = this.ensureSingleWindow(surface, { show: true })
+    if (entry.window.isMinimized()) {
+      entry.window.restore()
+    }
+    if (surface === 'toolbar' || surface === 'result' || surface === 'search') {
+      entry.window.showInactive()
+    } else {
+      entry.window.show()
+      entry.window.focus()
+    }
+    return entry.window
+  }
+
+  getWindow(surface: WindowSurface): BrowserWindow | null {
+    const entry = this.singleWindows.get(surface)
+    if (!entry || entry.window.isDestroyed()) return null
+    return entry.window
+  }
+
+  /**
+   * 按 8.5 规则向除 settings 外的所有已打开窗口广播 RuntimeConfigView。
+   */
+  broadcastRuntimeConfig(config: RuntimeConfigView): void {
+    for (const [surface, entry] of this.singleWindows.entries()) {
+      if (surface === 'settings') continue
+      if (entry.window.isDestroyed()) continue
+      this.sendToEntry(entry, 'app:runtimeConfigChanged', config)
+    }
+  }
+
+  sendToSurface<C extends SendChannel>(
+    surface: WindowSurface,
+    channel: C,
+    payload: IpcSendMap[C],
+  ): boolean {
+    const entry = this.singleWindows.get(surface)
+    if (!entry || entry.window.isDestroyed()) return false
+    return this.sendToEntry(entry, channel, payload)
+  }
+
+  destroyAll(): void {
+    this.isQuitting = true
+    for (const entry of this.singleWindows.values()) {
+      if (!entry.window.isDestroyed()) {
+        entry.window.destroy()
+      }
+    }
+    this.singleWindows.clear()
+    this.senderToSurface.clear()
+  }
+
+  private ensureSingleWindow(surface: WindowSurface, opts: { show: boolean }): ManagedWindowEntry {
+    const existing = this.singleWindows.get(surface)
+    if (existing && !existing.window.isDestroyed()) {
+      return existing
+    }
+
+    const spec = SURFACE_SPECS[surface]
+    const constructorOptions: BrowserWindowConstructorOptions = {
+      width: spec.width,
+      height: spec.height,
+      minWidth: spec.minWidth,
+      minHeight: spec.minHeight,
+      frame: spec.frame,
+      transparent: spec.transparent ?? false,
+      alwaysOnTop: spec.alwaysOnTop ?? false,
+      resizable: spec.resizable,
+      show: false,
+      title: `Glossae - ${surface}`,
+      webPreferences: {
+        preload: this.options.preloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webviewTag: false,
+        devTools: this.options.isDev,
+      },
+    }
+
+    if (process.platform === 'darwin' && (surface === 'toolbar' || surface === 'result')) {
+      constructorOptions.type = 'panel'
+    }
+
+    const win = new BrowserWindow(constructorOptions)
+    const senderId = win.webContents.id
+    this.senderToSurface.set(senderId, surface)
+
+    const entry: ManagedWindowEntry = {
+      surface,
+      window: win,
+      loaded: false,
+      pendingSends: [],
+    }
+    this.singleWindows.set(surface, entry)
+
+    // 生产模式下强制施加外壳 CSP
+    if (!this.options.isDev) {
+      win.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+        if (details.webContentsId !== senderId) {
+          callback({ responseHeaders: details.responseHeaders })
+          return
+        }
+        callback({
+          responseHeaders: {
+            ...details.responseHeaders,
+            'Content-Security-Policy': [SHELL_CSP_PROD],
+          },
+        })
+      })
+    }
+
+    // 外壳窗口严格阻断任意导航，外部 http/https 链接交由默认浏览器打开
+    win.webContents.on('will-navigate', (event, targetUrl) => {
+      if (
+        this.options.isDev &&
+        this.options.rendererDevUrl &&
+        targetUrl.startsWith(this.options.rendererDevUrl)
+      ) {
+        return
+      }
+      event.preventDefault()
+    })
+
+    win.webContents.setWindowOpenHandler(({ url }) => {
+      if (isSafeExternalUrl(url)) {
+        void shell.openExternal(url)
+      }
+      return { action: 'deny' }
+    })
+
+    win.webContents.on('did-finish-load', () => {
+      entry.loaded = true
+      const queue = entry.pendingSends.splice(0, entry.pendingSends.length)
+      for (const msg of queue) {
+        if (!win.isDestroyed()) {
+          win.webContents.send(msg.channel, msg.payload)
+        }
+      }
+      if (surface === 'settings' && queue.every((m) => m.channel !== 'settings:navigate')) {
+        win.webContents.send('settings:navigate', { section: this.currentSettingsSection })
+      }
+    })
+
+    // 单实例窗口关闭时隐藏而非销毁，退出应用时放行销毁
+    win.on('close', (event) => {
+      if (!this.isQuitting && surface !== 'capture') {
+        event.preventDefault()
+        win.hide()
+      }
+    })
+
+    win.on('closed', () => {
+      this.senderToSurface.delete(senderId)
+      if (this.singleWindows.get(surface) === entry) {
+        this.singleWindows.delete(surface)
+      }
+    })
+
+    if (opts.show) {
+      win.once('ready-to-show', () => {
+        if (win.isDestroyed()) return
+        if (surface === 'toolbar' || surface === 'result' || surface === 'search') {
+          win.showInactive()
+        } else {
+          win.show()
+        }
+      })
+    }
+
+    void this.loadSurfaceUrl(win, surface)
+    this.options.logger?.info('window', { message: `created surface=${surface}` })
+    return entry
+  }
+
+  private sendToEntry<C extends SendChannel>(
+    entry: ManagedWindowEntry,
+    channel: C,
+    payload: IpcSendMap[C],
+  ): boolean {
+    if (!isSendAllowedForSurface(entry.surface, channel)) {
+      this.options.logger?.warn('window', {
+        code: 'E_CONTRACT_INVALID',
+        message: `blocked disallowed send ${channel} -> ${entry.surface}`,
+      })
+      return false
+    }
+    if (entry.window.isDestroyed()) return false
+
+    if (!entry.loaded) {
+      entry.pendingSends.push({ channel, payload })
+      return true
+    }
+
+    entry.window.webContents.send(channel, payload)
+    return true
+  }
+
+  private async loadSurfaceUrl(win: BrowserWindow, surface: WindowSurface): Promise<void> {
+    if (this.options.isDev && this.options.rendererDevUrl) {
+      const url = new URL(this.options.rendererDevUrl)
+      url.searchParams.set('surface', surface)
+      await win.loadURL(url.toString())
+      return
+    }
+    await win.loadFile(this.options.rendererHtmlPath, {
+      query: { surface },
+    })
+  }
+}
+
+export function isSafeExternalUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+export function resolvePreloadPath(mainDir: string): string {
+  return path.join(mainDir, '../preload/index.js')
+}
+
+export function resolveRendererHtmlPath(mainDir: string): string {
+  return path.join(mainDir, '../renderer/index.html')
+}
