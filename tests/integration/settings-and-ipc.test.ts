@@ -1,0 +1,240 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { PermissionPort, SecretPort } from '@core/ports/index'
+import type { RuntimeConfigView } from '@contracts/types'
+import { createM0IpcRouter } from '@main/ipc/handlers'
+import { SettingsService } from '@main/services/settings'
+
+class FakeSecretPort implements SecretPort {
+  isAvailable(): boolean {
+    return true
+  }
+
+  encrypt(plaintext: string): string {
+    return `enc::${Buffer.from(plaintext, 'utf8').toString('base64')}`
+  }
+
+  decrypt(ciphertext: string): string {
+    if (!ciphertext.startsWith('enc::')) {
+      throw new Error('Invalid ciphertext')
+    }
+    return Buffer.from(ciphertext.slice(5), 'base64').toString('utf8')
+  }
+}
+
+class FakePermissionPort implements PermissionPort {
+  getStatus() {
+    return { accessibility: 'granted' as const, screen: 'denied' as const }
+  }
+
+  async request() {
+    return this.getStatus()
+  }
+}
+
+const tempDirs: string[] = []
+
+function createTempUserDataDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glossae-m0-test-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir && fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+describe('M0 集成测试：SettingsService、密钥末四位隔离与 IpcRouter', () => {
+  it('AC-34: 密钥加密落盘、仅回显末四位、空串清除，非设置窗口隔离且接收 RuntimeConfigView 广播', async () => {
+    const userDataDir = createTempUserDataDir()
+    const broadcasts: RuntimeConfigView[] = []
+    const settingsService = new SettingsService({
+      userDataDir,
+      secretPort: new FakeSecretPort(),
+      onRuntimeConfigChanged: (cfg) => broadcasts.push(cfg),
+    })
+
+    const router = createM0IpcRouter({
+      userDataDir,
+      settingsService,
+      permissionPort: new FakePermissionPort(),
+      openSettingsWindow: () => {
+        throw new Error('not expected')
+      },
+      writeClipboardText: () => undefined,
+      openExternal: async () => undefined,
+      openPath: async () => '',
+      pickDirectory: async () => null,
+    })
+
+    const settingsSender = { senderId: 10, surface: 'settings' as const }
+    const toolbarSender = { senderId: 20, surface: 'toolbar' as const }
+
+    // 1. 非设置窗口调用 settings:get 必须被拒绝
+    const forbidden = await router.dispatch('settings:get', undefined, toolbarSender)
+    expect(forbidden.ok).toBe(false)
+    if (!forbidden.ok) {
+      expect(forbidden.error.code).toBe('E_CONTRACT_INVALID')
+    }
+
+    // 2. settings 窗口保存模型档案与密钥
+    const plainSecret = 'sk-glossae-secret-9876'
+    const updateRes = await router.dispatch(
+      'settings:update',
+      {
+        language: 'en-US',
+        profiles: [
+          {
+            id: 'prof-1',
+            name: 'Main OpenAI',
+            protocol: 'openai',
+            baseUrl: 'https://api.openai.com/v1',
+            model: 'gpt-4o-mini',
+            contextWindow: 16384,
+            maxOutputTokens: 2048,
+            vision: true,
+            temperature: 0.7,
+            jsonMode: true,
+          },
+        ],
+        activeProfileId: 'prof-1',
+        apiKeyWrites: [{ profileId: 'prof-1', apiKey: plainSecret }],
+      },
+      settingsSender,
+    )
+
+    expect(updateRes.ok).toBe(true)
+    if (!updateRes.ok) return
+
+    // 校验返回视图：包含末四位，绝不含明文、密文、apiKeyRef 或 secrets
+    expect(updateRes.data.profiles[0]?.apiKeyLastFour).toBe('9876')
+    const serializedView = JSON.stringify(updateRes.data)
+    expect(serializedView).not.toContain(plainSecret)
+    expect(serializedView).not.toContain('apiKeyRef')
+    expect(serializedView).not.toContain('ciphertext')
+
+    // 校验磁盘文件：绝不含明文密钥，但可通过主进程内部解密恢复
+    const diskText = fs.readFileSync(path.join(userDataDir, 'settings.json'), 'utf8')
+    expect(diskText).not.toContain(plainSecret)
+    expect(diskText).toContain('9876')
+    expect(settingsService.getDecryptedApiKey('prof-1')).toBe(plainSecret)
+
+    // 校验广播给非设置窗口的 RuntimeConfigView：不含末四位与任何密钥信息
+    expect(broadcasts).toHaveLength(1)
+    const runtimeFromToolbar = await router.dispatch(
+      'app:getRuntimeConfig',
+      undefined,
+      toolbarSender,
+    )
+    expect(runtimeFromToolbar.ok).toBe(true)
+    if (runtimeFromToolbar.ok) {
+      expect(runtimeFromToolbar.data.language).toBe('en-US')
+      expect(runtimeFromToolbar.data.model).toEqual({
+        hasProfiles: true,
+        hasActiveProfile: true,
+        activeProfileVision: true,
+      })
+      const runtimeJson = JSON.stringify(runtimeFromToolbar.data)
+      expect(runtimeJson).not.toContain('9876')
+      expect(runtimeJson).not.toContain(plainSecret)
+      expect(runtimeJson).not.toContain('apiKey')
+    }
+
+    // 3. 空串清除密钥后末四位变为 null
+    const cleared = await router.dispatch(
+      'settings:update',
+      {
+        apiKeyWrites: [{ profileId: 'prof-1', apiKey: '' }],
+      },
+      settingsSender,
+    )
+    expect(cleared.ok).toBe(true)
+    if (cleared.ok) {
+      expect(cleared.data.profiles[0]?.apiKeyLastFour).toBeNull()
+    }
+    expect(settingsService.getDecryptedApiKey('prof-1')).toBeNull()
+
+    // 4. 删除当前档案时清空 activeProfileId 并同步清理对应 SecretRecord
+    await router.dispatch(
+      'settings:update',
+      { apiKeyWrites: [{ profileId: 'prof-1', apiKey: 'sk-again-4321' }] },
+      settingsSender,
+    )
+    const deleted = await router.dispatch('settings:update', { profiles: [] }, settingsSender)
+    expect(deleted.ok).toBe(true)
+    if (deleted.ok) {
+      expect(deleted.data.activeProfileId).toBeNull()
+      expect(deleted.data.profiles).toHaveLength(0)
+    }
+    const afterDeleteDisk = JSON.parse(
+      fs.readFileSync(path.join(userDataDir, 'settings.json'), 'utf8'),
+    ) as { secrets: Record<string, unknown> }
+    expect(Object.keys(afterDeleteDisk.secrets)).toHaveLength(0)
+  })
+
+  it('损坏的 settings.json 会自动备份并回退为默认设置', () => {
+    const userDataDir = createTempUserDataDir()
+    fs.writeFileSync(path.join(userDataDir, 'settings.json'), '{not valid json', 'utf8')
+
+    const service = new SettingsService({
+      userDataDir,
+      secretPort: new FakeSecretPort(),
+    })
+
+    const view = service.getSettingsView()
+    expect(view.language).toBe('system')
+    expect(view.search.engines).toHaveLength(5)
+
+    const files = fs.readdirSync(userDataDir)
+    expect(files.some((name) => name.startsWith('settings.corrupt-'))).toBe(true)
+  })
+
+  it('拒绝非法模型窗口差值与 Obsidian 路径穿越', () => {
+    const userDataDir = createTempUserDataDir()
+    const service = new SettingsService({
+      userDataDir,
+      secretPort: new FakeSecretPort(),
+    })
+
+    expect(() =>
+      service.updateSettings({
+        profiles: [
+          {
+            id: 'bad-1',
+            name: 'Bad',
+            protocol: 'openai',
+            baseUrl: 'https://api.example.com/v1',
+            model: 'm',
+            contextWindow: 2048,
+            maxOutputTokens: 2048,
+            vision: false,
+            temperature: 0.7,
+            jsonMode: false,
+          },
+        ],
+      }),
+    ).toThrow()
+
+    expect(() =>
+      service.updateSettings({
+        knowledge: {
+          draftRetentionDays: 7,
+          obsidian: {
+            enabled: true,
+            vaultPath: '/tmp/fake-vault',
+            folder: '../escape',
+            fileNameTemplate: '{{term}}.md',
+          },
+          sqlite: { enabled: true },
+        },
+      }),
+    ).toThrow()
+  })
+})
