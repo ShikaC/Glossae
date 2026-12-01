@@ -1,0 +1,151 @@
+import { createAppError, type AppError } from '../errors'
+
+/**
+ * 模型档案默认值、校验规则与长文/图片分流策略。
+ * 遵循 PROJECT-SPEC.md 6.4.3 与 9.4。
+ */
+
+export type ModelProtocol = 'openai' | 'anthropic'
+
+export interface ModelProfileInput {
+  id: string
+  name: string
+  protocol: ModelProtocol
+  baseUrl: string
+  model: string
+  contextWindow: number
+  maxOutputTokens: number
+  vision: boolean
+  temperature: number
+  jsonMode: boolean
+}
+
+export interface ModelProfile extends ModelProfileInput {
+  apiKeyRef: string
+}
+
+export interface ModelProfileView extends ModelProfileInput {
+  apiKeyLastFour: string | null
+}
+
+export const MODEL_PROFILE_DEFAULTS = {
+  contextWindow: 8192,
+  maxOutputTokens: 2048,
+  temperature: 0.7,
+  vision: false,
+  jsonMode: false,
+} as const
+
+export const MIN_AVAILABLE_CONTEXT_WINDOW = 1536
+export const DEFAULT_DOCUMENT_THRESHOLD_CAP = 8000
+export const MAX_SEGMENT_TARGET_TOKENS = 5000
+export const MIN_SEGMENT_TARGET_TOKENS = 1024
+export const SEGMENT_OVERLAP_RATIO = 0.1
+export const PROVIDER_TIMEOUT_MS = 60_000
+export const PROVIDER_FIRST_TOKEN_TIMEOUT_MS = 15_000
+
+/**
+ * 校验模型档案参数合法性：
+ * - contextWindow 必须大于 maxOutputTokens
+ * - contextWindow - maxOutputTokens 必须至少为 1,536
+ * - temperature 范围 [0, 2]
+ * - baseUrl 必须为 http 或 https 地址
+ */
+export function validateModelProfileInput(profile: ModelProfileInput): AppError | null {
+  if (!profile.id.trim()) {
+    return createAppError('E_MODEL_PROFILE_INVALID', '模型档案标识不能为空')
+  }
+  if (!profile.name.trim()) {
+    return createAppError('E_MODEL_PROFILE_INVALID', '模型档案名称不能为空')
+  }
+  if (!profile.model.trim()) {
+    return createAppError('E_MODEL_PROFILE_INVALID', '模型名不能为空')
+  }
+
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(profile.baseUrl)
+  } catch {
+    return createAppError('E_MODEL_PROFILE_INVALID', '服务地址格式无效')
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    return createAppError('E_MODEL_PROFILE_INVALID', '服务地址只支持 http 或 https 协议')
+  }
+
+  if (
+    !Number.isFinite(profile.contextWindow) ||
+    !Number.isFinite(profile.maxOutputTokens) ||
+    profile.contextWindow <= profile.maxOutputTokens ||
+    profile.contextWindow - profile.maxOutputTokens < MIN_AVAILABLE_CONTEXT_WINDOW
+  ) {
+    return createAppError(
+      'E_MODEL_PROFILE_INVALID',
+      `上下文窗口必须大于最大输出 token，且可用窗口至少为 ${MIN_AVAILABLE_CONTEXT_WINDOW} token`,
+    )
+  }
+
+  if (!Number.isFinite(profile.temperature) || profile.temperature < 0 || profile.temperature > 2) {
+    return createAppError('E_MODEL_PROFILE_INVALID', '采样温度必须在 0 到 2 之间')
+  }
+
+  return null
+}
+
+/**
+ * 计算分档阈值 D = floor(min(8000, 0.4 * W, W - O))。
+ */
+export function computeDocumentThresholdD(contextWindow: number, maxOutputTokens: number): number {
+  return Math.floor(
+    Math.min(DEFAULT_DOCUMENT_THRESHOLD_CAP, 0.4 * contextWindow, contextWindow - maxOutputTokens),
+  )
+}
+
+/**
+ * 计算分段块目标大小 target = min(5000, max(1024, W - O - 512), D)。
+ */
+export function computeSegmentTargetTokens(contextWindow: number, maxOutputTokens: number): number {
+  const thresholdD = computeDocumentThresholdD(contextWindow, maxOutputTokens)
+  return Math.min(
+    MAX_SEGMENT_TARGET_TOKENS,
+    Math.max(MIN_SEGMENT_TARGET_TOKENS, contextWindow - maxOutputTokens - 512),
+    thresholdD,
+  )
+}
+
+export type TextRouteStrategy = 'direct' | 'segmented' | 'forcedSegmented'
+
+export interface TextRouteDecision {
+  strategy: TextRouteStrategy
+  thresholdD: number
+  availableWindow: number
+  segmentTargetTokens: number
+}
+
+/**
+ * 根据输入 token 估算值 T 与模型窗口参数决定直读或分段策略。
+ */
+export function decideTextRoute(
+  estimatedInputTokens: number,
+  contextWindow: number,
+  maxOutputTokens: number,
+): TextRouteDecision {
+  const availableWindow = contextWindow - maxOutputTokens
+  const thresholdD = computeDocumentThresholdD(contextWindow, maxOutputTokens)
+  const segmentTargetTokens = computeSegmentTargetTokens(contextWindow, maxOutputTokens)
+
+  let strategy: TextRouteStrategy
+  if (estimatedInputTokens < thresholdD) {
+    strategy = 'direct'
+  } else if (estimatedInputTokens < availableWindow) {
+    strategy = 'segmented'
+  } else {
+    strategy = 'forcedSegmented'
+  }
+
+  return {
+    strategy,
+    thresholdD,
+    availableWindow,
+    segmentTargetTokens,
+  }
+}
