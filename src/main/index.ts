@@ -28,11 +28,6 @@ if (process.env.GLOSSAE_USER_DATA_DIR) {
   app.setPath('userData', process.env.GLOSSAE_USER_DATA_DIR)
 }
 
-// macOS 上在应用就绪前即切换为菜单栏常驻模式，避免启动时在程序坞（Dock）弹出或跳动图标
-if (process.platform === 'darwin') {
-  app.dock?.hide()
-}
-
 let tray: Tray | null = null
 let windowManager: WindowManager | null = null
 let selectionAdapter: ElectronSelectionAdapter | null = null
@@ -50,6 +45,12 @@ if (!hasSingleInstanceLock) {
   })
 
   app.whenReady().then(() => {
+    // 必须在 whenReady() 之后再切换 accessory 策略与隐藏 Dock，
+    // 否则过早调用会干扰 macOS finishLaunching 信号并导致 Dock 图标停留在 Foreground 状态持续跳动
+    if (process.platform === 'darwin') {
+      app.setActivationPolicy('accessory')
+      app.dock?.hide()
+    }
     bootstrapMainProcess()
   })
 
