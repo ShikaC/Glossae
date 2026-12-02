@@ -30,6 +30,7 @@
 18. `ai:cancel` 与结果面板重载中断统一设置 `AnswerPayload.interrupted = true` 并通过 `ai:done` 下发，跳过自动草稿创建（`draft:create`），且允许通过 `result:retry` 重新发起请求并清除 `interrupted`；`ResultContextView.preparationReason` 增加 `'contextL2'` 表示 L2 采集等待状态。
 19. 实现前第四轮审计收口：`settings` 发送方白名单补齐 `clipboard:writeText` 以支持设置页“复制模板”；`ContextBuilding` 或 `Requesting` 阶段尚无文本时取消所下发的 `interrupted = true` 占位 `AnswerPayload` 使用选区/页面标题、动作默认 `kind`、空 `coreMeaning` 与 `confidence = 'low'`，且 `coreMeaning` 为空时禁用“更新术语”；链接抓取文档模式（`origin = 'link'`）跳过 L2 条带采集以保持准备态唯一；仓库从首个提交起按公开开源项目维护。
 20. 悬浮工具栏触发增强：`AppSettings` 新增 `selectionTriggerMode`（`'both' | 'hotkey' | 'auto'`，默认 `'both'`）与 `shortcuts.triggerToolbar`（默认 `'CommandOrControl+Shift+E'`），支持自动划词与快捷键主动呼出并存；快捷键呼出优先读取当前选区，读取为空时尝试模拟复制并恢复原剪贴板，既有设置文件通过幂等迁移无损补齐默认值。
+21. 结果面板交互与流式配置收口（M1a 实机验收）：结果面板默认使用普通窗口层级（切至其他应用时自然退至后台保留会话），标题栏提供一键置顶切换（`result:setPinned`）；去掉“追问”折叠按钮，直接在底部常驻聊天输入框（首次出现仍以 `showInactive()` 保持原应用焦点，点击输入框后再聚焦）；新增 `AppSettings.streamOutput`（默认 `true`），允许用户在设置页切换流式输出或整段完成后展示，并将 JSON 契约中的 `coreMeaning` 置为首个字段加速首字上屏；“定位原文”支持 `result:revealSource { mode: 'activate', locateInPage: true }`，切回来源窗口后触发页内查找（`Cmd/Ctrl+F`）粘贴证据片段定位；所有透明浮层移除外投影以消除多余视觉干扰。
 
 ## 结果
 

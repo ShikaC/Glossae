@@ -384,9 +384,8 @@ function estimateTokens(text: string): number {
 **窗口**
 
 - 默认 560 × 420，最小 420 × 320，可调整大小。
-- 无边框、透明背景、置顶显示。
-- 使用 `showInactive()` 打开，首次出现时不抢焦点。
-- 用户点击面板或“追问”后才获取键盘焦点。
+- 无边框、透明背景、无外投影；默认使用普通窗口层级（切到其他应用时自然退至后台保留会话），标题栏提供“置顶 / 取消置顶”切换（`result:setPinned`）。
+- 使用 `showInactive()` 打开，首次出现时不抢焦点；底部直接常驻聊天输入框，用户点击面板或输入框后才获取键盘焦点。
 - 结果面板就绪后发送 `result:ready`；主进程在收到就绪信号后发送 `ai:started` 与增量。所有模型请求由主进程启动，结果面板不持有完整 `ContextSnapshot`。`result:ready` 等待上限为 2 秒；超时后主进程中止当前对话及在途语境抓取，释放该对话的语境快照、截图快照与关联的 `CaptureSession`（如有），并关闭结果面板，日志记录 `E_RENDERER_TIMEOUT`，用户可重新触发动作。
 - 结果面板同时只展示一个请求，但一次对话可以包含首轮与多次追问。`result:open { requestKind: 'first' }` 替换当前对话；`result:open { requestKind: 'followUp' }` 只替换当前展示的追问请求，保留首轮快照与历史回答。关闭按钮或 `Esc` 发送 `result:close`，主进程中止整个对话及在途语境抓取，释放图片、OCR、语境快照与关联的 `CaptureSession`。
 
@@ -421,7 +420,7 @@ function estimateTokens(text: string): number {
 - 截图视觉通道没有 OCR 文本（OCR 失败或结果为空）时跳过文本匹配，标记 `evidenceUnverified = true`，置信度降为 `low`，面板显示“图像证据未校验”。
 - 证据片段为空时跳过文本匹配，标记 `evidenceUnverified = true`，不触发证据模型重试。
 - 证据校验在 `core` 层完成，结果不依赖模型自述。
-- “定位原文”先通过 `result:revealSource { mode: 'copyEvidence' }` 把证据片段写入系统剪贴板，再通过 `{ mode: 'activate' }` 激活精确来源窗口，界面提示“证据已复制”；来源窗口标识缺失或激活失败时返回 `E_SOURCE_WINDOW_UNAVAILABLE`，界面提示来源窗口已关闭。
+- “定位原文”先通过 `result:revealSource { mode: 'copyEvidence' }` 把证据片段写入系统剪贴板，再通过 `{ mode: 'activate', locateInPage: true }` 激活精确来源窗口并在目标应用中触发页内查找（`Cmd/Ctrl+F`）粘贴证据片段跳转，界面提示“证据已复制”；来源窗口标识缺失或激活失败时返回 `E_SOURCE_WINDOW_UNAVAILABLE`，界面提示来源窗口已关闭。
 - “回到原文”通过 `result:revealSource { mode: 'openOriginal' }` 优先激活精确来源窗口；窗口不可用、`ContextSnapshot.layers.l3 = true` 且 `ContextSnapshot.pageUrl` 是 `http` / `https` 地址时，由主进程在默认浏览器打开该链接；两种方式都不可用时返回 `E_SOURCE_WINDOW_UNAVAILABLE`。
 
 **结果操作**
@@ -1213,7 +1212,8 @@ core     → 无 Electron、无 Node 内置模块、无网络、无第三方运�
 | `result:retry` | result → main | `{ requestId }` |
 | `result:followUp` | result → main | `{ baseRequestId, instruction?, includeDocumentText?, includeImage? }` |
 | `result:copy` | renderer → main | `{ requestId }` |
-| `result:revealSource` | renderer → main | `{ requestId, mode: 'activate' \| 'copyEvidence' \| 'openOriginal' }`；响应 `{ target: 'window' \| 'clipboard' \| 'browser' }` |
+| `result:revealSource` | renderer → main | `{ requestId, mode: 'activate' \| 'copyEvidence' \| 'openOriginal', locateInPage?: boolean }`；响应 `{ target: 'window' \| 'clipboard' \| 'browser' }` |
+| `result:setPinned` | result → main | `{ pinned: boolean }`；响应 `{ pinned: boolean }` |
 | `settings:open` | renderer → main | `{ section?: 'general' \| 'model' \| 'context' \| 'search' \| 'knowledge' \| 'shortcuts' \| 'about' }` |
 | `settings:navigate` | main → settings | `{ section }` |
 | `settings:get` | renderer → main | 无；响应 `AppSettingsView` |
@@ -1309,7 +1309,7 @@ core     → 无 Electron、无 Node 内置模块、无网络、无第三方运�
 | surface | 允许发送的 invoke | 允许接收的 send |
 |---|---|---|
 | toolbar | `app:getRuntimeConfig`、`context:update`、`toolbar:run`、`toolbar:dismiss`、`search:open`、`search:show`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`selection:changed`、`context:changed`、`toolbar:hide` |
-| result | `app:getRuntimeConfig`、`result:ready`、`result:close`、`result:retry`、`result:followUp`、`result:copy`、`result:revealSource`、`draft:createRevision`、`draft:open`、`knowledge:open`、`knowledge:retrySink`、`knowledge:stopRetry`、`knowledge:getSinkStatus`、`ai:cancel`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`result:open`、`ai:started`、`ai:delta`、`ai:done`、`ai:error`、`draft:create`、`knowledge:sinkStatus` |
+| result | `app:getRuntimeConfig`、`result:ready`、`result:close`、`result:retry`、`result:followUp`、`result:copy`、`result:revealSource`、`result:setPinned`、`draft:createRevision`、`draft:open`、`knowledge:open`、`knowledge:retrySink`、`knowledge:stopRetry`、`knowledge:getSinkStatus`、`ai:cancel`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`result:open`、`ai:started`、`ai:delta`、`ai:done`、`ai:error`、`draft:create`、`knowledge:sinkStatus` |
 | search | `app:getRuntimeConfig`、`search:open`、`search:update`、`search:navigate`、`search:openExternal`、`search:extract`、`search:explainPage`、`search:close`、`knowledge:open`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`search:state`、`search:extracted` |
 | settings | `settings:get`、`settings:update`、`model:test`、`model:list`、`permission:status`、`permission:request`、`dialog:pickDirectory`、`search:test`、`search:clearData`、`knowledge:rebuild`、`system:openPath`、`shell:openExternal`、`clipboard:writeText` | `settings:navigate` |
 | knowledge | `app:getRuntimeConfig`、`knowledge:search`、`knowledge:list`、`knowledge:getEntry`、`knowledge:approve`、`knowledge:reject`、`knowledge:retrySink`、`knowledge:stopRetry`、`knowledge:getSinkStatus`、`knowledge:rebuild`、`draft:list`、`draft:get`、`draft:createFromEntry`、`draft:purge`、`draft:open`、`settings:open` | `app:runtimeConfigChanged`、`knowledge:init`、`knowledge:sinkStatus`、`knowledge:indexStatus` |
@@ -2340,7 +2340,7 @@ export interface SearchState {
 | AC-08 | 审核后保存到 Obsidian | 确认前不生成 Obsidian 文件；确认后按模板生成笔记，重复保存只追加证据；同名未托管文件保留并使用后缀 |
 | AC-09 | 用户修订术语 | 审核窗口中修改核心含义后写入，旧值进入修订历史 |
 | AC-10 | 取词权限未授予 | 显示授权引导；授权后且目标应用允许模拟输入时剪贴板兜底可用；安全输入或高完整性窗口提示截图通道 |
-| AC-11 | 结果面板打开 | 首次出现不抢焦点，点击追问后才获取焦点 |
+| AC-11 | 结果面板打开 | 首次出现不抢焦点，底部常驻聊天输入框，点击输入框后获取焦点并可发送多轮追问；默认不常驻置顶，标题栏支持一键置顶切换 |
 | AC-12 | 生成过程中取消 | 保留已生成内容，设置 `interrupted = true` 并标记“已中断”，不自动生成草稿；支持点击 `result:retry` 重试 |
 | AC-13 | 结果生成后未审核 | JSONL、Obsidian、SQLite 均无新增记录，草稿队列可见 |
 | AC-14 | 审核窗口命中同词同域条目 | 默认合并证据；改为新建时要求填写不同领域并产生新去重键 |
