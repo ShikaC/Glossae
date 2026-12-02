@@ -1,15 +1,19 @@
 import path from 'node:path'
 import { app, Menu, nativeTheme, Tray } from 'electron'
 import type { SelectionSnapshot } from '@contracts/types'
+import type { CapturePort, OcrPort } from '@core/ports/index'
 import { bindRouterToElectronIpc, createElectronIpcPlatformHelpers } from './ipc/electron-ipc'
 import { createAppIpcRouter } from './ipc/handlers'
+import { ElectronCaptureAdapter, writeImageDataUrlToClipboard } from './platform/capture'
 import { ElectronHotkeyAdapter } from './platform/hotkey'
+import { GutenOcrAdapter } from './platform/ocr'
 import { ElectronPermissionAdapter } from './platform/permission'
 import { ElectronSecretAdapter } from './platform/secret'
 import { ElectronSelectionAdapter } from './platform/selection'
 import { createTrayNativeImage } from './platform/tray-icon'
 import { ElectronWindowAdapter } from './platform/window'
 import { CompositeProviderAdapter } from './providers/registry'
+import { CaptureService } from './services/capture'
 import { StructuredLogger } from './services/logger'
 import { RequestPipelineService } from './services/requests'
 import { SearchService } from './services/search'
@@ -20,8 +24,8 @@ import { resolvePreloadPath, resolveRendererHtmlPath, WindowManager } from './wi
 import { SearchViewController } from './windows/search-view'
 
 /**
- * Glossae 主进程入口：单实例锁、日志、安全存储、设置服务、划词监听、双协议模型适配、
- * 统一请求管线、IPC 路由、7 窗口管理器与系统托盘。
+ * Glossae 主进程入口：单实例锁、日志、安全存储、设置服务、划词监听、截图与本地 OCR、
+ * 双协议模型适配、统一请求管线、IPC 路由、7 窗口管理器与系统托盘。
  */
 
 if (process.env.GLOSSAE_USER_DATA_DIR) {
@@ -33,6 +37,7 @@ let windowManager: WindowManager | null = null
 let selectionAdapter: ElectronSelectionAdapter | null = null
 let hotkeyAdapter: ElectronHotkeyAdapter | null = null
 let searchViewController: SearchViewController | null = null
+let captureServiceRef: CaptureService | null = null
 let toolbarAppWatchTimer: ReturnType<typeof setInterval> | null = null
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
@@ -53,6 +58,11 @@ if (!hasSingleInstanceLock) {
       clearInterval(toolbarAppWatchTimer)
       toolbarAppWatchTimer = null
     }
+    const activeCaptureId = captureServiceRef?.getActiveSession()?.sessionId
+    if (activeCaptureId) {
+      captureServiceRef?.releaseSession(activeCaptureId)
+    }
+    windowManager?.closeCaptureOverlays()
     searchViewController?.detachAndDestroy()
     void searchViewController?.clearCacheOnQuit()
     hotkeyAdapter?.unregisterAll()
@@ -82,6 +92,7 @@ function bootstrapMainProcess(): void {
   const windowPort = new ElectronWindowAdapter()
   hotkeyAdapter = new ElectronHotkeyAdapter()
   let registeredToolbarShortcut: string | null = null
+  let registeredCaptureShortcut: string | null = null
 
   const syncToolbarHotkey = (params: {
     selectionTriggerMode: 'both' | 'hotkey' | 'auto'
@@ -115,6 +126,29 @@ function bootstrapMainProcess(): void {
     }
   }
 
+  const syncCaptureHotkey = (shortcuts: { capture: string }) => {
+    if (!hotkeyAdapter) return
+    if (registeredCaptureShortcut) {
+      hotkeyAdapter.unregister(registeredCaptureShortcut)
+      registeredCaptureShortcut = null
+    }
+    const accel = shortcuts.capture.trim()
+    if (!accel) return
+    const ok = hotkeyAdapter.register(accel, () => {
+      void captureServiceRef?.startCapture().catch((err) => {
+        logger.warn('capture', {
+          message: `全局截图快捷键触发失败: ${err instanceof Error ? err.message : String(err)}`,
+        })
+      })
+    })
+    if (ok) {
+      registeredCaptureShortcut = accel
+      logger.info('hotkey', { message: `截图快捷键已注册: ${accel}` })
+    } else {
+      logger.warn('hotkey', { message: `截图快捷键注册失败或被占用: ${accel}` })
+    }
+  }
+
   windowManager = new WindowManager({
     preloadPath: resolvePreloadPath(__dirname),
     rendererHtmlPath: resolveRendererHtmlPath(__dirname),
@@ -142,6 +176,7 @@ function bootstrapMainProcess(): void {
     },
     onShortcutsChanged: (params) => {
       syncToolbarHotkey(params)
+      syncCaptureHotkey(params.shortcuts)
     },
   })
 
@@ -271,6 +306,50 @@ function bootstrapMainProcess(): void {
     logger,
   })
 
+  // M2 截图与本地 OCR 适配器（在 E2E 模式下允许注入可编程桩以稳定复现无权限/无模型环境场景）
+  const baseCapturePort = new ElectronCaptureAdapter(logger)
+  const baseOcrPort = new GutenOcrAdapter(logger)
+  let e2eMockCapturePng: string | null = null
+  let e2eMockOcrText: string | null = null
+  let e2eMockOcrError: string | null = null
+
+  const capturePort: CapturePort =
+    process.env.GLOSSAE_E2E_HOOKS === '1'
+      ? {
+          getDisplays: () => baseCapturePort.getDisplays(),
+          captureAndCompose: async (session, displayRects) => {
+            if (e2eMockCapturePng) return e2eMockCapturePng
+            return baseCapturePort.captureAndCompose(session, displayRects)
+          },
+        }
+      : baseCapturePort
+
+  const ocrPort: OcrPort =
+    process.env.GLOSSAE_E2E_HOOKS === '1'
+      ? {
+          recognize: async (imageDataUrl, languages) => {
+            if (e2eMockOcrError) {
+              throw new Error(e2eMockOcrError)
+            }
+            if (e2eMockOcrText !== null) {
+              return e2eMockOcrText
+            }
+            return baseOcrPort.recognize(imageDataUrl, languages)
+          },
+        }
+      : baseOcrPort
+
+  const effectivePermissionPort =
+    process.env.GLOSSAE_E2E_HOOKS === '1'
+      ? {
+          getStatus: () => ({
+            ...permissionPort.getStatus(),
+            screen: e2eMockCapturePng ? ('granted' as const) : permissionPort.getStatus().screen,
+          }),
+          request: (kind: 'accessibility' | 'screen') => permissionPort.request(kind),
+        }
+      : permissionPort
+
   const requestPipeline = new RequestPipelineService({
     settingsService,
     selectionService,
@@ -302,8 +381,51 @@ function bootstrapMainProcess(): void {
       },
       writeClipboardText: platformHelpers.writeClipboardText,
       openExternalUrl: platformHelpers.openExternal,
+      onReleaseCaptureSession: (sessionId) => {
+        captureServiceRef?.releaseSession(sessionId)
+      },
+      resolveOcrForVisionFallback: async (sessionId) =>
+        (await captureServiceRef?.resolveOcrForVisionFallback(sessionId)) ?? null,
     },
   })
+
+  const captureService = new CaptureService({
+    settingsService,
+    permissionPort: effectivePermissionPort,
+    windowPort,
+    capturePort,
+    ocrPort,
+    logger,
+    captureSettleMs: process.env.GLOSSAE_E2E_HOOKS === '1' ? 0 : 45,
+    openSettingsWindow: (section) => {
+      windowManager?.openSettings(section)
+    },
+    writeImageDataUrl: writeImageDataUrlToClipboard,
+    writeClipboardText: platformHelpers.writeClipboardText,
+    onExplainLaunch: (payload) => {
+      requestPipeline.runCaptureAction(payload)
+    },
+    windowBridge: {
+      openOverlays: (session, activeDisplayId) =>
+        windowManager?.openCaptureOverlays(session, activeDisplayId) ?? null,
+      activateDisplay: (sessionId, displayId) =>
+        windowManager?.activateCaptureDisplay(sessionId, displayId) ?? null,
+      setOverlaysVisible: async (visible) => {
+        await windowManager?.setCaptureOverlaysVisible(visible)
+      },
+      sendCompletedToOwner: (ownerSenderId, payload) => {
+        windowManager?.sendToCaptureOwner(ownerSenderId, 'capture:completed', payload)
+      },
+      sendOcrResultToOwner: (ownerSenderId, payload) => {
+        windowManager?.sendToCaptureOwner(ownerSenderId, 'capture:ocrResult', payload)
+      },
+      closeOverlays: () => {
+        windowManager?.closeCaptureOverlays()
+      },
+      getCursorDisplayId: () => windowManager?.getCursorDisplayId() ?? null,
+    },
+  })
+  captureServiceRef = captureService
 
   windowManager.setReloadCallbacks({
     onResultPanelReloaded: () => {
@@ -325,16 +447,23 @@ function bootstrapMainProcess(): void {
     onSearchWindowClosedByUser: () => {
       searchService.closeSearch()
     },
+    onCaptureCursorDisplayChanged: (displayId) => {
+      captureService.handleCursorDisplayChanged(displayId)
+    },
+    onCaptureOverlayDestroyed: (senderId) => {
+      captureService.handleOverlayDestroyed(senderId)
+    },
   })
 
   const router = createAppIpcRouter({
     userDataDir,
     settingsService,
-    permissionPort,
+    permissionPort: effectivePermissionPort,
     providerPort,
     selectionService,
     requestPipeline,
     searchService,
+    captureService,
     usageService,
     onAccessibilityGranted: () => {
       selectionAdapter?.ensureStarted()
@@ -348,7 +477,7 @@ function bootstrapMainProcess(): void {
   })
 
   bindRouterToElectronIpc(router, windowManager, logger)
-  createAppTray(windowManager, searchService)
+  createAppTray(windowManager, searchService, captureService, logger)
 
   // 启动全局划词监听
   selectionAdapter = new ElectronSelectionAdapter({
@@ -377,14 +506,15 @@ function bootstrapMainProcess(): void {
     selectionService.handleSelectionDetected(snapshot, handle)
   })
 
-  // 启动时注册呼出悬浮工具栏全局快捷键
+  // 启动时注册呼出悬浮工具栏与全局截图快捷键
   const currentSettingsForHotkey = settingsService.getSettingsView()
   syncToolbarHotkey({
     selectionTriggerMode: currentSettingsForHotkey.selectionTriggerMode,
     shortcuts: currentSettingsForHotkey.shortcuts,
   })
+  syncCaptureHotkey(currentSettingsForHotkey.shortcuts)
 
-  // 仅在 E2E 测试环境下暴露主进程选区与搜索页选区钩子，不面向 renderer 或生产环境
+  // 仅在 E2E 测试环境下暴露主进程选区、搜索页与截图测试钩子，不面向 renderer 或生产环境
   if (process.env.GLOSSAE_E2E_HOOKS === '1') {
     ;(
       globalThis as unknown as {
@@ -392,6 +522,10 @@ function bootstrapMainProcess(): void {
           emitSelection: (snapshot: SelectionSnapshot, handle?: unknown) => boolean
           inspectSearchViewSelection: () => Promise<boolean>
           selectTextInSearchView: (selector: string) => Promise<boolean>
+          startCapture: () => Promise<{ sessionId: string; displayCount: number }>
+          setMockCapturePng: (dataUrl: string | null) => void
+          setMockOcrResult: (opts: { text?: string | null; error?: string | null }) => void
+          hasActiveCaptureSession: (sessionId: string) => boolean
         }
       }
     ).__glossaeE2e = {
@@ -423,6 +557,18 @@ function bootstrapMainProcess(): void {
         )
         return searchViewController.inspectSearchViewSelection(searchWin, childView.webContents)
       },
+      startCapture: async () => {
+        const session = await captureService.startCapture()
+        return { sessionId: session.sessionId, displayCount: session.displays.length }
+      },
+      setMockCapturePng: (dataUrl) => {
+        e2eMockCapturePng = dataUrl
+      },
+      setMockOcrResult: (opts) => {
+        e2eMockOcrText = opts.text ?? null
+        e2eMockOcrError = opts.error ?? null
+      },
+      hasActiveCaptureSession: (sessionId) => captureService.hasActiveSession(sessionId),
     }
   }
 
@@ -440,10 +586,15 @@ function bootstrapMainProcess(): void {
     }, 300)
   }
 
-  logger.info('app', { message: 'Glossae M1b main process ready' })
+  logger.info('app', { message: 'Glossae M2 main process ready' })
 }
 
-function createAppTray(manager: WindowManager, searchService: SearchService): void {
+function createAppTray(
+  manager: WindowManager,
+  searchService: SearchService,
+  captureService: CaptureService,
+  logger: StructuredLogger,
+): void {
   const icon = createTrayNativeImage()
 
   tray = new Tray(icon)
@@ -451,14 +602,24 @@ function createAppTray(manager: WindowManager, searchService: SearchService): vo
 
   const contextMenu = Menu.buildFromTemplate([
     {
-      label: '打开设置',
-      click: () => manager.openSettings('general'),
+      label: '截图解释',
+      click: () => {
+        void captureService.startCapture().catch((err) => {
+          logger.warn('capture', {
+            message: `托盘触发截图失败: ${err instanceof Error ? err.message : String(err)}`,
+          })
+        })
+      },
     },
     {
       label: '显示搜索窗口',
       click: () => {
         void searchService.showSearch()
       },
+    },
+    {
+      label: '打开设置',
+      click: () => manager.openSettings('general'),
     },
     {
       label: '打开知识库（M4）',

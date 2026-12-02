@@ -10,6 +10,7 @@ import {
 import { isSendAllowedForSurface, type SendChannel, type WindowSurface } from '@contracts/channels'
 import type { IpcSendMap } from '@contracts/ipc'
 import type {
+  CaptureSession,
   ContextSnapshot,
   Rect,
   ResultOpenPayload,
@@ -129,6 +130,14 @@ interface ManagedWindowEntry {
   pendingSends: Array<{ channel: SendChannel; payload: unknown }>
 }
 
+interface ManagedCaptureOverlay {
+  displayId: number
+  senderId: number
+  window: BrowserWindow
+  loaded: boolean
+  pendingSends: Array<{ channel: SendChannel; payload: unknown }>
+}
+
 export interface WindowManagerOptions {
   preloadPath: string
   rendererHtmlPath: string
@@ -142,7 +151,12 @@ export interface WindowManagerOptions {
 export class WindowManager {
   private readonly options: WindowManagerOptions
   private readonly singleWindows = new Map<WindowSurface, ManagedWindowEntry>()
+  private readonly captureOverlays = new Map<number, ManagedCaptureOverlay>()
   private readonly senderToSurface = new Map<number, WindowSurface>()
+  private activeCaptureOwnerSenderId: number | null = null
+  private closingCaptureOverlays = false
+  private captureCursorWatchTimer: ReturnType<typeof setInterval> | null = null
+  private lastCursorDisplayId: number | null = null
   private currentSettingsSection: SettingsSection = 'general'
   private isQuitting = false
   private resultPinned = false
@@ -155,6 +169,8 @@ export class WindowManager {
   private onSearchWindowLoaded?: () => void
   private onSearchWindowResize?: () => void
   private onSearchWindowClosedByUser?: () => void
+  private onCaptureCursorDisplayChanged?: (displayId: number) => void
+  private onCaptureOverlayDestroyed?: (senderId: number) => void
 
   constructor(options: WindowManagerOptions) {
     this.options = options
@@ -176,12 +192,16 @@ export class WindowManager {
     onSearchWindowLoaded?: () => void
     onSearchWindowResize?: () => void
     onSearchWindowClosedByUser?: () => void
+    onCaptureCursorDisplayChanged?: (displayId: number) => void
+    onCaptureOverlayDestroyed?: (senderId: number) => void
   }): void {
     this.onResultPanelReloaded = callbacks.onResultPanelReloaded
     this.onToolbarReloaded = callbacks.onToolbarReloaded
     this.onSearchWindowLoaded = callbacks.onSearchWindowLoaded
     this.onSearchWindowResize = callbacks.onSearchWindowResize
     this.onSearchWindowClosedByUser = callbacks.onSearchWindowClosedByUser
+    this.onCaptureCursorDisplayChanged = callbacks.onCaptureCursorDisplayChanged
+    this.onCaptureOverlayDestroyed = callbacks.onCaptureOverlayDestroyed
   }
 
   markQuitting(): void {
@@ -250,6 +270,7 @@ export class WindowManager {
 
   /**
    * 依据 IPC event.sender.id 解析发送方上下文（供 IpcRouter 执行白名单校验）。
+   * 截图覆盖层仅允许当前 active owner 调用工具栏动作（AC-71）。
    */
   resolveSenderContext(senderId: number): IpcSenderContext | null {
     const surface = this.senderToSurface.get(senderId)
@@ -257,7 +278,9 @@ export class WindowManager {
     return {
       senderId,
       surface,
-      ...(surface === 'capture' ? { isActiveCaptureOwner: true } : {}),
+      ...(surface === 'capture'
+        ? { isActiveCaptureOwner: senderId === this.activeCaptureOwnerSenderId }
+        : {}),
     }
   }
 
@@ -538,6 +561,172 @@ export class WindowManager {
     return entry.window
   }
 
+  getCaptureOverlays(): BrowserWindow[] {
+    const windows: BrowserWindow[] = []
+    for (const overlay of this.captureOverlays.values()) {
+      if (!overlay.window.isDestroyed()) {
+        windows.push(overlay.window)
+      }
+    }
+    return windows
+  }
+
+  getCursorDisplayId(): number | null {
+    try {
+      const point = screen.getCursorScreenPoint()
+      return screen.getDisplayNearestPoint(point).id
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * M2：为全部显示器打开透明全屏截图覆盖层，并指定初始承载工具栏的 owner（AC-31 / AC-71）。
+   */
+  openCaptureOverlays(session: CaptureSession, activeDisplayId: number): number | null {
+    this.hideUnfocusedSettingsOnMac()
+    this.closeCaptureOverlays()
+
+    let ownerSenderId: number | null = null
+    for (const display of session.displays) {
+      const overlay = this.createCaptureOverlayWindow(
+        display,
+        display.displayId === activeDisplayId,
+      )
+      this.captureOverlays.set(display.displayId, overlay)
+      if (display.displayId === activeDisplayId) {
+        ownerSenderId = overlay.senderId
+      }
+    }
+
+    if (ownerSenderId === null) {
+      const first = this.captureOverlays.values().next().value as ManagedCaptureOverlay | undefined
+      if (first) {
+        ownerSenderId = first.senderId
+        activeDisplayId = first.displayId
+      }
+    }
+
+    this.activeCaptureOwnerSenderId = ownerSenderId
+    this.lastCursorDisplayId = activeDisplayId
+
+    for (const overlay of this.captureOverlays.values()) {
+      this.sendToCaptureOverlay(overlay, 'capture:start', { session })
+      this.sendToCaptureOverlay(overlay, 'capture:activate', {
+        sessionId: session.sessionId,
+        displayId: activeDisplayId,
+      })
+    }
+
+    if (process.env.GLOSSAE_E2E_HOOKS !== '1' && this.captureOverlays.size > 1) {
+      this.captureCursorWatchTimer = setInterval(() => {
+        const cursorDisplayId = this.getCursorDisplayId()
+        if (cursorDisplayId !== null && cursorDisplayId !== this.lastCursorDisplayId) {
+          this.lastCursorDisplayId = cursorDisplayId
+          this.onCaptureCursorDisplayChanged?.(cursorDisplayId)
+        }
+      }, 150)
+    }
+
+    this.options.logger?.info('window', {
+      message: `opened capture overlays count=${this.captureOverlays.size} activeDisplay=${activeDisplayId}`,
+    })
+    return ownerSenderId
+  }
+
+  /**
+   * 切换承载截图工具栏的目标显示器，向全部覆盖层广播 capture:activate（AC-71）。
+   */
+  activateCaptureDisplay(sessionId: string, displayId: number): number | null {
+    const target = this.captureOverlays.get(displayId)
+    if (!target || target.window.isDestroyed()) return null
+    this.activeCaptureOwnerSenderId = target.senderId
+    this.lastCursorDisplayId = displayId
+    for (const overlay of this.captureOverlays.values()) {
+      this.sendToCaptureOverlay(overlay, 'capture:activate', { sessionId, displayId })
+    }
+    return target.senderId
+  }
+
+  /**
+   * 截图抓取前临时隐藏全部覆盖层，抓取完成后恢复可见，保证画面无遮罩污染。
+   */
+  async setCaptureOverlaysVisible(visible: boolean): Promise<void> {
+    for (const overlay of this.captureOverlays.values()) {
+      if (overlay.window.isDestroyed()) continue
+      if (visible) {
+        overlay.window.setOpacity(1)
+        if (overlay.senderId === this.activeCaptureOwnerSenderId) {
+          overlay.window.show()
+          overlay.window.focus()
+        } else {
+          overlay.window.showInactive()
+        }
+      } else {
+        overlay.window.setOpacity(0)
+        overlay.window.hide()
+      }
+    }
+  }
+
+  /**
+   * 仅向当前抓取 owner 发送 capture:completed / capture:ocrResult（AC-71）。
+   * 若在另一显示器上完成框选并触发 capture:completed，同步锁定该显示器为唯一 owner。
+   */
+  sendToCaptureOwner<C extends 'capture:completed' | 'capture:ocrResult'>(
+    ownerSenderId: number,
+    channel: C,
+    payload: IpcSendMap[C],
+  ): boolean {
+    let targetOverlay: ManagedCaptureOverlay | null = null
+    for (const overlay of this.captureOverlays.values()) {
+      if (overlay.senderId === ownerSenderId) {
+        targetOverlay = overlay
+        break
+      }
+    }
+    if (!targetOverlay) return false
+
+    if (channel === 'capture:completed' && this.activeCaptureOwnerSenderId !== ownerSenderId) {
+      const completed = payload as IpcSendMap['capture:completed']
+      this.activeCaptureOwnerSenderId = ownerSenderId
+      this.lastCursorDisplayId = targetOverlay.displayId
+      for (const overlay of this.captureOverlays.values()) {
+        this.sendToCaptureOverlay(overlay, 'capture:activate', {
+          sessionId: completed.selection.sessionId,
+          displayId: targetOverlay.displayId,
+        })
+      }
+    }
+
+    return this.sendToCaptureOverlay(targetOverlay, channel, payload)
+  }
+
+  /**
+   * 销毁全部截图覆盖层窗口并清理映射与定时器。
+   */
+  closeCaptureOverlays(): void {
+    if (this.captureCursorWatchTimer) {
+      clearInterval(this.captureCursorWatchTimer)
+      this.captureCursorWatchTimer = null
+    }
+    this.activeCaptureOwnerSenderId = null
+    this.lastCursorDisplayId = null
+
+    this.closingCaptureOverlays = true
+    try {
+      for (const overlay of this.captureOverlays.values()) {
+        this.senderToSurface.delete(overlay.senderId)
+        if (!overlay.window.isDestroyed()) {
+          overlay.window.destroy()
+        }
+      }
+      this.captureOverlays.clear()
+    } finally {
+      this.closingCaptureOverlays = false
+    }
+  }
+
   /**
    * 按 8.5 规则向除 settings 外的所有已打开窗口广播 RuntimeConfigView。
    */
@@ -546,6 +735,10 @@ export class WindowManager {
       if (surface === 'settings') continue
       if (entry.window.isDestroyed()) continue
       this.sendToEntry(entry, 'app:runtimeConfigChanged', config)
+    }
+    for (const overlay of this.captureOverlays.values()) {
+      if (overlay.window.isDestroyed()) continue
+      this.sendToCaptureOverlay(overlay, 'app:runtimeConfigChanged', config)
     }
   }
 
@@ -561,6 +754,7 @@ export class WindowManager {
 
   destroyAll(): void {
     this.isQuitting = true
+    this.closeCaptureOverlays()
     for (const entry of this.singleWindows.values()) {
       if (!entry.window.isDestroyed()) {
         entry.window.destroy()
@@ -568,6 +762,156 @@ export class WindowManager {
     }
     this.singleWindows.clear()
     this.senderToSurface.clear()
+  }
+
+  private createCaptureOverlayWindow(
+    display: CaptureSession['displays'][number],
+    isInitialActive: boolean,
+  ): ManagedCaptureOverlay {
+    // CaptureSession.displays 采用物理像素，Electron BrowserWindow 需使用 DIP 逻辑坐标
+    const nativeDisplay = screen.getAllDisplays().find((d) => d.id === display.displayId)
+    const scale = display.scaleFactor > 0 ? display.scaleFactor : 1
+    const dipBounds = nativeDisplay?.bounds ?? {
+      x: Math.round(display.bounds.x / scale),
+      y: Math.round(display.bounds.y / scale),
+      width: Math.round(display.bounds.width / scale),
+      height: Math.round(display.bounds.height / scale),
+    }
+
+    const win = new BrowserWindow({
+      x: Math.round(dipBounds.x),
+      y: Math.round(dipBounds.y),
+      width: Math.max(100, Math.round(dipBounds.width)),
+      height: Math.max(100, Math.round(dipBounds.height)),
+      frame: false,
+      transparent: true,
+      hasShadow: false,
+      alwaysOnTop: true,
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      skipTaskbar: true,
+      enableLargerThanScreen: true,
+      show: false,
+      title: `Glossae - capture-${display.displayId}`,
+      webPreferences: {
+        preload: this.options.preloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webviewTag: false,
+        devTools: this.options.isDev,
+      },
+    })
+
+    if (process.platform === 'darwin') {
+      win.setVisibleOnAllWorkspaces(true, {
+        visibleOnFullScreen: true,
+        skipTransformProcessType: true,
+      })
+      win.setAlwaysOnTop(true, 'screen-saver')
+    } else {
+      win.setAlwaysOnTop(true, 'screen-saver')
+    }
+
+    const senderId = win.webContents.id
+    this.senderToSurface.set(senderId, 'capture')
+
+    const overlay: ManagedCaptureOverlay = {
+      displayId: display.displayId,
+      senderId,
+      window: win,
+      loaded: false,
+      pendingSends: [],
+    }
+
+    if (!this.options.isDev) {
+      win.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+        if (details.webContentsId !== senderId) {
+          callback({ responseHeaders: details.responseHeaders })
+          return
+        }
+        callback({
+          responseHeaders: {
+            ...details.responseHeaders,
+            'Content-Security-Policy': [SHELL_CSP_PROD],
+          },
+        })
+      })
+    }
+
+    win.webContents.on('will-navigate', (event, targetUrl) => {
+      if (
+        this.options.isDev &&
+        this.options.rendererDevUrl &&
+        targetUrl.startsWith(this.options.rendererDevUrl)
+      ) {
+        return
+      }
+      event.preventDefault()
+    })
+
+    win.webContents.setWindowOpenHandler(({ url }) => {
+      if (isSafeExternalUrl(url)) {
+        void shell.openExternal(url)
+      }
+      return { action: 'deny' }
+    })
+
+    win.webContents.on('did-finish-load', () => {
+      overlay.loaded = true
+      const queue = overlay.pendingSends.splice(0, overlay.pendingSends.length)
+      for (const msg of queue) {
+        if (!win.isDestroyed()) {
+          win.webContents.send(msg.channel, msg.payload)
+        }
+      }
+    })
+
+    win.once('ready-to-show', () => {
+      if (win.isDestroyed()) return
+      if (isInitialActive) {
+        win.show()
+        win.focus()
+      } else {
+        win.showInactive()
+      }
+    })
+
+    win.on('closed', () => {
+      this.senderToSurface.delete(senderId)
+      if (this.captureOverlays.get(display.displayId) === overlay) {
+        this.captureOverlays.delete(display.displayId)
+      }
+      if (!this.closingCaptureOverlays) {
+        this.onCaptureOverlayDestroyed?.(senderId)
+      }
+    })
+
+    void this.loadSurfaceUrl(win, 'capture', { displayId: String(display.displayId) })
+    return overlay
+  }
+
+  private sendToCaptureOverlay<C extends SendChannel>(
+    overlay: ManagedCaptureOverlay,
+    channel: C,
+    payload: IpcSendMap[C],
+  ): boolean {
+    if (!isSendAllowedForSurface('capture', channel)) {
+      this.options.logger?.warn('window', {
+        code: 'E_CONTRACT_INVALID',
+        message: `blocked disallowed send ${channel} -> capture`,
+      })
+      return false
+    }
+    if (overlay.window.isDestroyed()) return false
+    if (!overlay.loaded) {
+      overlay.pendingSends.push({ channel, payload })
+      return true
+    }
+    overlay.window.webContents.send(channel, payload)
+    return true
   }
 
   private ensureSingleWindow(surface: WindowSurface, opts: { show: boolean }): ManagedWindowEntry {
@@ -769,15 +1113,24 @@ export class WindowManager {
     return true
   }
 
-  private async loadSurfaceUrl(win: BrowserWindow, surface: WindowSurface): Promise<void> {
+  private async loadSurfaceUrl(
+    win: BrowserWindow,
+    surface: WindowSurface,
+    extraQuery?: Record<string, string>,
+  ): Promise<void> {
     if (this.options.isDev && this.options.rendererDevUrl) {
       const url = new URL(this.options.rendererDevUrl)
       url.searchParams.set('surface', surface)
+      if (extraQuery) {
+        for (const [k, v] of Object.entries(extraQuery)) {
+          url.searchParams.set(k, v)
+        }
+      }
       await win.loadURL(url.toString())
       return
     }
     await win.loadFile(this.options.rendererHtmlPath, {
-      query: { surface },
+      query: { surface, ...(extraQuery ?? {}) },
     })
   }
 }

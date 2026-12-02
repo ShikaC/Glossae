@@ -108,3 +108,111 @@ export function buildFullscreenDisplayRect(display: DisplayGeometry): CaptureDis
     },
   }
 }
+
+export interface CompositePlacement {
+  displayId: number
+  sourceRect: Rect
+  destX: number
+  destY: number
+  width: number
+  height: number
+}
+
+export interface CompositeCanvasLayout {
+  width: number
+  height: number
+  placements: CompositePlacement[]
+}
+
+/**
+ * 将某块显示器上的 DIP 相对选区矩形换算为物理像素 CaptureDisplayRect。
+ */
+export function buildSingleDisplayRectFromDip(
+  dipLocalRect: Rect,
+  display: DisplayGeometry,
+): CaptureDisplayRect | null {
+  const scale = display.scaleFactor > 0 ? display.scaleFactor : 1
+  const physX = Math.max(0, Math.round(dipLocalRect.x * scale))
+  const physY = Math.max(0, Math.round(dipLocalRect.y * scale))
+  const maxW = Math.max(0, Math.round(display.bounds.width) - physX)
+  const maxH = Math.max(0, Math.round(display.bounds.height) - physY)
+  const width = Math.min(maxW, Math.round(dipLocalRect.width * scale))
+  const height = Math.min(maxH, Math.round(dipLocalRect.height * scale))
+  if (width <= 0 || height <= 0) return null
+  return {
+    displayId: display.displayId,
+    scaleFactor: scale,
+    rect: { x: physX, y: physY, width, height },
+  }
+}
+
+/**
+ * 根据多屏裁剪矩形与各显示器物理几何信息，计算合成画布总宽高与每块贴图目标偏移（物理像素）。
+ */
+export function computeCompositeCanvasLayout(
+  displayRects: readonly CaptureDisplayRect[],
+  displays: readonly DisplayGeometry[],
+): CompositeCanvasLayout | null {
+  if (displayRects.length === 0) return null
+  const displayMap = new Map(displays.map((d) => [d.displayId, d]))
+
+  const globalBoxes: Array<{
+    displayId: number
+    sourceRect: Rect
+    globalX: number
+    globalY: number
+    width: number
+    height: number
+  }> = []
+
+  for (const item of displayRects) {
+    const display = displayMap.get(item.displayId)
+    if (!display) continue
+    const width = Math.max(0, Math.round(item.rect.width))
+    const height = Math.max(0, Math.round(item.rect.height))
+    if (width <= 0 || height <= 0) continue
+    globalBoxes.push({
+      displayId: item.displayId,
+      sourceRect: {
+        x: Math.max(0, Math.round(item.rect.x)),
+        y: Math.max(0, Math.round(item.rect.y)),
+        width,
+        height,
+      },
+      globalX: Math.round(display.bounds.x + item.rect.x),
+      globalY: Math.round(display.bounds.y + item.rect.y),
+      width,
+      height,
+    })
+  }
+
+  if (globalBoxes.length === 0) return null
+
+  let minX = Infinity
+  let minY = Infinity
+  let maxRight = -Infinity
+  let maxBottom = -Infinity
+
+  for (const box of globalBoxes) {
+    minX = Math.min(minX, box.globalX)
+    minY = Math.min(minY, box.globalY)
+    maxRight = Math.max(maxRight, box.globalX + box.width)
+    maxBottom = Math.max(maxBottom, box.globalY + box.height)
+  }
+
+  const totalWidth = Math.max(1, Math.round(maxRight - minX))
+  const totalHeight = Math.max(1, Math.round(maxBottom - minY))
+
+  return {
+    width: totalWidth,
+    height: totalHeight,
+    placements: globalBoxes.map((box) => ({
+      displayId: box.displayId,
+      sourceRect: box.sourceRect,
+      destX: Math.round(box.globalX - minX),
+      destY: Math.round(box.globalY - minY),
+      width: box.width,
+      height: box.height,
+    })),
+  }
+}

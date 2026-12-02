@@ -80,19 +80,35 @@ export function buildActionPrompt(params: {
   instruction?: string
   history?: readonly ConversationTurn[]
   includeDocumentText?: boolean
+  hasAttachedImage?: boolean
 }): {
   system: string
   messages: ProviderMessage[]
   estimatedInputTokens: number
 } {
   const allocated = allocateContextBudget(params.context)
+  const imageHint = params.hasAttachedImage
+    ? '本次请求附带了用户框选的屏幕截图。请优先结合截图中的视觉内容与下方提供的语境进行准确解释；若下方无 OCR 文本或原文摘录，evidenceSpan 请置为空字符串。'
+    : ''
   const system = [
     '你是 Glossae 桌面阅读助手，专注于结合阅读现场语境提供准确、简洁、可查证的释义与文本处理。',
     getActionInstruction(params.actionId, params.translationTargetLanguage, params.instruction),
+    ...(imageHint ? [imageHint] : []),
     JSON_CONTRACT_INSTRUCTION,
   ].join('\n\n')
 
-  const contextBlocks: string[] = [`[选区 L0]\n${allocated.selection}`]
+  const contextBlocks: string[] = []
+  if (allocated.selection.trim()) {
+    contextBlocks.push(
+      params.context.origin === 'capture'
+        ? `[截图识别文本 L0]\n${allocated.selection}`
+        : `[选区 L0]\n${allocated.selection}`,
+    )
+  } else if (params.hasAttachedImage) {
+    contextBlocks.push('[截图内容]\n请直接根据附带的屏幕截图进行解释。')
+  } else {
+    contextBlocks.push(`[选区 L0]\n${allocated.selection}`)
+  }
   if (allocated.sourceApp || allocated.windowTitle) {
     const appPart = allocated.sourceApp ? `应用：${allocated.sourceApp}` : ''
     const titlePart = allocated.windowTitle ? `窗口标题：${allocated.windowTitle}` : ''

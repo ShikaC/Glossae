@@ -9,6 +9,7 @@ import type {
   ContextSnapshot,
   ConversationSession,
   ConversationTurn,
+  DegradationReason,
   FollowUpInput,
   ModelActionId,
   Rect,
@@ -32,6 +33,7 @@ import {
 } from '@core/context/index'
 import type { ProviderPort, WindowPort } from '@core/ports/index'
 import { isAbortError } from '../providers/http'
+import type { CaptureExplainLaunchPayload } from './capture'
 import type { StructuredLogger } from './logger'
 import type { SelectionContextService } from './selection'
 import type { SettingsService } from './settings'
@@ -73,6 +75,10 @@ interface ActiveConversationState {
   session: ConversationSession
   sourceWindowHandle: unknown
   anchorBounds?: Rect
+  /** M2 截图原图内存引用（绝不通过 IPC 发送或落盘，面板关闭时释放） */
+  captureImageDataUrl?: string
+  /** M2 截图本地 OCR 展示与降级副本（绝不落盘，面板关闭时释放） */
+  captureOcrText?: string | null
   currentRequestId: string
   requests: Map<string, ManagedRequestRecord>
   historyTurns: ConversationTurn[]
@@ -88,6 +94,10 @@ export interface RequestPipelineCallbacks {
   sendAiError: (payload: AiErrorPayload) => void
   writeClipboardText: (text: string) => void
   openExternalUrl: (url: string) => Promise<void>
+  /** M2：在结果面板关闭或开启新首轮对话时释放对应 CaptureSession 内存副本（AC-62） */
+  onReleaseCaptureSession?: (sessionId: string) => void
+  /** M2：视觉请求遇 400/415 时按会话副本 -> 即时 OCR 顺序获取降级文本（AC-05） */
+  resolveOcrForVisionFallback?: (sessionId: string) => Promise<string | null>
 }
 
 export interface RequestPipelineOptions {
@@ -104,7 +114,9 @@ export interface RequestPipelineOptions {
 function buildResultContextView(
   snapshot: ContextSnapshot,
   preparation: ResultContextView['preparation'] = 'ready',
+  ocrText?: string | null,
 ): ResultContextView {
+  const normalizedOcr = ocrText?.trim() || ''
   return {
     mode: snapshot.mode,
     origin: snapshot.origin,
@@ -113,7 +125,8 @@ function buildResultContextView(
     ...(snapshot.pageUrl ? { pageUrl: snapshot.pageUrl } : {}),
     ...(snapshot.captureSessionId ? { captureSessionId: snapshot.captureSessionId } : {}),
     hasDocumentText: Boolean(snapshot.documentText),
-    hasOcrText: false,
+    hasOcrText: normalizedOcr.length > 0,
+    ...(normalizedOcr.length > 0 ? { ocrText: normalizedOcr } : {}),
     selectionPreview: sliceByCodePoints(snapshot.selection, SELECTION_PREVIEW_MAX_LENGTH),
     preparation,
   }
@@ -200,6 +213,61 @@ export class RequestPipelineService {
     }
 
     this.callbacks.hideToolbar(params.selectionId)
+    this.bindRequestToPanel(requestRecord)
+    return requestId
+  }
+
+  /**
+   * M2 截图解释动作入口（AC-04 / AC-05 / AC-41 / AC-59 / AC-62 / AC-67）：
+   * 复用统一请求注册表与结果面板握手，原图与 OCR 仅留在主进程内存。
+   */
+  runCaptureAction(payload: CaptureExplainLaunchPayload): string {
+    const activeProfile = this.settingsService.getActiveProfile()
+    if (!activeProfile) {
+      throw new GlossaeError('E_MODEL_PROFILE_INVALID', '请先在设置中配置并选择当前模型档案')
+    }
+
+    // 新的首轮截图解释先释放旧对话与旧截图会话
+    this.disposeActiveConversation()
+
+    const requestId = randomUUID()
+    const now = new Date().toISOString()
+
+    const requestRecord: ManagedRequestRecord = {
+      requestId,
+      baseRequestId: requestId,
+      requestKind: 'first',
+      actionId: 'explain',
+      selectionId: null,
+      includeDocumentText: false,
+      includeImage: payload.includeImage,
+      status: 'binding',
+      readyReceived: false,
+      pendingReloadReplay: false,
+      readyTimer: null,
+      abortController: null,
+      rawStreamBuffer: '',
+    }
+
+    this.conversation = {
+      session: {
+        baseRequestId: requestId,
+        requestIds: [requestId],
+        contextSnapshot: payload.context,
+        answers: {},
+        captureSessionId: payload.captureSessionId,
+        createdAt: now,
+        updatedAt: now,
+      },
+      sourceWindowHandle: payload.sourceWindowHandle ?? null,
+      anchorBounds: payload.anchorBounds,
+      captureImageDataUrl: payload.imageDataUrl,
+      captureOcrText: payload.ocrText,
+      currentRequestId: requestId,
+      requests: new Map([[requestId, requestRecord]]),
+      historyTurns: [],
+    }
+
     this.bindRequestToPanel(requestRecord)
     return requestId
   }
@@ -381,6 +449,11 @@ export class RequestPipelineService {
       throw new GlossaeError('E_MODEL_PROFILE_INVALID', '当前没有可用的模型档案，请先在设置中选择')
     }
 
+    // 若为截图会话重试且当前切换为了视觉模型，优先允许重新走视觉通道
+    if (this.conversation.session.contextSnapshot.origin === 'capture' && activeProfile.vision) {
+      record.includeImage = true
+    }
+
     record.rawStreamBuffer = ''
     record.error = undefined
     record.answer = undefined
@@ -461,7 +534,11 @@ export class RequestPipelineService {
       requestKind: record.requestKind,
       actionId: record.actionId,
       selectionId: record.selectionId,
-      view: buildResultContextView(this.conversation.session.contextSnapshot, 'ready'),
+      view: buildResultContextView(
+        this.conversation.session.contextSnapshot,
+        'ready',
+        this.conversation.captureOcrText,
+      ),
     }
 
     this.callbacks.openResultPanel(payload, this.conversation.anchorBounds)
@@ -494,16 +571,6 @@ export class RequestPipelineService {
     }
 
     const settings = this.settingsService.getSettingsView()
-    const snapshot = conv.session.contextSnapshot
-    const prompt = buildActionPrompt({
-      actionId: record.actionId,
-      context: snapshot,
-      translationTargetLanguage: settings.translationTargetLanguage,
-      instruction: record.instruction,
-      history: record.requestKind === 'followUp' ? conv.historyTurns : undefined,
-      includeDocumentText: record.includeDocumentText,
-    })
-
     const abortController = new AbortController()
     record.abortController = abortController
     record.status = 'requesting'
@@ -511,34 +578,59 @@ export class RequestPipelineService {
 
     const startedAt = Date.now()
     const actionDef = ACTION_REGISTRY[record.actionId]
-    this.callbacks.sendAiStarted({
-      requestId: record.requestId,
-      actionId: record.actionId,
-      estimatedInputTokens: prompt.estimatedInputTokens,
-      degradedReasons: [],
-    })
+    const streamEnabled = settings.streamOutput ?? true
 
-    const usageAccumulator = {
-      promptTokens: 0,
-      completionTokens: 0,
-      totalTokens: 0,
-      sawProviderUsage: false,
-    }
-    let reasoningChars = ''
-    let textChunkCount = 0
-    let reasoningChunkCount = 0
-    let firstChunkMs: number | null = null
-    let firstCoreMeaningMs: number | null = null
-    let firstJsonKey: string | null = null
+    let snapshot = conv.session.contextSnapshot
+    let shouldAttachImage = Boolean(
+      record.includeImage && profile.vision && Boolean(conv.captureImageDataUrl),
+    )
+    let degradedReasons: DegradationReason[] = []
 
-    try {
-      const streamEnabled = settings.streamOutput ?? true
+    const runSingleProviderPass = async (passParams: {
+      passSnapshot: ContextSnapshot
+      attachImage: boolean
+      passDegradedReasons: DegradationReason[]
+    }) => {
+      const prompt = buildActionPrompt({
+        actionId: record.actionId,
+        context: passParams.passSnapshot,
+        translationTargetLanguage: settings.translationTargetLanguage,
+        instruction: record.instruction,
+        history: record.requestKind === 'followUp' ? conv.historyTurns : undefined,
+        includeDocumentText: record.includeDocumentText,
+        hasAttachedImage: passParams.attachImage,
+      })
+
+      record.rawStreamBuffer = ''
+      this.callbacks.sendAiStarted({
+        requestId: record.requestId,
+        actionId: record.actionId,
+        estimatedInputTokens: prompt.estimatedInputTokens,
+        degradedReasons: passParams.passDegradedReasons,
+      })
+
+      const usageAccumulator = {
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        sawProviderUsage: false,
+      }
+      let reasoningChars = ''
+      let textChunkCount = 0
+      let reasoningChunkCount = 0
+      let firstChunkMs: number | null = null
+      let firstCoreMeaningMs: number | null = null
+      let firstJsonKey: string | null = null
+
       record.status = 'streaming'
       for await (const delta of this.providerPort.stream(
         {
           profile,
           system: prompt.system,
           messages: prompt.messages,
+          ...(passParams.attachImage && conv.captureImageDataUrl
+            ? { imageDataUrl: conv.captureImageDataUrl }
+            : {}),
           maxOutputTokens: profile.maxOutputTokens,
           temperature: profile.temperature,
           jsonMode: profile.jsonMode,
@@ -547,7 +639,7 @@ export class RequestPipelineService {
         abortController.signal,
       )) {
         if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
-          return
+          return null
         }
         if (delta.type === 'text') {
           textChunkCount += 1
@@ -596,8 +688,107 @@ export class RequestPipelineService {
       }
 
       if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
+        return null
+      }
+
+      return {
+        prompt,
+        usageAccumulator,
+        reasoningChars,
+        textChunkCount,
+        reasoningChunkCount,
+        firstChunkMs,
+        firstCoreMeaningMs,
+        firstJsonKey,
+      }
+    }
+
+    try {
+      let passResult: Awaited<ReturnType<typeof runSingleProviderPass>>
+      try {
+        passResult = await runSingleProviderPass({
+          passSnapshot: snapshot,
+          attachImage: shouldAttachImage,
+          passDegradedReasons: degradedReasons,
+        })
+      } catch (visionErr) {
+        // AC-05：视觉请求遇到 400/415 时，按“会话 OCR 副本 -> 即时 OCR”自动降级文字通道一次
+        const isVisionReject =
+          shouldAttachImage &&
+          visionErr instanceof GlossaeError &&
+          visionErr.appError.code === 'E_PROVIDER_BAD_REQUEST' &&
+          (visionErr.appError.details?.status === 400 || visionErr.appError.details?.status === 415)
+
+        if (!isVisionReject || abortController.signal.aborted) {
+          throw visionErr
+        }
+
+        const existingOcr = conv.captureOcrText?.trim() || ''
+        let fallbackOcr: string | null = existingOcr || null
+        if (!fallbackOcr && conv.session.captureSessionId) {
+          fallbackOcr =
+            (await this.callbacks.resolveOcrForVisionFallback?.(conv.session.captureSessionId)) ??
+            null
+        }
+
+        if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
+          return
+        }
+
+        if (!fallbackOcr || !fallbackOcr.trim()) {
+          // AC-05：OCR 不可用或空文本时返回 E_PROVIDER_BAD_REQUEST，同时保留原图与会话供换模型重试
+          throw new GlossaeError(
+            'E_PROVIDER_BAD_REQUEST',
+            '当前模型拒绝图片输入且本地 OCR 未提取到有效文本，请切换支持视觉的模型后重试',
+            {
+              retryable: true,
+              details: {
+                status: visionErr.appError.details?.status,
+                visionFallbackOcrEmpty: true,
+              },
+            },
+          )
+        }
+
+        const normalizedFallback = fallbackOcr.trim()
+        conv.captureOcrText = normalizedFallback
+        if (!snapshot.selection.trim()) {
+          snapshot = {
+            ...snapshot,
+            selection: normalizedFallback,
+          }
+          conv.session.contextSnapshot = snapshot
+        }
+        shouldAttachImage = false
+        degradedReasons = ['visionFallback']
+        this.logger?.warn('requests', {
+          requestId: record.requestId,
+          baseRequestId: record.baseRequestId,
+          code: 'E_PROVIDER_BAD_REQUEST',
+          message: '视觉请求返回 400/415，已自动降级为 OCR 文字通道重试',
+        })
+
+        passResult = await runSingleProviderPass({
+          passSnapshot: snapshot,
+          attachImage: false,
+          passDegradedReasons: degradedReasons,
+        })
+      }
+
+      if (!passResult) {
         return
       }
+
+      const {
+        prompt,
+        usageAccumulator,
+        reasoningChars,
+        textChunkCount,
+        reasoningChunkCount,
+        firstChunkMs,
+        firstCoreMeaningMs,
+        firstJsonKey,
+      } = passResult
 
       // 若上游未上报 usage，使用本地字符估算兜底主请求的输入输出 Token
       let estimatedUsage = !usageAccumulator.sawProviderUsage
@@ -618,15 +809,34 @@ export class RequestPipelineService {
         totalTokens: 0,
         estimated: false,
       }
-      const finalAnswer = await this.finalizeAndVerifyAnswer(
+      let finalAnswer = await this.finalizeAndVerifyAnswer(
         record,
         snapshot,
         profile,
         abortController.signal,
         repairUsage,
+        shouldAttachImage,
       )
       if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
         return
+      }
+
+      if (degradedReasons.length > 0) {
+        const mergedReasons = Array.from(
+          new Set([...(finalAnswer.degradedReasons ?? []), ...degradedReasons]),
+        )
+        finalAnswer = {
+          ...finalAnswer,
+          degraded: true,
+          degradedReasons: mergedReasons,
+        }
+      }
+
+      if (conv.captureOcrText && conv.captureOcrText.trim().length > 0) {
+        finalAnswer = {
+          ...finalAnswer,
+          ocrText: conv.captureOcrText.trim(),
+        }
       }
 
       const finalPromptTokens = usageAccumulator.promptTokens + repairUsage.promptTokens
@@ -719,6 +929,7 @@ export class RequestPipelineService {
       totalTokens: number
       estimated: boolean
     },
+    usedVisionImage = false,
   ): Promise<AnswerPayload> {
     const fallbackTitle = this.getFallbackTitle(snapshot)
     let modelRetryUsed = false
@@ -762,6 +973,16 @@ export class RequestPipelineService {
     }
 
     let answer = parsed.answer
+
+    // AC-41：视觉通道无 OCR 文本时跳过文本证据匹配，直接标 evidenceUnverified = true 且置信度降至 low
+    if (usedVisionImage && snapshot.origin === 'capture' && !snapshot.selection.trim()) {
+      return {
+        ...answer,
+        confidence: 'low',
+        evidenceUnverified: true,
+      }
+    }
+
     const verification = verifyEvidenceAgainstContext(answer.evidenceSpan, snapshot)
 
     if (verification.status === 'matched') {
@@ -880,6 +1101,7 @@ export class RequestPipelineService {
 
   private disposeActiveConversation(): void {
     if (!this.conversation) return
+    const captureSessionId = this.conversation.session.captureSessionId
     for (const req of this.conversation.requests.values()) {
       this.clearReadyTimer(req)
       req.abortController?.abort()
@@ -888,6 +1110,9 @@ export class RequestPipelineService {
     }
     this.conversation.requests.clear()
     this.conversation = null
+    if (captureSessionId) {
+      this.callbacks.onReleaseCaptureSession?.(captureSessionId)
+    }
   }
 
   private clearReadyTimer(record: ManagedRequestRecord): void {

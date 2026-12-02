@@ -4,6 +4,7 @@ import { createAppError, GlossaeError } from '@contracts/errors'
 import type { SettingsSection } from '@contracts/types'
 import type { PermissionPort, ProviderPort } from '@core/ports/index'
 import { validateSearchTemplate } from '@core/search/index'
+import type { CaptureService } from '../services/capture'
 import type { StructuredLogger } from '../services/logger'
 import type { RequestPipelineService } from '../services/requests'
 import type { SearchService } from '../services/search'
@@ -14,7 +15,7 @@ import { createEmptyModelUsageStats } from '@core/routing/index'
 import { IpcRouter } from './router'
 
 /**
- * M0 + M1a + M1b 阶段全部 60 个 invoke 通道的业务路由装配（不直接依赖 Electron，便于纯 Node 集成测试）。
+ * M0 + M1a + M1b + M2 阶段全部 60 个 invoke 通道的业务路由装配（不直接依赖 Electron，便于纯 Node 集成测试）。
  */
 
 export interface MainIpcDependencies {
@@ -25,6 +26,7 @@ export interface MainIpcDependencies {
   selectionService?: SelectionContextService
   requestPipeline?: RequestPipelineService
   searchService?: SearchService
+  captureService?: CaptureService
   usageService?: ModelUsageService
   onAccessibilityGranted?: () => void
   setResultPinned?: (pinned: boolean) => boolean
@@ -287,7 +289,54 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
     return { pinned: nextPinned }
   })
 
-  // === M2–M4 预留通道（保持全部 58 通道完整注册与契约校验） ===
+  // === M2 截图与本地 OCR 通道 ===
+
+  router.register('capture:complete', async (selection, ctx) => {
+    if (!deps.captureService) {
+      throw new GlossaeError('E_CAPTURE_NOT_READY', '截图服务尚未初始化')
+    }
+    await deps.captureService.completeCapture(selection, ctx.senderId)
+    return null
+  })
+
+  router.register('capture:cancel', ({ sessionId }) => {
+    deps.captureService?.cancelCapture(sessionId)
+    return null
+  })
+
+  router.register('capture:ocr', async ({ sessionId }, ctx) => {
+    if (!deps.captureService) {
+      throw new GlossaeError('E_CAPTURE_NOT_READY', '截图服务尚未初始化')
+    }
+    await deps.captureService.runOcr(sessionId, ctx.senderId)
+    return null
+  })
+
+  router.register('capture:explain', async (payload, ctx) => {
+    if (!deps.captureService) {
+      throw new GlossaeError('E_CAPTURE_NOT_READY', '截图服务尚未初始化')
+    }
+    await deps.captureService.explainCapture(payload, ctx.senderId)
+    return null
+  })
+
+  router.register('capture:copyImage', ({ sessionId }) => {
+    if (!deps.captureService) {
+      throw new GlossaeError('E_CAPTURE_NOT_READY', '截图服务尚未初始化')
+    }
+    deps.captureService.copyImage(sessionId)
+    return null
+  })
+
+  router.register('capture:copyText', ({ sessionId, text }) => {
+    if (!deps.captureService) {
+      throw new GlossaeError('E_CAPTURE_NOT_READY', '截图服务尚未初始化')
+    }
+    deps.captureService.copyText(sessionId, text)
+    return null
+  })
+
+  // === M3–M4 预留通道（保持全部 60 通道完整注册与契约校验） ===
 
   const deferredChannels: Array<{
     channel: InvokeChannel
@@ -296,12 +345,6 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
   }> = [
     { channel: 'search:extract', code: 'E_REQUEST_STATE', milestone: 'M3' },
     { channel: 'search:explainPage', code: 'E_REQUEST_STATE', milestone: 'M3' },
-    { channel: 'capture:complete', code: 'E_CAPTURE_NOT_READY', milestone: 'M2' },
-    { channel: 'capture:cancel', code: 'E_CAPTURE_NOT_READY', milestone: 'M2' },
-    { channel: 'capture:ocr', code: 'E_CAPTURE_NOT_READY', milestone: 'M2' },
-    { channel: 'capture:explain', code: 'E_CAPTURE_NOT_READY', milestone: 'M2' },
-    { channel: 'capture:copyImage', code: 'E_CAPTURE_NOT_READY', milestone: 'M2' },
-    { channel: 'capture:copyText', code: 'E_CAPTURE_NOT_READY', milestone: 'M2' },
     { channel: 'draft:list', code: 'E_DRAFT_STATE', milestone: 'M4' },
     { channel: 'draft:get', code: 'E_DRAFT_STATE', milestone: 'M4' },
     { channel: 'draft:update', code: 'E_DRAFT_STATE', milestone: 'M4' },

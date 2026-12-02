@@ -11,6 +11,11 @@ export {
 } from '../core/actions/index'
 export { extractStreamingAnswerPreview, extractStreamingCoreMeaning } from '../core/answer/index'
 export {
+  buildFullscreenDisplayRect,
+  buildSingleDisplayRectFromDip,
+  splitSelectionAcrossDisplays,
+} from '../core/capture/index'
+export {
   codePointLength,
   DEFAULT_CONTEXT_BUDGET_TOKENS,
   DOCUMENT_ANCHOR_LENGTH,
