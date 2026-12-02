@@ -380,6 +380,26 @@ function estimateTokens(text: string): number {
 
 `contextWindow` 必须大于 `maxOutputTokens`，且 `contextWindow - maxOutputTokens ≥ 1,536`，否则设置页拒绝保存并返回 `E_MODEL_PROFILE_INVALID`。
 
+#### 6.4.4 混合联网搜索增强（AI Web Search）
+
+为解决陌生网站、新开源项目、近期发布内容与报错排查超出模型训练知识的问题，Glossae 提供统一、可选的混合联网搜索增强机制：
+
+- **联网方式（`search.webSearch.mode`）**：
+  - `off`（默认）：纯本地语境，响应最快，不发起联网检索。
+  - `builtin`（内置搜索服务，全模型通用）：主进程通过统一 `WebSearchPort` 检索前 3–5 条网页标题、URL 与摘要片段并注入提示词，支持 4 种搜索源：
+    - `duckduckgo`：免 API Key，开箱即用；
+    - `searxng`：填写自建 SearXNG 实例地址（仅接受 `http`/`https`）；
+    - `tavily` / `brave`：自带 API Key（BYOK），密钥经 `safeStorage` 加密存储，界面仅回显末四位。
+  - `native`（模型原生联网透传）：向支持原生联网搜索的模型接口透传厂商原生搜索工具参数；支持配置 `fallbackToBuiltin`（默认 `true`），上游以 400/404/422 拒绝原生参数时自动回退至内置搜索服务。
+- **触发策略（`search.webSearch.trigger`）**：
+  - `manual`（默认）：在截图“提问”卡片、结果面板追问输入框旁提供轻量的 **“联网”** 开关按需开启；并在结果面板提供一键 **“联网查证”** 快捷按钮（尤其适用于低置信度或不确定的回答），点击后立即基于同一语境快照附加联网检索重新回答。
+  - `auto`：每次解释、提问与追问自动附加联网检索。
+- **检索线索与网页正文联动**：
+  - 联网检索自动从当前选区、截图 OCR 文本或用户提问提取精炼查询词；若输入包含明确域名或网址（或检索命中官网首页），可复用 M3 的安全网页抓取（仅允许公开 `http`/`https`、屏蔽内网/环回地址、单次超时上限 6s）补充目标页核心简介。
+- **降级与来源可查证**：
+  - 联网搜索单次超时 8 秒；搜索失败或返回空结果时不阻断主请求，标记 `degradedReasons = ['webSearchFailed']` 并降级为纯本地语境回答。
+  - 联网命中的网页来源随 `AnswerPayload.webSources` 下发，结果面板以可点击的 **“参考来源”** 列表展示，点击经由系统默认浏览器安全打开。
+
 ### 6.5 结果面板
 
 **窗口**
@@ -1178,7 +1198,7 @@ core     → 无 Electron、无 Node 内置模块、无网络、无第三方运�
 | `selection:changed` | main → toolbar | `SelectionSnapshot` |
 | `context:update` | toolbar → main | `ContextUpdatePayload` |
 | `context:changed` | main → toolbar | `ContextSnapshot` |
-| `toolbar:run` | toolbar → main | `{ actionId: ModelActionId, selectionId }` |
+| `toolbar:run` | toolbar → main | `{ actionId: ModelActionId, selectionId, enableWebSearch? }` |
 | `toolbar:dismiss` | toolbar → main | `{ selectionId }` |
 | `toolbar:hide` | main → toolbar | `{ selectionId }` |
 | `capture:start` | main → capture | `{ session: CaptureSession }` |
@@ -1188,7 +1208,7 @@ core     → 无 Electron、无 Node 内置模块、无网络、无第三方运�
 | `capture:cancel` | capture → main | `{ sessionId }` |
 | `capture:ocr` | capture → main | `{ sessionId }` |
 | `capture:ocrResult` | main → capture | `{ sessionId, imageRevision, ocrRevision, text?, error?: AppError }` |
-| `capture:explain` | capture → main | `{ sessionId, ocrText?, instruction? }` |
+| `capture:explain` | capture → main | `{ sessionId, ocrText?, instruction?, enableWebSearch? }` |
 | `capture:copyImage` | capture → main | `{ sessionId }` |
 | `capture:copyText` | capture → main | `{ sessionId, text }` |
 | `search:open` | renderer → main | `{ query, engineId?, selectionId? }` |
@@ -1203,6 +1223,7 @@ core     → 无 Electron、无 Node 内置模块、无网络、无第三方运�
 | `search:close` | renderer → main | 无 |
 | `search:setPinned` | search → main | `{ pinned: boolean }`；响应 `{ pinned: boolean }` |
 | `search:test` | renderer → main | `{ template }`；响应 `{ ok, resolvedUrl?, error?: AppError }` |
+| `search:testWebSearch` | settings → main | `{ query? }`；响应 `{ ok, latencyMs, resultCount, error?: AppError }` |
 | `clipboard:writeText` | renderer → main | `{ text }` |
 | `ai:started` | main → renderer | `AiStartedPayload` |
 | `ai:delta` | main → renderer | `AiDeltaPayload` |
@@ -1212,8 +1233,8 @@ core     → 无 Electron、无 Node 内置模块、无网络、无第三方运�
 | `result:open` | main → result | `ResultOpenPayload` |
 | `result:ready` | result → main | `{ requestId }` |
 | `result:close` | result → main | `{ requestId }` |
-| `result:retry` | result → main | `{ requestId }` |
-| `result:followUp` | result → main | `{ baseRequestId, instruction?, includeDocumentText?, includeImage? }` |
+| `result:retry` | result → main | `{ requestId, enableWebSearch? }` |
+| `result:followUp` | result → main | `{ baseRequestId, instruction?, includeDocumentText?, includeImage?, enableWebSearch? }` |
 | `result:copy` | renderer → main | `{ requestId }` |
 | `result:copyImage` | result → main | `{ requestId }`；响应 `null` |
 | `result:saveImage` | result → main | `{ requestId }`；响应 `{ saved: boolean; filePath?: string }` |
@@ -1318,7 +1339,7 @@ core     → 无 Electron、无 Node 内置模块、无网络、无第三方运�
 | toolbar | `app:getRuntimeConfig`、`context:update`、`toolbar:run`、`toolbar:dismiss`、`search:open`、`search:show`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`selection:changed`、`context:changed`、`toolbar:hide` |
 | result | `app:getRuntimeConfig`、`result:ready`、`result:close`、`result:retry`、`result:followUp`、`result:copy`、`result:copyImage`、`result:saveImage`、`result:revealSource`、`result:setPinned`、`draft:createRevision`、`draft:open`、`knowledge:open`、`knowledge:retrySink`、`knowledge:stopRetry`、`knowledge:getSinkStatus`、`ai:cancel`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`result:open`、`ai:started`、`ai:delta`、`ai:done`、`ai:error`、`draft:create`、`knowledge:sinkStatus` |
 | search | `app:getRuntimeConfig`、`search:open`、`search:update`、`search:navigate`、`search:openExternal`、`search:extract`、`search:explainPage`、`search:close`、`search:setPinned`、`knowledge:open`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`search:state`、`search:extracted` |
-| settings | `settings:get`、`settings:update`、`model:test`、`model:list`、`model:getUsage`、`model:resetUsage`、`permission:status`、`permission:request`、`dialog:pickDirectory`、`search:test`、`search:clearData`、`knowledge:rebuild`、`system:openPath`、`shell:openExternal`、`clipboard:writeText` | `settings:navigate` |
+| settings | `settings:get`、`settings:update`、`model:test`、`model:list`、`model:getUsage`、`model:resetUsage`、`permission:status`、`permission:request`、`dialog:pickDirectory`、`search:test`、`search:testWebSearch`、`search:clearData`、`knowledge:rebuild`、`system:openPath`、`shell:openExternal`、`clipboard:writeText` | `settings:navigate` |
 | knowledge | `app:getRuntimeConfig`、`knowledge:search`、`knowledge:list`、`knowledge:getEntry`、`knowledge:approve`、`knowledge:reject`、`knowledge:retrySink`、`knowledge:stopRetry`、`knowledge:getSinkStatus`、`knowledge:rebuild`、`draft:list`、`draft:get`、`draft:createFromEntry`、`draft:purge`、`draft:open`、`settings:open` | `app:runtimeConfigChanged`、`knowledge:init`、`knowledge:sinkStatus`、`knowledge:indexStatus` |
 | review | `app:getRuntimeConfig`、`draft:get`、`draft:update`、`draft:reject`、`knowledge:getEntry`、`knowledge:approve`、`knowledge:reject`、`knowledge:retrySink`、`knowledge:stopRetry`、`knowledge:getSinkStatus`、`settings:open` | `app:runtimeConfigChanged`、`draft:init`、`knowledge:sinkStatus` |
 | capture | 所有覆盖层：`app:getRuntimeConfig`、`capture:cancel`；仅承载工具栏的覆盖层：`capture:complete`、`capture:ocr`、`capture:explain`、`capture:copyImage`、`capture:copyText` | 所有覆盖层：`app:runtimeConfigChanged`、`capture:start`、`capture:activate`；仅抓取 owner 覆盖层：`capture:completed`、`capture:ocrResult` |
@@ -1761,7 +1782,18 @@ export interface ConversationSession {
   updatedAt: string
 }
 
-export type DegradationReason = 'visionFallback' | 'contextTimeout' | 'pageFetchFailed'
+export type DegradationReason =
+  | 'visionFallback'
+  | 'contextTimeout'
+  | 'pageFetchFailed'
+  | 'webSearchFailed'
+
+export interface WebSourceRef {
+  title: string
+  url: string
+  snippet: string
+  siteName?: string
+}
 
 export interface AnswerPayload {
   title: string
@@ -1777,6 +1809,7 @@ export interface AnswerPayload {
   evidenceUnverified?: boolean
   interrupted?: boolean
   ocrText?: string
+  webSources?: WebSourceRef[]
 }
 
 export interface AiStartedPayload {
@@ -2046,6 +2079,15 @@ export interface AppSettings {
   search: {
     engines: SearchEngine[]
     activeEngineId: string | null
+    webSearch: {
+      mode: 'off' | 'builtin' | 'native'
+      trigger: 'manual' | 'auto'
+      provider: 'duckduckgo' | 'searxng' | 'tavily' | 'brave'
+      searxngBaseUrl: string
+      apiKeyRef: string | null
+      fallbackToBuiltin: boolean
+      maxResults: number
+    }
   }
   excludedApps: string[]
 }
@@ -2320,7 +2362,7 @@ export interface SearchState {
 | M1 划词主链路 | M1a：selection-hook、工具栏、结果面板、解释、翻译与润色动作、OpenAI 兼容协议与 Anthropic Messages 协议、L0/L1；M1b：搜索窗口基础（引擎、URL、前进、后退、刷新、停止）、Windows 基础 artifact | M1a：macOS 任意应用中划词可得到回答，解释、翻译与润色完成契约测试，证据校验生效，请求注册表、结果面板握手与语境冻结通过；M1b：搜索窗口不打断阅读，引擎、URL、前进、后退、刷新与停止可用；`build-win` 生成可下载 artifact |
 | M1-W Windows 基础验证 | 下载 `build-win` artifact，在 Windows 真机按 `windows-smoke.md` 执行基础冒烟 | 安装包与便携版启动、单实例、托盘、Notepad/Edge/VS Code 划词、工具栏、结果面板、搜索窗口、设置持久化通过，并记录版本与 Git SHA |
 | M2 截图与 OCR | 截图覆盖层、Guten OCR、图片通道、视觉降级 | 截图可解释与提取文字，非视觉模型可降级 |
-| M3 语境与长文 | L0–L4、预算裁剪、链接抓取、分段总结 | 长文可分段总结，进度与取消可用；L2 的验收在 M2 提供截图/OCR 接口后完成 |
+| M3 语境、长文与联网搜索 | L0–L4 完整语境采集与 1.5s L2 超时、安全网页/链接正文抓取与搜索页“抓取正文/解释当前页面”、长文分片 map-reduce 总结与取消、混合联网搜索（内置 DuckDuckGo/SearXNG/Tavily/Brave + 原生联网透传 + 结果页“联网”开关与“联网查证”来源展示） | 长文可分段总结且进度与取消可用；L2/L3/L4 语境卡片与预算裁剪生效；搜索页可抓取正文并解释当前页面；混合联网搜索在单次请求、截图提问与“联网查证”中生效并展示可点击来源 |
 | M4 知识库 | 草稿队列、审核窗口、批量确认、JSONL、Obsidian、SQLite、去重、回灌 | 未经确认不落库，同词合并，回灌生效，写入失败可重试 |
 | M5 双端与发布 | Windows 适配、打包、完整冒烟、文档 | macOS 冒烟通过；Windows M1-W 与完整冒烟逐项签字。未通过前 M5 保持“待验证”，双端完成状态保持未决 |
 
