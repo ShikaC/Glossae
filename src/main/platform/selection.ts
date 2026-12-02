@@ -37,6 +37,7 @@ export class ElectronSelectionAdapter implements SelectionPort {
   private hook: SelectionHookInstance | null = null
   private lastCallback: ((snapshot: SelectionSnapshot, handle?: unknown) => void) | null = null
   private running = false
+  private trustedAtStart = false
 
   constructor(options: ElectronSelectionAdapterOptions) {
     this.windowPort = options.windowPort
@@ -47,7 +48,7 @@ export class ElectronSelectionAdapter implements SelectionPort {
 
   start(onSelection: (snapshot: SelectionSnapshot, handle?: unknown) => void): void {
     this.lastCallback = onSelection
-    if (this.running && this.hook?.isRunning()) return
+    if (this.running && this.hook?.isRunning() && this.trustedAtStart) return
     if (process.env.GLOSSAE_DISABLE_SELECTION_HOOK === '1') {
       this.logger?.info('selection', { message: 'selection-hook 已通过环境变量禁用（测试模式）' })
       return
@@ -65,6 +66,7 @@ export class ElectronSelectionAdapter implements SelectionPort {
 
       const instance = new SelectionHookClass()
       this.hook = instance
+      this.trustedAtStart = process.platform !== 'darwin' || instance.macIsProcessTrusted()
 
       instance.on('text-selection', (data: TextSelectionData) => {
         void this.handleNativeSelection(data, onSelection)
@@ -87,16 +89,17 @@ export class ElectronSelectionAdapter implements SelectionPort {
       })
       this.running = started
 
-      if (!started) {
+      if (!started || !this.trustedAtStart) {
         this.logger?.warn('selection', {
           code: 'E_PERMISSION_ACCESSIBILITY',
-          message: 'selection-hook 启动未就绪，可能缺少辅助功能权限',
+          message: `selection-hook 启动状态 started=${String(started)} trusted=${String(this.trustedAtStart)}`,
         })
       } else {
-        this.logger?.info('selection', { message: 'selection-hook 划词监听已启动' })
+        this.logger?.info('selection', { message: 'selection-hook 划词监听已启动（权限就绪）' })
       }
     } catch (err) {
       this.running = false
+      this.trustedAtStart = false
       this.logger?.warn('selection', {
         code: 'E_SELECTION_UNAVAILABLE',
         message: err instanceof Error ? err.message : '加载 selection-hook 失败',
@@ -105,7 +108,7 @@ export class ElectronSelectionAdapter implements SelectionPort {
   }
 
   ensureStarted(): void {
-    if (this.running && this.hook?.isRunning()) return
+    if (this.running && this.hook?.isRunning() && this.trustedAtStart) return
     if (this.lastCallback) {
       this.start(this.lastCallback)
     }
@@ -113,6 +116,7 @@ export class ElectronSelectionAdapter implements SelectionPort {
 
   stop(): void {
     this.running = false
+    this.trustedAtStart = false
     if (!this.hook) return
     try {
       this.hook.stop()
@@ -154,6 +158,9 @@ export class ElectronSelectionAdapter implements SelectionPort {
       capturedAt: new Date().toISOString(),
     }
 
+    this.logger?.info('selection', {
+      message: `captured app=${snapshot.sourceApp} len=${text.length} hasTitle=${String(Boolean(snapshot.windowTitle))}`,
+    })
     onSelection(snapshot, activeWin?.handle)
   }
 }

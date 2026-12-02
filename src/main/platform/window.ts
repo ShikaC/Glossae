@@ -58,6 +58,9 @@ export class ElectronWindowAdapter implements WindowPort {
         handle,
       }
     } catch {
+      if (process.platform === 'darwin') {
+        return getMacFrontmostWindowFallback()
+      }
       return null
     }
   }
@@ -87,6 +90,51 @@ function isNativeWindowHandle(value: unknown): value is NativeWindowHandle {
     typeof (value as NativeWindowHandle).windowId === 'number' &&
     typeof (value as NativeWindowHandle).appName === 'string'
   )
+}
+
+async function getMacFrontmostWindowFallback(): Promise<WindowInfo | null> {
+  const script = [
+    'tell application "System Events"',
+    '  set p to first application process whose frontmost is true',
+    '  set appName to name of p',
+    '  set appPid to unix id of p',
+    '  set bid to ""',
+    '  try',
+    '    set bid to bundle identifier of p',
+    '  end try',
+    '  set winTitle to ""',
+    '  try',
+    '    set winTitle to name of front window of p',
+    '  end try',
+    '  return appName & linefeed & (appPid as text) & linefeed & bid & linefeed & winTitle',
+    'end tell',
+  ].join('\n')
+
+  try {
+    const { stdout } = await execFileAsync('osascript', ['-e', script], { timeout: 1500 })
+    const [appNameRaw = '', pidRaw = '0', bundleRaw = '', titleRaw = ''] = stdout.split(/\r?\n/)
+    const appName = appNameRaw.trim()
+    if (!appName) return null
+    const pid = Number.parseInt(pidRaw.trim(), 10) || 0
+    const bundleId = bundleRaw.trim() || undefined
+    const windowTitle = titleRaw.trim() || undefined
+    const handle: NativeWindowHandle = {
+      platform: 'macos',
+      pid,
+      windowId: 0,
+      ...(bundleId ? { bundleId } : {}),
+      appName,
+      ...(windowTitle ? { title: windowTitle } : {}),
+    }
+    return {
+      appName,
+      ...(bundleId ? { appId: bundleId } : {}),
+      ...(windowTitle ? { windowTitle } : {}),
+      handle,
+    }
+  } catch {
+    return null
+  }
 }
 
 async function activateMacWindow(handle: NativeWindowHandle): Promise<boolean> {
