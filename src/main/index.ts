@@ -45,12 +45,6 @@ if (!hasSingleInstanceLock) {
   })
 
   app.whenReady().then(() => {
-    // 打包后的正式 .app 已在 Info.plist 声明 LSUIElement: true，静默驻留菜单栏；
-    // 未打包开发态使用默认 Electron.app（无 LSUIElement），保持 regular 策略让启动完成一次即静止常驻，避免与系统 Dock 冲突导致图标反复跳动
-    if (process.platform === 'darwin' && app.isPackaged) {
-      app.setActivationPolicy('accessory')
-      app.dock?.hide()
-    }
     bootstrapMainProcess()
   })
 
@@ -432,11 +426,12 @@ function bootstrapMainProcess(): void {
     }
   }
 
-  // 首次启动引导或尚未配置模型档案时打开设置窗口；已有配置时静默常驻托盘
+  // 首次启动引导或尚未配置模型档案时打开设置窗口；已有配置时静默常驻托盘并隐藏 macOS 程序坞图标
   const initialView = settingsService.getSettingsView()
   if (!initialView.onboardingCompleted || !initialView.activeProfileId) {
     windowManager.openSettings('general')
   }
+  windowManager.syncMacDockVisibility({ immediate: true })
 
   // 启动后异步静默预热悬浮工具栏与结果面板，消除首次划词冷启动延迟（不影响首窗顺序）
   if (process.env.GLOSSAE_E2E_HOOKS !== '1') {

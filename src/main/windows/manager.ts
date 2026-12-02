@@ -35,6 +35,19 @@ import type { StructuredLogger } from '../services/logger'
 const SHELL_CSP_PROD =
   "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
 
+/** macOS 上在显示期间需要同步呈现程序坞图标的内容窗口表面（不含短暂悬浮工具栏与截图覆盖层） */
+const MAC_DOCK_VISIBLE_SURFACES = new Set<WindowSurface>([
+  'settings',
+  'result',
+  'search',
+  'knowledge',
+  'review',
+])
+
+/** Electron macOS 已知约束：连续调用 dock.hide() 需间隔 ≥ 1100ms 才能稳定生效 */
+const MAC_DOCK_HIDE_COOLDOWN_MS = 1150
+const MAC_DOCK_HIDE_SETTLE_MS = 150
+
 interface WindowSizeSpec {
   width: number
   height: number
@@ -134,6 +147,8 @@ export class WindowManager {
   private isQuitting = false
   private resultPinned = false
   private searchPinned = false
+  private dockLastTransitionAt = 0
+  private dockHideTimer: ReturnType<typeof setTimeout> | null = null
   private readonly searchBoundsByDisplay = new Map<number, Rect>()
   private onResultPanelReloaded?: () => void
   private onToolbarReloaded?: () => void
@@ -171,6 +186,66 @@ export class WindowManager {
 
   markQuitting(): void {
     this.isQuitting = true
+    if (this.dockHideTimer) {
+      clearTimeout(this.dockHideTimer)
+      this.dockHideTimer = null
+    }
+  }
+
+  /**
+   * macOS 程序坞图标按内容窗口动态显隐（单一权威）：
+   * - 存在可见的设置/结果/搜索/知识库/审核窗口时，正常显示程序坞图标（带运行圆点，不跳动）
+   * - 所有内容窗口均关闭/隐藏（仅剩顶部状态栏后台常驻或短暂悬浮工具栏）时，隐藏程序坞图标
+   * - 遵守 Electron macOS dock.hide() 1100ms 冷却期并用 150ms 稳定防抖避免窗口切换闪烁
+   */
+  syncMacDockVisibility(options?: { immediate?: boolean }): void {
+    if (process.platform !== 'darwin' || this.isQuitting || !app.dock) return
+    if (process.env.GLOSSAE_E2E_HOOKS === '1') return
+
+    const hasVisibleContentWindow = this.hasVisibleDockSurface()
+    if (hasVisibleContentWindow) {
+      if (this.dockHideTimer) {
+        clearTimeout(this.dockHideTimer)
+        this.dockHideTimer = null
+      }
+      if (!app.dock.isVisible()) {
+        this.dockLastTransitionAt = Date.now()
+        void app.dock.show()
+      }
+      return
+    }
+
+    if (!app.dock.isVisible()) return
+
+    if (options?.immediate && this.dockLastTransitionAt === 0) {
+      this.dockLastTransitionAt = Date.now()
+      app.dock.hide()
+      return
+    }
+
+    if (this.dockHideTimer) {
+      clearTimeout(this.dockHideTimer)
+    }
+    const elapsed = Date.now() - this.dockLastTransitionAt
+    const delayMs = Math.max(MAC_DOCK_HIDE_SETTLE_MS, MAC_DOCK_HIDE_COOLDOWN_MS - elapsed)
+    this.dockHideTimer = setTimeout(() => {
+      this.dockHideTimer = null
+      if (this.isQuitting || !app.dock) return
+      if (!this.hasVisibleDockSurface() && app.dock.isVisible()) {
+        this.dockLastTransitionAt = Date.now()
+        app.dock.hide()
+      }
+    }, delayMs)
+  }
+
+  private hasVisibleDockSurface(): boolean {
+    for (const [surface, entry] of this.singleWindows.entries()) {
+      if (!MAC_DOCK_VISIBLE_SURFACES.has(surface)) continue
+      if (!entry.window.isDestroyed() && entry.window.isVisible()) {
+        return true
+      }
+    }
+    return false
   }
 
   /**
@@ -636,10 +711,22 @@ export class WindowManager {
       })
     }
 
+    if (MAC_DOCK_VISIBLE_SURFACES.has(surface)) {
+      win.on('show', () => {
+        this.syncMacDockVisibility()
+      })
+      win.on('hide', () => {
+        this.syncMacDockVisibility()
+      })
+    }
+
     win.on('closed', () => {
       this.senderToSurface.delete(senderId)
       if (this.singleWindows.get(surface) === entry) {
         this.singleWindows.delete(surface)
+      }
+      if (MAC_DOCK_VISIBLE_SURFACES.has(surface)) {
+        this.syncMacDockVisibility()
       }
     })
 
