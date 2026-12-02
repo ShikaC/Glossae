@@ -22,6 +22,7 @@ export interface MainIpcDependencies {
   selectionService?: SelectionContextService
   requestPipeline?: RequestPipelineService
   onAccessibilityGranted?: () => void
+  setResultPinned?: (pinned: boolean) => boolean
   openSettingsWindow: (section: SettingsSection) => void
   openPath: (targetPath: string) => Promise<string>
   openExternal: (url: string) => Promise<void>
@@ -191,6 +192,11 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
       throw new GlossaeError('E_REQUEST_STATE', '请求管线尚未初始化')
     }
     return deps.requestPipeline.revealSource(payload)
+  })
+
+  router.register('result:setPinned', ({ pinned }) => {
+    const nextPinned = deps.setResultPinned ? deps.setResultPinned(pinned) : pinned
+    return { pinned: nextPinned }
   })
 
   router.register('ai:cancel', ({ requestId }) => {

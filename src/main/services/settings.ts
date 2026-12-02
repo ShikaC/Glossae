@@ -284,6 +284,7 @@ export class SettingsService {
       launchAtLogin: patch.launchAtLogin ?? this.state.launchAtLogin,
       onboardingCompleted: patch.onboardingCompleted ?? this.state.onboardingCompleted,
       selectionTriggerMode: patch.selectionTriggerMode ?? this.state.selectionTriggerMode,
+      streamOutput: patch.streamOutput ?? this.state.streamOutput,
       profiles: nextProfiles,
       activeProfileId: nextActiveProfileId,
       context: patch.context ?? this.state.context,
@@ -479,11 +480,15 @@ export function migrateSettingsObject(raw: unknown): unknown {
       ? obj.selectionTriggerMode
       : defaults.selectionTriggerMode
 
+  const normalizedStreamOutput =
+    typeof obj.streamOutput === 'boolean' ? obj.streamOutput : defaults.streamOutput
+
   if (version < 1) {
     return {
       ...defaults,
       ...obj,
       selectionTriggerMode: normalizedSelectionTriggerMode,
+      streamOutput: normalizedStreamOutput,
       shortcuts: normalizedShortcuts,
       configVersion: CURRENT_CONFIG_VERSION,
     }
@@ -492,6 +497,7 @@ export function migrateSettingsObject(raw: unknown): unknown {
   return {
     ...obj,
     selectionTriggerMode: normalizedSelectionTriggerMode,
+    streamOutput: normalizedStreamOutput,
     shortcuts: normalizedShortcuts,
   }
 }

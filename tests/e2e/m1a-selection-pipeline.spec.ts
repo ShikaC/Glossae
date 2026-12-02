@@ -169,9 +169,13 @@ test('M1a 划词 -> 工具栏 -> 流式结果面板 -> 追问真机端到端验�
     const copiedEvidence = await electronApp.evaluate(({ clipboard }) => clipboard.readText())
     expect(copiedEvidence).toBe('最近大家都在讨论用 muse 写代码')
 
-    // 5. 验证追问：首次无输入框，点击“追问”展开并发送，收到追问回答
-    await expect(resultPage.getByLabel(/追问输入框|Follow-up input/)).toHaveCount(0)
-    await resultPage.getByRole('button', { name: /追问|Follow Up/ }).click()
+    // 5. 验证结果面板置顶切换与直接可见的底部聊天输入框多轮对话
+    const pinButton = resultPage.getByRole('button', { name: /置顶窗口|Pin window/ })
+    await expect(pinButton).toBeVisible()
+    await pinButton.click()
+    await expect(resultPage.getByRole('button', { name: /取消置顶|Unpin/ })).toBeVisible()
+    await resultPage.getByRole('button', { name: /取消置顶|Unpin/ }).click()
+
     const followUpInput = resultPage.getByLabel(/追问输入框|Follow-up input/)
     await expect(followUpInput).toBeVisible()
     await followUpInput.fill('它擅长什么任务？')

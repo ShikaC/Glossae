@@ -460,8 +460,10 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
     .object({
       requestId: nonEmptyString,
       mode: z.enum(['activate', 'copyEvidence', 'openOriginal']),
+      locateInPage: z.boolean().optional(),
     })
     .strict(),
+  'result:setPinned': z.object({ pinned: z.boolean() }).strict(),
   'settings:open': z.object({ section: settingsSectionSchema.optional() }).strict().optional(),
   'settings:get': voidPayloadSchema,
   'settings:update': settingsPatchSchema,
@@ -582,9 +584,14 @@ export interface IpcInvokeMap {
   'result:followUp': { req: FollowUpInput; res: null }
   'result:copy': { req: { requestId: string }; res: null }
   'result:revealSource': {
-    req: { requestId: string; mode: 'activate' | 'copyEvidence' | 'openOriginal' }
+    req: {
+      requestId: string
+      mode: 'activate' | 'copyEvidence' | 'openOriginal'
+      locateInPage?: boolean
+    }
     res: { target: 'window' | 'clipboard' | 'browser' }
   }
+  'result:setPinned': { req: { pinned: boolean }; res: { pinned: boolean } }
   'settings:open': { req: { section?: SettingsSection } | undefined; res: null }
   'settings:get': { req: undefined; res: AppSettingsView }
   'settings:update': { req: SettingsPatch; res: AppSettingsView }

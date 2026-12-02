@@ -404,6 +404,7 @@ export class RequestPipelineService {
   async revealSource(params: {
     requestId: string
     mode: 'activate' | 'copyEvidence' | 'openOriginal'
+    locateInPage?: boolean
   }): Promise<{ target: 'window' | 'clipboard' | 'browser' }> {
     const record = this.requireCompletedRequest(params.requestId)
     const conv = this.conversation
@@ -421,6 +422,15 @@ export class RequestPipelineService {
         .activateWindow(conv.sourceWindowHandle)
         .catch(() => false)
       if (activated) {
+        if (
+          params.mode === 'activate' &&
+          params.locateInPage &&
+          record.answer.evidenceSpan.trim()
+        ) {
+          await this.windowPort
+            .locateInActiveWindow?.(record.answer.evidenceSpan)
+            .catch(() => false)
+        }
         return { target: 'window' }
       }
     }
@@ -501,6 +511,7 @@ export class RequestPipelineService {
     })
 
     try {
+      const streamEnabled = settings.streamOutput ?? true
       record.status = 'streaming'
       for await (const delta of this.providerPort.stream(
         {
@@ -510,6 +521,7 @@ export class RequestPipelineService {
           maxOutputTokens: profile.maxOutputTokens,
           temperature: profile.temperature,
           jsonMode: profile.jsonMode,
+          stream: streamEnabled,
         },
         abortController.signal,
       )) {
@@ -518,17 +530,21 @@ export class RequestPipelineService {
         }
         if (delta.type === 'text') {
           record.rawStreamBuffer += delta.text
-          this.callbacks.sendAiDelta({
-            requestId: record.requestId,
-            type: 'text',
-            text: delta.text,
-          })
+          if (streamEnabled) {
+            this.callbacks.sendAiDelta({
+              requestId: record.requestId,
+              type: 'text',
+              text: delta.text,
+            })
+          }
         } else if (delta.type === 'reasoning') {
-          this.callbacks.sendAiDelta({
-            requestId: record.requestId,
-            type: 'reasoning',
-            text: delta.text,
-          })
+          if (streamEnabled) {
+            this.callbacks.sendAiDelta({
+              requestId: record.requestId,
+              type: 'reasoning',
+              text: delta.text,
+            })
+          }
         }
       }
 

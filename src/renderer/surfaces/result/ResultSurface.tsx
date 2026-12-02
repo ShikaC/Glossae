@@ -73,13 +73,12 @@ export function ResultSurface() {
   const [openPayload, setOpenPayload] = useState<ResultOpenPayload | null>(null)
   const [baseRequestId, setBaseRequestId] = useState<string | null>(null)
   const [turns, setTurns] = useState<ConversationTurnItem[]>([])
-  const [followUpOpen, setFollowUpOpen] = useState(false)
+  const [pinned, setPinned] = useState(false)
   const [followUpText, setFollowUpText] = useState('')
   const [toast, setToast] = useState<string | null>(null)
 
   const currentRequestIdRef = useRef<string | null>(null)
   const pendingFollowUpTextRef = useRef<string | null>(null)
-  const followUpInputRef = useRef<HTMLInputElement | null>(null)
   const threadEndRef = useRef<HTMLDivElement | null>(null)
 
   const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
@@ -113,7 +112,6 @@ export function ResultSurface() {
 
       if (payload.requestKind === 'first') {
         setBaseRequestId(payload.requestId)
-        setFollowUpOpen(false)
         setFollowUpText('')
         pendingFollowUpTextRef.current = null
         setTurns([
@@ -274,12 +272,6 @@ export function ResultSurface() {
   }, [openPayload])
 
   useEffect(() => {
-    if (followUpOpen) {
-      followUpInputRef.current?.focus()
-    }
-  }, [followUpOpen])
-
-  useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
   }, [turns])
 
@@ -363,6 +355,15 @@ export function ResultSurface() {
     }
   }
 
+  async function handleTogglePin(): Promise<void> {
+    try {
+      const res = await window.glossae.invoke('result:setPinned', { pinned: !pinned })
+      setPinned(res.pinned)
+    } catch {
+      showToast(isZh ? '切换置顶状态失败' : 'Failed to toggle pin')
+    }
+  }
+
   async function handleLocateEvidence(requestId: string): Promise<void> {
     try {
       await window.glossae.invoke('result:revealSource', {
@@ -373,8 +374,11 @@ export function ResultSurface() {
         await window.glossae.invoke('result:revealSource', {
           requestId,
           mode: 'activate',
+          locateInPage: true,
         })
-        showToast(isZh ? '证据已复制并激活来源窗口' : 'Evidence copied & source activated')
+        showToast(
+          isZh ? '已切回来源窗口并触发页内查找' : 'Source activated & in-page find triggered',
+        )
       } catch {
         showToast(isZh ? '证据已复制，来源窗口已关闭' : 'Evidence copied, source window closed')
       }
@@ -407,16 +411,27 @@ export function ResultSurface() {
               <span className={styles.sourceBadge}>{openPayload.view.sourceApp}</span>
             )}
           </div>
-          <button
-            type="button"
-            className={styles.closeBtn}
-            aria-label={isZh ? '关闭面板' : 'Close panel'}
-            onClick={() =>
-              void window.glossae.invoke('result:close', { requestId: openPayload.requestId })
-            }
-          >
-            ×
-          </button>
+          <div className={styles.headerRight}>
+            <button
+              type="button"
+              className={`${styles.pinBtn} ${pinned ? styles.pinBtnActive : ''}`}
+              aria-pressed={pinned}
+              aria-label={pinned ? (isZh ? '取消置顶' : 'Unpin') : isZh ? '置顶窗口' : 'Pin window'}
+              onClick={() => void handleTogglePin()}
+            >
+              {pinned ? (isZh ? '已置顶' : 'Pinned') : isZh ? '置顶' : 'Pin'}
+            </button>
+            <button
+              type="button"
+              className={styles.closeBtn}
+              aria-label={isZh ? '关闭面板' : 'Close panel'}
+              onClick={() =>
+                void window.glossae.invoke('result:close', { requestId: openPayload.requestId })
+              }
+            >
+              ×
+            </button>
+          </div>
         </header>
 
         <div className={styles.body} aria-live="polite">
@@ -466,14 +481,24 @@ export function ResultSurface() {
                             : labels.primary}
                         </div>
                         <div className={styles.coreText}>
-                          {turn.answer
-                            ? turn.answer.coreMeaning ||
-                              (isZh ? '（已中断，暂无内容）' : '(Interrupted, empty)')
-                            : streamingCoreMeaning !== null
-                              ? streamingCoreMeaning
-                              : isZh
-                                ? '思考中…'
-                                : 'Thinking…'}
+                          {turn.answer ? (
+                            turn.answer.coreMeaning ||
+                            (isZh ? '（已中断，暂无内容）' : '(Interrupted, empty)')
+                          ) : streamingCoreMeaning !== null ? (
+                            <>
+                              {streamingCoreMeaning}
+                              {turn.streaming && (
+                                <span className={styles.streamingCursor} aria-hidden="true" />
+                              )}
+                            </>
+                          ) : (
+                            <>
+                              {isZh ? '生成中…' : 'Generating…'}
+                              {turn.streaming && (
+                                <span className={styles.streamingCursor} aria-hidden="true" />
+                              )}
+                            </>
+                          )}
                         </div>
                       </div>
                     )}
@@ -547,36 +572,38 @@ export function ResultSurface() {
           <div ref={threadEndRef} />
         </div>
 
-        {followUpOpen && (
-          <div className={styles.followUpBar}>
-            <input
-              ref={followUpInputRef}
-              className={styles.followUpInput}
-              aria-label={isZh ? '追问输入框' : 'Follow-up input'}
-              placeholder={
-                isZh
-                  ? '继续提问（Enter 或 ⌘/Ctrl + Enter 发送）'
-                  : 'Ask a follow-up (Enter or Cmd/Ctrl + Enter)'
+        <div className={styles.followUpBar}>
+          <input
+            className={styles.followUpInput}
+            aria-label={isZh ? '追问输入框' : 'Follow-up input'}
+            disabled={!canFollowUp}
+            placeholder={
+              canFollowUp
+                ? isZh
+                  ? '输入消息继续对话（Enter 发送）'
+                  : 'Ask a follow-up (Enter to send)'
+                : isZh
+                  ? '回答生成完成后可继续对话…'
+                  : 'Wait for reply to continue chatting…'
+            }
+            value={followUpText}
+            onChange={(e) => setFollowUpText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                void handleSendFollowUp()
               }
-              value={followUpText}
-              onChange={(e) => setFollowUpText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault()
-                  void handleSendFollowUp()
-                }
-              }}
-            />
-            <button
-              type="button"
-              className={`${styles.btn} ${styles.btnPrimary}`}
-              disabled={!followUpText.trim() || streaming}
-              onClick={() => void handleSendFollowUp()}
-            >
-              {isZh ? '发送' : 'Send'}
-            </button>
-          </div>
-        )}
+            }}
+          />
+          <button
+            type="button"
+            className={`${styles.btn} ${styles.btnPrimary}`}
+            disabled={!canFollowUp || !followUpText.trim()}
+            onClick={() => void handleSendFollowUp()}
+          >
+            {isZh ? '发送' : 'Send'}
+          </button>
+        </div>
 
         <footer className={styles.footer}>
           <div className={styles.actions}>
@@ -589,25 +616,15 @@ export function ResultSurface() {
                 {isZh ? '取消' : 'Cancel'}
               </button>
             ) : (
-              <>
+              canRetry && (
                 <button
                   type="button"
-                  className={styles.btn}
-                  disabled={!canFollowUp}
-                  onClick={() => setFollowUpOpen(true)}
+                  className={`${styles.btn} ${styles.btnPrimary}`}
+                  onClick={() => void handleRetry()}
                 >
-                  {isZh ? '追问' : 'Follow Up'}
+                  {isZh ? '重试' : 'Retry'}
                 </button>
-                {canRetry && (
-                  <button
-                    type="button"
-                    className={`${styles.btn} ${styles.btnPrimary}`}
-                    onClick={() => void handleRetry()}
-                  >
-                    {isZh ? '重试' : 'Retry'}
-                  </button>
-                )}
-              </>
+              )
             )}
           </div>
 

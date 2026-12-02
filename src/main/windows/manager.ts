@@ -62,12 +62,12 @@ const SURFACE_SPECS: Readonly<Record<WindowSurface, WindowSizeSpec>> = {
   },
   result: {
     width: 560,
-    height: 420,
+    height: 440,
     minWidth: 420,
     minHeight: 320,
     frame: false,
     transparent: true,
-    alwaysOnTop: true,
+    alwaysOnTop: false,
     resizable: true,
   },
   search: {
@@ -129,6 +129,7 @@ export class WindowManager {
   private readonly senderToSurface = new Map<number, WindowSurface>()
   private currentSettingsSection: SettingsSection = 'general'
   private isQuitting = false
+  private resultPinned = false
   private onResultPanelReloaded?: () => void
   private onToolbarReloaded?: () => void
 
@@ -262,6 +263,8 @@ export class WindowManager {
 
   /**
    * 以 showInactive() 打开结果面板（首次出现不抢焦点，AC-11），贴近选区定位并推送 result:open。
+   * 默认采用普通窗口层级（不常驻置顶），切到其他应用时自然退至后台保留会话；
+   * 用户可通过标题栏图钉按钮按需开启/关闭置顶。
    */
   openResultPanel(payload: ResultOpenPayload, anchorBounds?: Rect): BrowserWindow {
     this.hideUnfocusedSettingsOnMac()
@@ -269,15 +272,40 @@ export class WindowManager {
     if (!entry.window.isVisible() || payload.requestKind === 'first') {
       this.positionNearAnchor(entry.window, anchorBounds, 'bottomRight')
     }
-    if (process.platform === 'darwin') {
-      entry.window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
-      entry.window.setAlwaysOnTop(true, 'pop-up-menu')
-    } else {
-      entry.window.setAlwaysOnTop(true, 'floating')
-    }
+    this.applyResultPinnedState(entry.window)
     this.sendToEntry(entry, 'result:open', payload)
     entry.window.showInactive()
+    // 普通窗口层级下短暂前置到当前阅读窗口之上，随后立即恢复普通层级，确保切走时自然退至后台
+    if (!this.resultPinned && !entry.window.isDestroyed()) {
+      entry.window.setAlwaysOnTop(true, 'normal')
+      entry.window.setAlwaysOnTop(false)
+    }
     return entry.window
+  }
+
+  setResultPinned(pinned: boolean): boolean {
+    this.resultPinned = pinned
+    const entry = this.singleWindows.get('result')
+    if (entry && !entry.window.isDestroyed()) {
+      this.applyResultPinnedState(entry.window)
+    }
+    return this.resultPinned
+  }
+
+  private applyResultPinnedState(win: BrowserWindow): void {
+    if (this.resultPinned) {
+      if (process.platform === 'darwin') {
+        win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+        win.setAlwaysOnTop(true, 'floating')
+      } else {
+        win.setAlwaysOnTop(true, 'floating')
+      }
+    } else {
+      win.setAlwaysOnTop(false)
+      if (process.platform === 'darwin') {
+        win.setVisibleOnAllWorkspaces(false)
+      }
+    }
   }
 
   hideResultPanel(): void {
@@ -392,13 +420,11 @@ export class WindowManager {
       },
     }
 
-    if (process.platform === 'darwin' && (surface === 'toolbar' || surface === 'result')) {
+    if (process.platform === 'darwin' && surface === 'toolbar') {
+      // 工具栏作为非激活浮层：点击解释/翻译/润色/复制时不激活应用，避免拉起后台设置窗口
       constructorOptions.type = 'panel'
       constructorOptions.hiddenInMissionControl = true
-      // 工具栏作为非激活浮层：点击解释/翻译/润色/复制时不激活应用，避免拉起后台设置窗口
-      if (surface === 'toolbar') {
-        constructorOptions.focusable = false
-      }
+      constructorOptions.focusable = false
     }
 
     const win = new BrowserWindow(constructorOptions)

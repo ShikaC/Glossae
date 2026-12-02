@@ -80,6 +80,63 @@ export class ElectronWindowAdapter implements WindowPort {
 
     return false
   }
+
+  async locateInActiveWindow(text: string): Promise<boolean> {
+    if (process.env.GLOSSAE_E2E_HOOKS === '1') {
+      return true
+    }
+    const query = text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0)
+    if (!query) return false
+
+    if (process.platform === 'darwin') {
+      // 等待目标应用激活稳定后，触发 Cmd+F -> Cmd+V -> Return 在页内定位证据文本
+      const script = [
+        'delay 0.14',
+        'tell application "System Events"',
+        '  keystroke "f" using command down',
+        '  delay 0.09',
+        '  keystroke "v" using command down',
+        '  delay 0.07',
+        '  key code 36',
+        'end tell',
+      ].join('\n')
+      try {
+        await execFileAsync('osascript', ['-e', script], { timeout: 2500 })
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    if (process.platform === 'win32') {
+      const psScript = [
+        'Start-Sleep -Milliseconds 140',
+        'Add-Type -AssemblyName System.Windows.Forms',
+        '[System.Windows.Forms.SendKeys]::SendWait("^f")',
+        'Start-Sleep -Milliseconds 90',
+        '[System.Windows.Forms.SendKeys]::SendWait("^v")',
+        'Start-Sleep -Milliseconds 70',
+        '[System.Windows.Forms.SendKeys]::SendWait("{ENTER}")',
+      ].join('; ')
+      try {
+        await execFileAsync(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', psScript],
+          {
+            timeout: 2500,
+          },
+        )
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    return false
+  }
 }
 
 function isNativeWindowHandle(value: unknown): value is NativeWindowHandle {

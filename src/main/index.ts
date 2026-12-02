@@ -271,6 +271,7 @@ function bootstrapMainProcess(): void {
     onAccessibilityGranted: () => {
       selectionAdapter?.ensureStarted()
     },
+    setResultPinned: (pinned) => windowManager?.setResultPinned(pinned) ?? pinned,
     openSettingsWindow: (section) => {
       windowManager?.openSettings(section)
     },

@@ -86,13 +86,14 @@ export class OpenAiCompatibleProvider implements ProviderPort {
     const firstTokenTimeoutMs =
       this.httpOptions?.firstTokenTimeoutMs ?? DEFAULT_HTTP_OPTIONS.firstTokenTimeoutMs
 
+    const useStream = request.stream ?? true
     let useJsonMode = request.jsonMode
     let retriedWithoutJsonMode = false
 
     while (true) {
       const body: Record<string, unknown> = {
         model: request.profile.model,
-        stream: true,
+        stream: useStream,
         temperature: request.temperature,
         max_tokens: request.maxOutputTokens,
         messages: buildOpenAiMessages(request),
@@ -131,6 +132,32 @@ export class OpenAiCompatibleProvider implements ProviderPort {
         }
 
         throw mapHttpStatusToGlossaeError(response.status, errText)
+      }
+
+      if (!useStream) {
+        try {
+          const json = (await response.json()) as {
+            choices?: Array<{
+              message?: {
+                content?: string | null
+                reasoning_content?: string | null
+                reasoning?: string | null
+              }
+            }>
+          }
+          const msg = json.choices?.[0]?.message
+          const reasoning = msg?.reasoning_content ?? msg?.reasoning
+          if (typeof reasoning === 'string' && reasoning.length > 0) {
+            yield { type: 'reasoning', text: reasoning }
+          }
+          if (typeof msg?.content === 'string' && msg.content.length > 0) {
+            yield { type: 'text', text: msg.content }
+          }
+          yield { type: 'done' }
+          return
+        } finally {
+          clearTotalTimeout()
+        }
       }
 
       if (!response.body) {

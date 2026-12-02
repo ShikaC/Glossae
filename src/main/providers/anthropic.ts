@@ -86,9 +86,10 @@ export class AnthropicMessagesProvider implements ProviderPort {
     const firstTokenTimeoutMs =
       this.httpOptions?.firstTokenTimeoutMs ?? DEFAULT_HTTP_OPTIONS.firstTokenTimeoutMs
 
+    const useStream = request.stream ?? true
     const body = {
       model: request.profile.model,
-      stream: true,
+      stream: useStream,
       system: request.system,
       max_tokens: request.maxOutputTokens,
       temperature: request.temperature,
@@ -114,6 +115,25 @@ export class AnthropicMessagesProvider implements ProviderPort {
       const errText = await response.text().catch(() => '')
       clearTotalTimeout()
       throw mapHttpStatusToGlossaeError(response.status, errText)
+    }
+
+    if (!useStream) {
+      try {
+        const json = (await response.json()) as {
+          content?: Array<{ type?: string; text?: string; thinking?: string }>
+        }
+        for (const block of json.content ?? []) {
+          if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking) {
+            yield { type: 'reasoning', text: block.thinking }
+          } else if (block.type === 'text' && typeof block.text === 'string' && block.text) {
+            yield { type: 'text', text: block.text }
+          }
+        }
+        yield { type: 'done' }
+        return
+      } finally {
+        clearTotalTimeout()
+      }
     }
 
     if (!response.body) {

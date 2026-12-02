@@ -89,6 +89,7 @@ export interface AppSettings {
   launchAtLogin: boolean
   onboardingCompleted: boolean
   selectionTriggerMode: SelectionTriggerMode
+  streamOutput: boolean
   profiles: ModelProfile[]
   activeProfileId: string | null
   context: ContextSettings

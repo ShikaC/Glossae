@@ -271,4 +271,66 @@ describe('Anthropic Messages 协议契约测试', () => {
       }
     }).rejects.toThrow(/Invalid model: DeepSeek V4\.1 Flash 1017/)
   })
+
+  it('关闭流式输出（stream: false）时通过普通 JSON 响应完整返回回答', async () => {
+    let receivedStreamFlag: unknown = null
+    const baseUrl = await startLocalServer((_req, res, body) => {
+      const parsed = JSON.parse(body) as { stream?: unknown }
+      receivedStreamFlag = parsed.stream
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                reasoning_content: '一次性思考',
+                content: '{"coreMeaning":"非流式结果"}',
+              },
+            },
+          ],
+        }),
+      )
+    })
+
+    const profile: ModelProfile = {
+      id: 'oa-non-stream',
+      name: 'Non-Stream OpenAI',
+      protocol: 'openai',
+      baseUrl,
+      model: 'gpt-4o-mini',
+      apiKeyRef: 'ref-ns',
+      contextWindow: 16384,
+      maxOutputTokens: 1024,
+      vision: false,
+      temperature: 0.7,
+      jsonMode: true,
+    }
+
+    const provider = new OpenAiCompatibleProvider({
+      getApiKey: () => 'sk-test-ns',
+    })
+
+    const deltas: Array<{ type: string; text?: string }> = []
+    for await (const delta of provider.stream(
+      {
+        profile,
+        system: 'Return JSON',
+        messages: [{ role: 'user', content: 'hi' }],
+        maxOutputTokens: 512,
+        temperature: 0.7,
+        jsonMode: true,
+        stream: false,
+      },
+      new AbortController().signal,
+    )) {
+      deltas.push(delta)
+    }
+
+    expect(receivedStreamFlag).toBe(false)
+    expect(deltas).toEqual([
+      { type: 'reasoning', text: '一次性思考' },
+      { type: 'text', text: '{"coreMeaning":"非流式结果"}' },
+      { type: 'done' },
+    ])
+  })
 })

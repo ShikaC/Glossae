@@ -12,13 +12,13 @@ export const MAX_FOLLOWUP_HISTORY_TURNS = 20
 
 const JSON_CONTRACT_INSTRUCTION = [
   '你必须且只能返回一个合法的 JSON 对象，不要包含 Markdown 代码围栏或额外前后说明文字。',
-  'JSON 对象字段如下：',
+  '请严格按以下字段顺序输出（务必最先输出 coreMeaning，以便界面流式实时展示）：',
   '{',
-  '  "title": "简短术语或标题",',
-  '  "kind": "term" | "phrase" | "sentence" | "passage" | "document",',
   '  "coreMeaning": "核心回答正文（解释动作写核心含义，翻译动作写译文，总结动作写摘要，润色动作写改写结果）",',
   '  "keyPoints": ["补充要点1", "补充要点2"],',
   '  "evidenceSpan": "从上方提供的语境中逐字复制的一段原文依据子串；若无合适原文则为空字符串",',
+  '  "title": "简短术语或标题",',
+  '  "kind": "term" | "phrase" | "sentence" | "passage" | "document",',
   '  "confidence": "high" | "medium" | "low",',
   '  "alternatives": ["备选含义或替代译法（可为空数组）"],',
   '  "domain": "推断的领域或站点名（无法判断时为 null）"',

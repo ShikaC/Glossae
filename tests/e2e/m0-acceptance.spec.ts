@@ -24,11 +24,15 @@ test('M0 完整端到端真机验收', async () => {
     env: {
       ...process.env,
       GLOSSAE_USER_DATA_DIR: userDataDir,
+      GLOSSAE_DISABLE_SELECTION_HOOK: '1',
     },
   })
 
   try {
-    const page = await electronApp.firstWindow()
+    let page = electronApp.windows().find((w) => w.url().includes('surface=settings'))
+    if (!page) {
+      page = await electronApp.waitForEvent('window', (w) => w.url().includes('surface=settings'))
+    }
     await page.waitForLoadState('domcontentloaded')
 
     // 1. 验证设置窗口加载、尺寸与引导横幅可见

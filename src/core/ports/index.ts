@@ -27,6 +27,7 @@ export interface SelectionPort {
 export interface WindowPort {
   getActiveWindow(): Promise<WindowInfo | null>
   activateWindow(handle: unknown): Promise<boolean>
+  locateInActiveWindow?(text: string): Promise<boolean>
 }
 
 export interface CapturePort {
@@ -58,6 +59,7 @@ export interface ProviderRequest {
   maxOutputTokens: number
   temperature: number
   jsonMode: boolean
+  stream?: boolean
 }
 
 export interface ProviderTestResult {

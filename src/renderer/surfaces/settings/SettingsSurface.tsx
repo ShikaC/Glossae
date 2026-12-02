@@ -228,6 +228,7 @@ export function SettingsSurface() {
     await savePatch({
       profiles: inputs,
       activeProfileId: settings.activeProfileId,
+      streamOutput: settings.streamOutput,
       ...(apiKeyWrites.length > 0 ? { apiKeyWrites } : {}),
     })
   }
@@ -620,6 +621,23 @@ export function SettingsSurface() {
                   </option>
                 ))}
               </select>
+            </label>
+
+            <label className={styles.checkboxRow}>
+              <input
+                type="checkbox"
+                checked={settings.streamOutput}
+                onChange={(e) => {
+                  const nextStream = e.target.checked
+                  setSettings({ ...settings, streamOutput: nextStream })
+                  void savePatch({ streamOutput: nextStream })
+                }}
+              />
+              <span>
+                {locale === 'en-US'
+                  ? 'Streaming output (display answer incrementally while generating)'
+                  : '流式输出（生成过程中逐字实时展示回答；关闭后等待整段完成后一次显示）'}
+              </span>
             </label>
 
             {settings.profiles.length === 0 ? (
