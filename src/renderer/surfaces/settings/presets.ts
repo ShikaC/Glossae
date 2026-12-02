@@ -139,9 +139,9 @@ export const OCR_LANGUAGE_OPTIONS: readonly SelectPresetOption<string>[] = [
 ]
 
 export const DRAFT_RETENTION_PRESETS: readonly SelectPresetOption<number>[] = [
-  { value: 7, labelZh: '7 天', labelEn: '7 days' },
+  { value: 7, labelZh: '7 天（默认）', labelEn: '7 days (Default)' },
   { value: 14, labelZh: '14 天', labelEn: '14 days' },
-  { value: 30, labelZh: '30 天（默认）', labelEn: '30 days (Default)' },
+  { value: 30, labelZh: '30 天', labelEn: '30 days' },
   { value: 90, labelZh: '90 天', labelEn: '90 days' },
   { value: 365, labelZh: '365 天', labelEn: '365 days' },
 ]
