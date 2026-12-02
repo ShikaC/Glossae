@@ -237,7 +237,11 @@ export class WindowManager {
     const entry = this.ensureSingleWindow('toolbar', { show: false })
     this.positionNearAnchor(entry.window, selection.bounds, 'belowCenter')
     if (process.platform === 'darwin') {
-      entry.window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+      // 必须传入 skipTransformProcessType: true，防止 Electron 内部切换 Foreground/UIElement 导致 Dock 图标每次划词弹出跳动
+      entry.window.setVisibleOnAllWorkspaces(true, {
+        visibleOnFullScreen: true,
+        skipTransformProcessType: true,
+      })
       entry.window.setAlwaysOnTop(true, 'pop-up-menu')
     } else {
       entry.window.setAlwaysOnTop(true, 'floating')
@@ -309,7 +313,10 @@ export class WindowManager {
   private applyResultPinnedState(win: BrowserWindow): void {
     if (this.resultPinned) {
       if (process.platform === 'darwin') {
-        win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+        win.setVisibleOnAllWorkspaces(true, {
+          visibleOnFullScreen: true,
+          skipTransformProcessType: true,
+        })
         win.setAlwaysOnTop(true, 'floating')
       } else {
         win.setAlwaysOnTop(true, 'floating')
@@ -317,7 +324,7 @@ export class WindowManager {
     } else {
       win.setAlwaysOnTop(false)
       if (process.platform === 'darwin') {
-        win.setVisibleOnAllWorkspaces(false)
+        win.setVisibleOnAllWorkspaces(false, { skipTransformProcessType: true })
       }
     }
   }
@@ -394,7 +401,10 @@ export class WindowManager {
   private applySearchPinnedState(win: BrowserWindow): void {
     if (this.searchPinned) {
       if (process.platform === 'darwin') {
-        win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+        win.setVisibleOnAllWorkspaces(true, {
+          visibleOnFullScreen: true,
+          skipTransformProcessType: true,
+        })
         win.setAlwaysOnTop(true, 'floating')
       } else {
         win.setAlwaysOnTop(true, 'floating')
@@ -407,7 +417,7 @@ export class WindowManager {
     } else {
       win.setAlwaysOnTop(false)
       if (process.platform === 'darwin') {
-        win.setVisibleOnAllWorkspaces(false)
+        win.setVisibleOnAllWorkspaces(false, { skipTransformProcessType: true })
       }
     }
   }
