@@ -51,7 +51,44 @@ function isContextTooLargeBody(bodyText: string): boolean {
   )
 }
 
+function extractSafeErrorDetail(bodyText: string): string | null {
+  const trimmed = bodyText.trim()
+  if (!trimmed) return null
+
+  let candidate: string | null = null
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      error?: { message?: unknown; detail?: unknown } | string
+      message?: unknown
+      detail?: unknown
+    }
+    if (typeof parsed.error === 'string' && parsed.error.trim()) {
+      candidate = parsed.error
+    } else if (parsed.error && typeof parsed.error === 'object') {
+      if (typeof parsed.error.message === 'string' && parsed.error.message.trim()) {
+        candidate = parsed.error.message
+      } else if (typeof parsed.error.detail === 'string' && parsed.error.detail.trim()) {
+        candidate = parsed.error.detail
+      }
+    } else if (typeof parsed.message === 'string' && parsed.message.trim()) {
+      candidate = parsed.message
+    } else if (typeof parsed.detail === 'string' && parsed.detail.trim()) {
+      candidate = parsed.detail
+    }
+  } catch {
+    if (!trimmed.startsWith('<')) {
+      candidate = trimmed
+    }
+  }
+
+  if (!candidate) return null
+  const normalized = candidate.replace(/\s+/g, ' ').trim()
+  if (!normalized) return null
+  return normalized.length > 180 ? `${normalized.slice(0, 180)}…` : normalized
+}
+
 export function mapHttpStatusToGlossaeError(status: number, bodyText: string): GlossaeError {
+  const detail = extractSafeErrorDetail(bodyText)
   if (status === 401 || status === 403) {
     return new GlossaeError('E_PROVIDER_AUTH', '模型服务鉴权失败，请检查 API 密钥与权限', {
       details: { status },
@@ -68,11 +105,17 @@ export function mapHttpStatusToGlossaeError(status: number, bodyText: string): G
     })
   }
   if (status >= 400 && status < 500) {
-    return new GlossaeError('E_PROVIDER_BAD_REQUEST', `模型服务拒绝请求（HTTP ${status}）`, {
+    const message = detail
+      ? `模型服务拒绝请求（HTTP ${status}）：${detail}`
+      : `模型服务拒绝请求（HTTP ${status}）`
+    return new GlossaeError('E_PROVIDER_BAD_REQUEST', message, {
       details: { status },
     })
   }
-  return new GlossaeError('E_PROVIDER_TIMEOUT', `模型服务暂不可用（HTTP ${status}）`, {
+  const message = detail
+    ? `模型服务暂不可用（HTTP ${status}）：${detail}`
+    : `模型服务暂不可用（HTTP ${status}）`
+  return new GlossaeError('E_PROVIDER_TIMEOUT', message, {
     retryable: true,
     details: { status },
   })

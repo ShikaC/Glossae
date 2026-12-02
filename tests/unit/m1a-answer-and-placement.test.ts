@@ -3,7 +3,10 @@ import { buildActionPrompt, normalizeConversationHistory } from '@core/actions/p
 import { verifyEvidenceAgainstContext } from '@core/answer/evidence'
 import { buildSchemaFallbackAnswer, parseModelAnswerJson } from '@core/answer/parser'
 import type { ContextSnapshot } from '@core/context/index'
-import { computeFloatingWindowPosition } from '@core/context/placement'
+import {
+  computeFloatingWindowPosition,
+  resolveSelectionBoundsFromPoints,
+} from '@core/context/placement'
 
 describe('M1a: JSON 解析、本地修复与降级', () => {
   it('直接解析标准 AnswerPayload JSON', () => {
@@ -153,5 +156,51 @@ describe('M1a: 提示词构造与悬浮窗口多边缘定位', () => {
     expect(nearBottomRight.y).toBeLessThanOrEqual(workArea.height - 200)
     expect(nearBottomRight.x).toBeGreaterThanOrEqual(0)
     expect(nearBottomRight.y).toBeGreaterThanOrEqual(0)
+  })
+
+  it('按 posLevel 解析原生划词坐标，忽略未填充的 (0, 0) startTop/endBottom 避免偏移到左上角', () => {
+    // macOS MOUSE_DUAL (posLevel = 2) 场景：startTop/endBottom 为未填充的 (0, 0)
+    const mouseDual = resolveSelectionBoundsFromPoints({
+      posLevel: 2,
+      startTop: { x: 0, y: 0 },
+      endBottom: { x: 0, y: 0 },
+      mousePosStart: { x: 420, y: 310 },
+      mousePosEnd: { x: 560, y: 332 },
+      fallbackCursor: { x: 560, y: 332 },
+    })
+    expect(mouseDual).toEqual({ x: 420, y: 310, width: 140, height: 22 })
+
+    // macOS MOUSE_SINGLE (posLevel = 1) 场景：双击选词仅 mousePosEnd 有效
+    const mouseSingle = resolveSelectionBoundsFromPoints({
+      posLevel: 1,
+      startTop: { x: 0, y: 0 },
+      endBottom: { x: 0, y: 0 },
+      mousePosStart: { x: 0, y: 0 },
+      mousePosEnd: { x: 640, y: 400 },
+      fallbackCursor: { x: 640, y: 400 },
+    })
+    expect(mouseSingle).toEqual({ x: 640, y: 400, width: 12, height: 18 })
+
+    // SEL_FULL (posLevel = 3) 且有效矩形时优先使用 startTop-endBottom
+    const selFull = resolveSelectionBoundsFromPoints({
+      posLevel: 3,
+      startTop: { x: 300, y: 200 },
+      endBottom: { x: 480, y: 224 },
+      mousePosStart: { x: 305, y: 210 },
+      mousePosEnd: { x: 475, y: 215 },
+      fallbackCursor: { x: 500, y: 250 },
+    })
+    expect(selFull).toEqual({ x: 300, y: 200, width: 180, height: 24 })
+
+    // 所有原生点位均为 -99999 或 (0, 0) 时安全回退到鼠标光标位置
+    const fallback = resolveSelectionBoundsFromPoints({
+      posLevel: 0,
+      startTop: { x: 0, y: 0 },
+      endBottom: { x: 0, y: 0 },
+      mousePosStart: { x: -99999, y: -99999 },
+      mousePosEnd: { x: -99999, y: -99999 },
+      fallbackCursor: { x: 720, y: 450 },
+    })
+    expect(fallback).toEqual({ x: 720, y: 450, width: 12, height: 18 })
   })
 })

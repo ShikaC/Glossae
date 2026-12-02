@@ -63,7 +63,12 @@ function buildOpenAiMessages(request: ProviderRequest): Array<Record<string, unk
 function isResponseFormatRejected(status: number, bodyText: string): boolean {
   if (status !== 400) return false
   const lower = bodyText.toLowerCase()
-  return lower.includes('response_format') || lower.includes('json_object')
+  return (
+    lower.includes('response_format') ||
+    lower.includes('json_object') ||
+    lower.includes('json mode') ||
+    lower.includes('json_schema')
+  )
 }
 
 export class OpenAiCompatibleProvider implements ProviderPort {

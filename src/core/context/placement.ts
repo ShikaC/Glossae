@@ -18,6 +18,98 @@ export interface Point2D {
   y: number
 }
 
+export interface NativeSelectionPointsInput {
+  posLevel?: number
+  startTop?: Point2D
+  endBottom?: Point2D
+  mousePosStart?: Point2D
+  mousePosEnd?: Point2D
+  fallbackCursor: Point2D
+}
+
+const INVALID_SELECTION_COORD = -99999
+
+function isValidCoordPoint(pt?: Point2D): pt is Point2D {
+  return (
+    Boolean(pt) &&
+    Number.isFinite(pt!.x) &&
+    Number.isFinite(pt!.y) &&
+    pt!.x !== INVALID_SELECTION_COORD &&
+    pt!.y !== INVALID_SELECTION_COORD
+  )
+}
+
+function isOriginPoint(pt: Point2D): boolean {
+  return pt.x === 0 && pt.y === 0
+}
+
+function buildBoundsFromPair(p1?: Point2D, p2?: Point2D): Rect | null {
+  if (!isValidCoordPoint(p1) || !isValidCoordPoint(p2)) return null
+  // 未填充的原生结构体在 macOS/Windows 上默认为 (0, 0)-(0, 0)，避免误定位到屏幕左上角
+  if (isOriginPoint(p1) && isOriginPoint(p2)) return null
+  const left = Math.min(p1.x, p2.x)
+  const top = Math.min(p1.y, p2.y)
+  return {
+    x: Math.round(left),
+    y: Math.round(top),
+    width: Math.max(12, Math.round(Math.abs(p2.x - p1.x))),
+    height: Math.max(18, Math.round(Math.abs(p2.y - p1.y))),
+  }
+}
+
+/**
+ * 依据 selection-hook 上报的 posLevel 与点位解析有效选区矩形（纯规则）：
+ * - posLevel >= 3（SEL_FULL / SEL_DETAILED）：优先使用 startTop–endBottom
+ * - posLevel === 2（MOUSE_DUAL）：使用 mousePosStart–mousePosEnd
+ * - posLevel === 1（MOUSE_SINGLE）或上述点位无效：使用 mousePosEnd
+ * - 均不可用时回退至当前鼠标位置 fallbackCursor
+ */
+export function resolveSelectionBoundsFromPoints(input: NativeSelectionPointsInput): Rect {
+  const posLevel = input.posLevel ?? 0
+
+  if (posLevel >= 3) {
+    const fullRect = buildBoundsFromPair(input.startTop, input.endBottom)
+    if (fullRect) return fullRect
+  }
+
+  if (posLevel >= 2) {
+    const mouseRect = buildBoundsFromPair(input.mousePosStart, input.mousePosEnd)
+    if (mouseRect) return mouseRect
+  }
+
+  if (posLevel >= 1 && isValidCoordPoint(input.mousePosEnd) && !isOriginPoint(input.mousePosEnd)) {
+    return {
+      x: Math.round(input.mousePosEnd.x),
+      y: Math.round(input.mousePosEnd.y),
+      width: 12,
+      height: 18,
+    }
+  }
+
+  // 当调用方未上报 posLevel 但显式传入有效非零选区或鼠标点位时，按同样安全规则尝试
+  if (posLevel === 0) {
+    const fullRect = buildBoundsFromPair(input.startTop, input.endBottom)
+    if (fullRect) return fullRect
+    const mouseRect = buildBoundsFromPair(input.mousePosStart, input.mousePosEnd)
+    if (mouseRect) return mouseRect
+    if (isValidCoordPoint(input.mousePosEnd) && !isOriginPoint(input.mousePosEnd)) {
+      return {
+        x: Math.round(input.mousePosEnd.x),
+        y: Math.round(input.mousePosEnd.y),
+        width: 12,
+        height: 18,
+      }
+    }
+  }
+
+  return {
+    x: Math.round(input.fallbackCursor.x),
+    y: Math.round(input.fallbackCursor.y),
+    width: 12,
+    height: 18,
+  }
+}
+
 export function computeFloatingWindowPosition(params: {
   anchorBounds: Rect
   windowSize: WindowSize

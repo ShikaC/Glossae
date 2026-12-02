@@ -9,6 +9,7 @@ import type {
   TextSelectionData,
 } from 'selection-hook'
 import type { Rect, SelectionSnapshot } from '@contracts/types'
+import { resolveSelectionBoundsFromPoints, type Point2D } from '@core/context/placement'
 import type { SelectionPort, WindowPort } from '@core/ports/index'
 import type { StructuredLogger } from '../services/logger'
 
@@ -279,48 +280,36 @@ export class ElectronSelectionAdapter implements SelectionPort {
     }
 
     this.logger?.info('selection', {
-      message: `captured app=${snapshot.sourceApp} len=${text.length} hasTitle=${String(Boolean(snapshot.windowTitle))}`,
+      message: `captured app=${snapshot.sourceApp} len=${text.length} hasTitle=${String(Boolean(snapshot.windowTitle))} posLevel=${String(data.posLevel)} bounds=${bounds.x},${bounds.y},${bounds.width},${bounds.height}`,
     })
     onSelection(snapshot, activeWin?.handle)
   }
 }
 
-function isValidPoint(pt?: { x: number; y: number }): pt is { x: number; y: number } {
-  return (
-    Boolean(pt) &&
-    Number.isFinite(pt!.x) &&
-    Number.isFinite(pt!.y) &&
-    pt!.x !== INVALID_COORD &&
-    pt!.y !== INVALID_COORD
-  )
-}
-
-function toDipPoint(pt: { x: number; y: number }): { x: number; y: number } {
+function toDipPoint(pt?: Point2D): Point2D | undefined {
+  if (
+    !pt ||
+    !Number.isFinite(pt.x) ||
+    !Number.isFinite(pt.y) ||
+    pt.x === INVALID_COORD ||
+    pt.y === INVALID_COORD
+  ) {
+    return undefined
+  }
   if (process.platform === 'win32') {
     return screen.screenToDipPoint({ x: Math.round(pt.x), y: Math.round(pt.y) })
   }
   return { x: Math.round(pt.x), y: Math.round(pt.y) }
 }
 
-function extractSelectionDipBounds(data: TextSelectionData): Rect | undefined {
-  if (isValidPoint(data.startTop) && isValidPoint(data.endBottom)) {
-    const p1 = toDipPoint(data.startTop)
-    const p2 = toDipPoint(data.endBottom)
-    const left = Math.min(p1.x, p2.x)
-    const top = Math.min(p1.y, p2.y)
-    return {
-      x: left,
-      y: top,
-      width: Math.max(12, Math.abs(p2.x - p1.x)),
-      height: Math.max(18, Math.abs(p2.y - p1.y)),
-    }
-  }
-
-  if (isValidPoint(data.mousePosEnd)) {
-    const pt = toDipPoint(data.mousePosEnd)
-    return { x: pt.x, y: pt.y, width: 12, height: 18 }
-  }
-
+function extractSelectionDipBounds(data: TextSelectionData): Rect {
   const cursor = screen.getCursorScreenPoint()
-  return { x: cursor.x, y: cursor.y, width: 12, height: 18 }
+  return resolveSelectionBoundsFromPoints({
+    posLevel: data.posLevel,
+    startTop: toDipPoint(data.startTop),
+    endBottom: toDipPoint(data.endBottom),
+    mousePosStart: toDipPoint(data.mousePosStart),
+    mousePosEnd: toDipPoint(data.mousePosEnd),
+    fallbackCursor: cursor,
+  })
 }

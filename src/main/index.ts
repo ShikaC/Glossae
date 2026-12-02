@@ -53,12 +53,19 @@ if (!hasSingleInstanceLock) {
     // 桌面阅读助手常驻托盘，关闭所有窗口后保持后台运行
   })
 
-  app.on('activate', () => {
-    windowManager?.openSettings('general')
+  app.on('activate', (_event, hasVisibleWindows) => {
+    if (!hasVisibleWindows) {
+      windowManager?.openSettings('general')
+    }
   })
 }
 
 function bootstrapMainProcess(): void {
+  // macOS 上以菜单栏常驻模式运行，避免点击悬浮工具栏/结果面板时激活应用并拉起后台设置窗口
+  if (process.platform === 'darwin') {
+    app.dock?.hide()
+  }
+
   const userDataDir = app.getPath('userData')
   const appVersion = app.getVersion()
   const isDev = Boolean(process.env.ELECTRON_RENDERER_URL)

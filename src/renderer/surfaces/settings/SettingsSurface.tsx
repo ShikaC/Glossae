@@ -92,6 +92,7 @@ export function SettingsSurface() {
 
   // 模型密钥暂存编辑态：仅在用户点击保存时经 apiKeyWrites 传入主进程，不写回持久化视图
   const [pendingApiKeys, setPendingApiKeys] = useState<Record<string, string>>({})
+  const [fetchedModels, setFetchedModels] = useState<Record<string, string[]>>({})
   const [excludedAppsText, setExcludedAppsText] = useState('')
   const [ocrLanguagesText, setOcrLanguagesText] = useState('')
   const [customEngineName, setCustomEngineName] = useState('')
@@ -243,7 +244,30 @@ export function SettingsSurface() {
     try {
       const result = await window.glossae.invoke('model:test', { profileId })
       if (result.ok) {
-        showToast('success', `OK (${result.latencyMs}ms)`)
+        const models = result.models ?? []
+        if (models.length > 0) {
+          setFetchedModels((prev) => ({ ...prev, [profileId]: models }))
+        }
+        const currentModel = settings?.profiles.find((p) => p.id === profileId)?.model.trim() ?? ''
+        const modelMatched =
+          models.length === 0 || (currentModel.length > 0 && models.includes(currentModel))
+
+        if (modelMatched) {
+          const countHint =
+            models.length > 0
+              ? locale === 'en-US'
+                ? `, model verified (${models.length} available)`
+                : `，已验证模型可用（共 ${models.length} 个模型）`
+              : ''
+          showToast('success', `OK (${result.latencyMs}ms${countHint})`)
+        } else {
+          showToast(
+            'error',
+            locale === 'en-US'
+              ? `Connected (${result.latencyMs}ms), but model ID "${currentModel}" was not found in the provider list. Select an available model below and save.`
+              : `连接正常（${result.latencyMs}ms），但当前模型 ID「${currentModel}」未出现在服务端可用列表中，请在下方选择正确 ID 后保存`,
+          )
+        }
       } else {
         showToast('error', result.error?.message ?? '测试连接失败')
       }
@@ -678,6 +702,35 @@ export function SettingsSurface() {
                           handleUpdateProfileField(profile.id, 'model', e.target.value)
                         }
                       />
+                      {(fetchedModels[profile.id]?.length ?? 0) > 0 && (
+                        <select
+                          className={styles.select}
+                          aria-label={
+                            locale === 'en-US' ? 'Select available model ID' : '选择可用模型 ID'
+                          }
+                          value={
+                            fetchedModels[profile.id]?.includes(profile.model.trim())
+                              ? profile.model.trim()
+                              : ''
+                          }
+                          onChange={(e) => {
+                            if (e.target.value) {
+                              handleUpdateProfileField(profile.id, 'model', e.target.value)
+                            }
+                          }}
+                        >
+                          <option value="">
+                            {locale === 'en-US'
+                              ? `Choose from ${fetchedModels[profile.id]?.length ?? 0} fetched models…`
+                              : `从已获取的 ${fetchedModels[profile.id]?.length ?? 0} 个模型 ID 中选择…`}
+                          </option>
+                          {fetchedModels[profile.id]?.map((modelId) => (
+                            <option key={modelId} value={modelId}>
+                              {modelId}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                     </label>
                   </div>
 

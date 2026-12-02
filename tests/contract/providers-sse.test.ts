@@ -230,4 +230,45 @@ describe('Anthropic Messages 协议契约测试', () => {
       { type: 'done' },
     ])
   })
+
+  it('HTTP 400 错误透出脱敏后的服务端错误说明（如模型 ID 不存在）', async () => {
+    const baseUrl = await startLocalServer((_req, res) => {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ message: 'Invalid model: DeepSeek  V4.1 Flash 1017' }))
+    })
+
+    const profile: ModelProfile = {
+      id: 'oa-bad-model',
+      name: 'Mistral',
+      protocol: 'openai',
+      baseUrl,
+      model: 'DeepSeek  V4.1 Flash 1017',
+      apiKeyRef: 'ref-bad',
+      contextWindow: 16384,
+      maxOutputTokens: 2048,
+      vision: false,
+      temperature: 0.7,
+      jsonMode: true,
+    }
+
+    const provider = new OpenAiCompatibleProvider({
+      getApiKey: () => 'sk-test-local',
+    })
+
+    await expect(async () => {
+      for await (const _delta of provider.stream(
+        {
+          profile,
+          system: 'Return JSON',
+          messages: [{ role: 'user', content: 'hi' }],
+          maxOutputTokens: 512,
+          temperature: 0.7,
+          jsonMode: true,
+        },
+        new AbortController().signal,
+      )) {
+        void _delta
+      }
+    }).rejects.toThrow(/Invalid model: DeepSeek V4\.1 Flash 1017/)
+  })
 })

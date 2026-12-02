@@ -1,5 +1,6 @@
 import path from 'node:path'
 import {
+  app,
   BrowserWindow,
   nativeTheme,
   screen,
@@ -179,6 +180,9 @@ export class WindowManager {
     if (entry.window.isMinimized()) {
       entry.window.restore()
     }
+    if (process.platform === 'darwin') {
+      app.focus({ steal: true })
+    }
     entry.window.show()
     entry.window.focus()
     this.sendToEntry(entry, 'settings:navigate', { section })
@@ -243,13 +247,15 @@ export class WindowManager {
    */
   openResultPanel(payload: ResultOpenPayload, anchorBounds?: Rect): BrowserWindow {
     const entry = this.ensureSingleWindow('result', { show: false })
-    if (!entry.window.isVisible()) {
+    if (!entry.window.isVisible() || payload.requestKind === 'first') {
       this.positionNearAnchor(entry.window, anchorBounds)
     }
     if (process.platform === 'darwin') {
       entry.window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+      entry.window.setAlwaysOnTop(true, 'pop-up-menu')
+    } else {
+      entry.window.setAlwaysOnTop(true, 'floating')
     }
-    entry.window.setAlwaysOnTop(true, 'floating')
     this.sendToEntry(entry, 'result:open', payload)
     entry.window.showInactive()
     return entry.window
@@ -345,6 +351,11 @@ export class WindowManager {
 
     if (process.platform === 'darwin' && (surface === 'toolbar' || surface === 'result')) {
       constructorOptions.type = 'panel'
+      constructorOptions.hiddenInMissionControl = true
+      // 工具栏作为非激活浮层：点击解释/翻译/润色/复制时不激活应用，避免拉起后台设置窗口
+      if (surface === 'toolbar') {
+        constructorOptions.focusable = false
+      }
     }
 
     const win = new BrowserWindow(constructorOptions)
