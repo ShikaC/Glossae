@@ -8,13 +8,7 @@ import {
   computeFloatingWindowPosition,
   resolveSelectionBoundsFromPoints,
 } from '@core/context/placement'
-import {
-  applyUsageFailure,
-  applyUsageSuccess,
-  calculateRequestCost,
-  formatTokenCount,
-  formatUsageCost,
-} from '@core/routing/index'
+import { applyUsageFailure, applyUsageSuccess, formatTokenCount } from '@core/routing/index'
 
 describe('M1a: JSON 解析、本地修复与降级', () => {
   it('直接解析标准 AnswerPayload JSON', () => {
@@ -249,28 +243,18 @@ describe('M1a: 提示词构造与悬浮窗口多边缘定位', () => {
     expect(plainFallback.coreMeaning).toContain('纯文本解释内容')
   })
 
-  it('模型使用量统计准确累计请求次数、Token 与按单价估算的费用', () => {
-    const pricing = { inputPerMillion: 2, outputPerMillion: 8, currency: 'CNY' as const }
-    const cost = calculateRequestCost(500_000, 250_000, pricing)
-    expect(cost.hasCostData).toBe(true)
-    expect(cost.currency).toBe('CNY')
-    expect(cost.cost).toBe(3)
-
+  it('模型使用量统计准确累计请求次数、成功/失败分布与 Token 数', () => {
     const after1 = applyUsageSuccess(undefined, 'p1', {
       promptTokens: 1200,
       completionTokens: 300,
       estimated: false,
-      pricing,
       timestamp: '2026-12-02T15:00:00.000Z',
     })
     expect(after1.totalRequests).toBe(1)
     expect(after1.successRequests).toBe(1)
     expect(after1.totalTokens).toBe(1500)
-    expect(after1.hasCostData).toBe(true)
-    expect(after1.estimatedCost).toBeCloseTo(0.0048, 6)
 
     const after2 = applyUsageFailure(after1, 'p1', {
-      pricing,
       timestamp: '2026-12-02T15:05:00.000Z',
     })
     expect(after2.totalRequests).toBe(2)
@@ -279,7 +263,5 @@ describe('M1a: 提示词构造与悬浮窗口多边缘定位', () => {
     expect(after2.totalTokens).toBe(1500)
 
     expect(formatTokenCount(12_500)).toBe('12.5K')
-    expect(formatUsageCost(0.0048, 'CNY')).toBe('¥0.0048')
-    expect(formatUsageCost(1.25, 'USD')).toBe('$1.25')
   })
 })

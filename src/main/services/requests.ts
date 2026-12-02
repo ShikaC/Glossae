@@ -642,7 +642,6 @@ export class RequestPipelineService {
         completionTokens: finalCompletionTokens,
         totalTokens: finalTotalTokens,
         estimated: estimatedUsage,
-        ...(profile.pricing ? { pricing: profile.pricing } : {}),
       })
 
       this.logger?.info('requests', {
@@ -677,7 +676,6 @@ export class RequestPipelineService {
 
       this.usageService?.recordFailure({
         profileId: profile.id,
-        ...(profile.pricing ? { pricing: profile.pricing } : {}),
       })
 
       this.logger?.error('requests', {

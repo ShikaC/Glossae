@@ -1,11 +1,6 @@
 import { useEffect, useState } from 'react'
 import { validateModelProfileInput } from '@contracts/facade'
-import type {
-  ModelProfileInput,
-  ModelProfileView,
-  PricingCurrency,
-  ResolvedUiLanguage,
-} from '@contracts/types'
+import type { ModelProfileInput, ModelProfileView, ResolvedUiLanguage } from '@contracts/types'
 import type { Messages } from '@renderer/i18n/index'
 import { CONTEXT_WINDOW_PRESETS, MAX_OUTPUT_PRESETS, PROVIDER_PRESETS } from './presets'
 import styles from './SettingsSurface.module.css'
@@ -59,15 +54,6 @@ export function ModelEditorModal({
   const [customMaxOutput, setCustomMaxOutput] = useState(
     !isPresetNumber(MAX_OUTPUT_PRESETS, initialProfile.maxOutputTokens),
   )
-  const [pricingCurrency, setPricingCurrency] = useState<PricingCurrency>(
-    initialProfile.pricing?.currency ?? 'USD',
-  )
-  const [inputPriceText, setInputPriceText] = useState(
-    initialProfile.pricing ? String(initialProfile.pricing.inputPerMillion) : '',
-  )
-  const [outputPriceText, setOutputPriceText] = useState(
-    initialProfile.pricing ? String(initialProfile.pricing.outputPerMillion) : '',
-  )
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -98,30 +84,14 @@ export function ModelEditorModal({
   }
 
   async function handleSubmit(): Promise<void> {
-    const { apiKeyLastFour: _lastFour, pricing: _oldPricing, ...input } = draft
+    const { apiKeyLastFour: _lastFour, ...input } = draft
     void _lastFour
-    void _oldPricing
-
-    const trimmedIn = inputPriceText.trim()
-    const trimmedOut = outputPriceText.trim()
-    const hasPricing = trimmedIn.length > 0 || trimmedOut.length > 0
-    const parsedIn = trimmedIn.length > 0 ? Number(trimmedIn) : 0
-    const parsedOut = trimmedOut.length > 0 ? Number(trimmedOut) : 0
 
     const normalizedInput: ModelProfileInput = {
       ...input,
       name: input.name.trim(),
       baseUrl: input.baseUrl.trim(),
       model: input.model.trim(),
-      ...(hasPricing
-        ? {
-            pricing: {
-              inputPerMillion: parsedIn,
-              outputPerMillion: parsedOut,
-              currency: pricingCurrency,
-            },
-          }
-        : {}),
     }
 
     const err = validateModelProfileInput(normalizedInput)
@@ -416,58 +386,6 @@ export function ModelEditorModal({
                   onChange={(e) => setDraft({ ...draft, jsonMode: e.target.checked })}
                 />
                 <span>{t.model.jsonMode}</span>
-              </label>
-            </div>
-          </div>
-
-          <div className={styles.subCard}>
-            <div className={styles.label}>
-              {isZh
-                ? '计费单价（可选，用于估算累计费用）'
-                : 'Token Pricing (Optional, for cost estimate)'}
-            </div>
-            <div className={styles.pricingGrid}>
-              <label className={styles.field}>
-                <span className={styles.hint}>{isZh ? '币种' : 'Currency'}</span>
-                <select
-                  className={styles.select}
-                  aria-label={isZh ? '计费币种' : 'Pricing currency'}
-                  value={pricingCurrency}
-                  onChange={(e) => setPricingCurrency(e.target.value as PricingCurrency)}
-                >
-                  <option value="USD">USD ($)</option>
-                  <option value="CNY">CNY (¥)</option>
-                </select>
-              </label>
-              <label className={styles.field}>
-                <span className={styles.hint}>
-                  {isZh ? '输入单价（/ 百万 Token）' : 'Input (/ 1M tokens)'}
-                </span>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  className={styles.input}
-                  aria-label={isZh ? '输入单价' : 'Input price per million'}
-                  placeholder={isZh ? '留空不计费' : 'Optional'}
-                  value={inputPriceText}
-                  onChange={(e) => setInputPriceText(e.target.value)}
-                />
-              </label>
-              <label className={styles.field}>
-                <span className={styles.hint}>
-                  {isZh ? '输出单价（/ 百万 Token）' : 'Output (/ 1M tokens)'}
-                </span>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  className={styles.input}
-                  aria-label={isZh ? '输出单价' : 'Output price per million'}
-                  placeholder={isZh ? '留空不计费' : 'Optional'}
-                  value={outputPriceText}
-                  onChange={(e) => setOutputPriceText(e.target.value)}
-                />
               </label>
             </div>
           </div>

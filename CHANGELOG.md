@@ -6,7 +6,7 @@
 
 ### Added
 
-- **流式全字段增量渲染、工具栏样式统一与模型使用量统计**：升级结果面板流式解析器支持 `coreMeaning` → `keyPoints` → `evidenceSpan` 全字段逐字实时渲染（含纯文本安全回退），消除中途停顿感；统一悬浮工具栏所有动作按钮视觉样式；新增 `<userData>/model-usage.json` 本地聚合统计、可选模型每百万 Token 单价配置、OpenAI/Anthropic 双协议 `usage` 捕获（含 OpenAI `stream_options` 400 自动降级与本地估算兜底）及设置页“模型”分区的当前模型使用量统计卡片与一键清零功能。
+- **流式全字段增量渲染、工具栏样式统一与模型使用量统计**：升级结果面板流式解析器支持 `coreMeaning` → `keyPoints` → `evidenceSpan` 全字段逐字实时渲染（含纯文本安全回退），消除中途停顿感；统一悬浮工具栏所有动作按钮视觉样式；新增 `<userData>/model-usage.json` 本地聚合统计、OpenAI/Anthropic 双协议 `usage` 捕获（含 OpenAI `stream_options` 400 自动降级与本地估算兜底）及设置页“模型”分区的当前模型使用量统计卡片与一键清零功能；修复 macOS 上过早调用 `app.dock.hide()` 导致的程序坞图标持续跳动问题。
 - **M1b 悬浮搜索窗口基础**：实现独立 `persist:search` 会话分区的 `WebContentsView` 搜索窗口控制器与主进程 `SearchService`（支持首次选引擎持久化、临时切换引擎、停用回退、全部停用跳转设置页、同窗口打开 `target=_blank`、关闭释放视图并恢复 `lastUrl`、加载失败/崩溃错误页重试、搜索页内划词唤醒工具栏、清除独立会话数据与置顶切换）；新增结果面板与搜索窗口非重叠协同定位纯规则；升级悬浮工具栏“搜索”拆分按钮与托盘“显示搜索窗口”入口，并补齐 M1b 单元、集成与 Playwright 真机端到端验收测试。
 - **M1a 划词主链路**：接入 `selection-hook` 全局划词监听与 `active-win` 来源窗口/精确激活适配；实现 OpenAI 兼容与 Anthropic Messages 双协议 SSE 流式适配器（含半行缓冲、429 `Retry-After` 重试与 OpenAI `response_format` 400 自动降级）；实现主进程单一权威 `SelectionContextService` 与 `RequestPipelineService`（语境冻结、结果面板 2 秒握手超时、面板重载同步、`ai:cancel` `interrupted=true` 与 `result:retry`、最近 20 轮追问会话、本地 JSON 修复 + 证据校验 + 最多 1 次模型修复重试）；完成悬浮工具栏（含 L0/L1 可编辑语境卡片）与结果面板流式 UI，并补齐单元、契约、集成与 Playwright 真机 Electron E2E 测试。
 - **M0 骨架**：建立模块化单体代码结构（`src/core`、`src/contracts`、`src/main`、`src/preload`、`src/renderer`），完成 77 个 IPC 通道 Zod 契约与 7 窗口发送方白名单、设置 schema 与迁移、`safeStorage` 密钥末四位视图与清除、`RuntimeConfigView` 非设置窗口隔离与广播（AC-34）、系统语言跟随与回退（AC-35）、设置窗口完整 UI 与其余 6 窗口骨架，以及单元/契约/集成测试。

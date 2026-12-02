@@ -147,11 +147,9 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
   })
 
   router.register('model:resetUsage', ({ profileId }) => {
-    const profile = deps.settingsService.getProfileById(profileId)
-    const currency = profile?.pricing?.currency ?? 'USD'
     const stats = deps.usageService
-      ? deps.usageService.resetProfile(profileId, currency)
-      : createEmptyModelUsageStats(profileId, currency)
+      ? deps.usageService.resetProfile(profileId)
+      : createEmptyModelUsageStats(profileId)
     return { stats }
   })
 

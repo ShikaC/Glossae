@@ -694,13 +694,13 @@
 
 .usageGrid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 
-@media (max-width: 780px) {
+@media (max-width: 680px) {
   .usageGrid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: 1fr;
   }
 }
 
@@ -743,25 +743,4 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.inlineLinkBtn {
-  border: 0;
-  padding: 0;
-  background: transparent;
-  color: var(--accent);
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  text-decoration: underline;
-}
-
-.inlineLinkBtn:hover {
-  color: var(--accent-hover);
-}
-
-.pricingGrid {
-  display: grid;
-  grid-template-columns: 120px 1fr 1fr;
-  gap: 10px;
 }

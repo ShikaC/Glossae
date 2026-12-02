@@ -25,7 +25,7 @@ class FakeWindowPort implements WindowPort {
   }
 }
 
-describe('模型使用量统计集成测试（持久化、真实/估算 Token、费用与 IPC）', () => {
+describe('模型使用量统计集成测试（持久化、真实 Token 与 IPC）', () => {
   const tmpDirs: string[] = []
 
   afterEach(() => {
@@ -35,7 +35,7 @@ describe('模型使用量统计集成测试（持久化、真实/估算 Token、
     }
   })
 
-  it('请求管线记录真实 usage 与按单价估算的费用，持久化至磁盘并支持 model:getUsage / model:resetUsage', async () => {
+  it('请求管线记录真实 usage，持久化至磁盘并支持 model:getUsage / model:resetUsage', async () => {
     const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'glossae-usage-'))
     tmpDirs.push(userDataDir)
 
@@ -57,11 +57,6 @@ describe('模型使用量统计集成测试（持久化、真实/估算 Token、
           vision: false,
           temperature: 0.7,
           jsonMode: false,
-          pricing: {
-            inputPerMillion: 1,
-            outputPerMillion: 4,
-            currency: 'USD',
-          },
         },
       ],
       activeProfileId: 'p-main',
@@ -158,8 +153,6 @@ describe('模型使用量统计集成测试（持久化、真实/估算 Token、
     expect(stats.completionTokens).toBe(500)
     expect(stats.totalTokens).toBe(2500)
     expect(stats.hasEstimatedTokens).toBe(false)
-    expect(stats.hasCostData).toBe(true)
-    expect(stats.estimatedCost).toBeCloseTo(0.004, 6)
 
     // 验证 IPC 通道 model:getUsage 与 model:resetUsage
     const router = createAppIpcRouter({
@@ -192,7 +185,6 @@ describe('模型使用量统计集成测试（持久化、真实/估算 Token、
     if (reset.ok) {
       expect(reset.data.stats.totalRequests).toBe(0)
       expect(reset.data.stats.totalTokens).toBe(0)
-      expect(reset.data.stats.estimatedCost).toBe(0)
     }
   })
 })

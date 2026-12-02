@@ -3,7 +3,6 @@ import {
   createEmptyModelUsageStats,
   DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
   formatTokenCount,
-  formatUsageCost,
   MODEL_PROFILE_DEFAULTS,
 } from '@contracts/facade'
 import type {
@@ -906,12 +905,7 @@ export function SettingsSurface() {
               const activeProfile = settings.profiles.find((p) => p.id === settings.activeProfileId)
               if (!activeProfile) return null
               const stats =
-                modelUsage[activeProfile.id] ??
-                createEmptyModelUsageStats(
-                  activeProfile.id,
-                  activeProfile.pricing?.currency ?? 'USD',
-                )
-              const hasPricingOrCost = Boolean(activeProfile.pricing) || stats.hasCostData
+                modelUsage[activeProfile.id] ?? createEmptyModelUsageStats(activeProfile.id)
               const formattedLastUsed = stats.lastUsedAt
                 ? new Date(stats.lastUsedAt).toLocaleString(locale, {
                     month: '2-digit',
@@ -1004,36 +998,6 @@ export function SettingsSurface() {
                         {isZh
                           ? `输入 ${formatTokenCount(stats.promptTokens)} · 输出 ${formatTokenCount(stats.completionTokens)}`
                           : `In ${formatTokenCount(stats.promptTokens)} · Out ${formatTokenCount(stats.completionTokens)}`}
-                      </span>
-                    </div>
-
-                    <div className={styles.usageMetric}>
-                      <span className={styles.usageLabel}>
-                        {isZh ? '累计费用' : 'Estimated Cost'}
-                      </span>
-                      <strong className={styles.usageValue}>
-                        {hasPricingOrCost
-                          ? formatUsageCost(stats.estimatedCost, stats.currency)
-                          : isZh
-                            ? '未配置单价'
-                            : 'No pricing'}
-                      </strong>
-                      <span className={styles.usageSub}>
-                        {activeProfile.pricing ? (
-                          isZh ? (
-                            `单价 ${activeProfile.pricing.currency === 'CNY' ? '¥' : '$'}${activeProfile.pricing.inputPerMillion} / ${activeProfile.pricing.outputPerMillion} 每百万`
-                          ) : (
-                            `${activeProfile.pricing.currency === 'CNY' ? '¥' : '$'}${activeProfile.pricing.inputPerMillion} / ${activeProfile.pricing.outputPerMillion} per 1M`
-                          )
-                        ) : (
-                          <button
-                            type="button"
-                            className={styles.inlineLinkBtn}
-                            onClick={() => handleOpenEditModel(activeProfile)}
-                          >
-                            {isZh ? '去设置单价' : 'Set pricing'}
-                          </button>
-                        )}
                       </span>
                     </div>
 

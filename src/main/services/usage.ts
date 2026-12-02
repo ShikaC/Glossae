@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import type { ModelPricing, ModelUsageStats, PricingCurrency } from '@contracts/types'
+import type { ModelUsageStats } from '@contracts/types'
 import {
   applyUsageFailure,
   applyUsageSuccess,
@@ -10,7 +10,7 @@ import type { StructuredLogger } from './logger'
 
 /**
  * 模型使用量统计持久化单一权威（<userData>/model-usage.json）：
- * - 记录每个模型档案的累计请求次数（成功/失败）、输入/输出/总 Token、累计估算费用与最近使用时间
+ * - 记录每个模型的累计请求次数（成功/失败）、输入/输出/总 Token 与最近使用时间
  * - 采用临时文件原子替换写入，仅存储聚合数值，不保存任何用户正文或密钥
  */
 
@@ -26,7 +26,7 @@ export interface ModelUsageServiceOptions {
   logger?: StructuredLogger
 }
 
-function isValidUsageRecord(value: unknown): value is ModelUsageStats {
+function isValidUsageRecord(value: unknown): value is Partial<ModelUsageStats> {
   if (typeof value !== 'object' || value === null) return false
   const rec = value as Partial<ModelUsageStats>
   return (
@@ -37,9 +37,7 @@ function isValidUsageRecord(value: unknown): value is ModelUsageStats {
     typeof rec.failedRequests === 'number' &&
     typeof rec.promptTokens === 'number' &&
     typeof rec.completionTokens === 'number' &&
-    typeof rec.totalTokens === 'number' &&
-    typeof rec.estimatedCost === 'number' &&
-    (rec.currency === 'USD' || rec.currency === 'CNY')
+    typeof rec.totalTokens === 'number'
   )
 }
 
@@ -62,9 +60,9 @@ export class ModelUsageService {
     return copy
   }
 
-  getForProfile(profileId: string, defaultCurrency: PricingCurrency = 'USD'): ModelUsageStats {
+  getForProfile(profileId: string): ModelUsageStats {
     const existing = this.byProfile[profileId]
-    return existing ? { ...existing } : createEmptyModelUsageStats(profileId, defaultCurrency)
+    return existing ? { ...existing } : createEmptyModelUsageStats(profileId)
   }
 
   recordSuccess(params: {
@@ -73,31 +71,27 @@ export class ModelUsageService {
     completionTokens: number
     totalTokens?: number
     estimated: boolean
-    pricing?: ModelPricing
   }): ModelUsageStats {
     const next = applyUsageSuccess(this.byProfile[params.profileId], params.profileId, {
       promptTokens: params.promptTokens,
       completionTokens: params.completionTokens,
       ...(params.totalTokens !== undefined ? { totalTokens: params.totalTokens } : {}),
       estimated: params.estimated,
-      ...(params.pricing ? { pricing: params.pricing } : {}),
     })
     this.byProfile[params.profileId] = next
     this.saveToDisk()
     return { ...next }
   }
 
-  recordFailure(params: { profileId: string; pricing?: ModelPricing }): ModelUsageStats {
-    const next = applyUsageFailure(this.byProfile[params.profileId], params.profileId, {
-      ...(params.pricing ? { pricing: params.pricing } : {}),
-    })
+  recordFailure(params: { profileId: string }): ModelUsageStats {
+    const next = applyUsageFailure(this.byProfile[params.profileId], params.profileId)
     this.byProfile[params.profileId] = next
     this.saveToDisk()
     return { ...next }
   }
 
-  resetProfile(profileId: string, currency: PricingCurrency = 'USD'): ModelUsageStats {
-    const empty = createEmptyModelUsageStats(profileId, currency)
+  resetProfile(profileId: string): ModelUsageStats {
+    const empty = createEmptyModelUsageStats(profileId)
     this.byProfile[profileId] = empty
     this.saveToDisk()
     return { ...empty }
@@ -129,8 +123,13 @@ export class ModelUsageService {
         for (const [id, entry] of Object.entries(parsed.byProfile)) {
           if (isValidUsageRecord(entry)) {
             loaded[id] = {
-              ...entry,
-              hasCostData: Boolean(entry.hasCostData),
+              profileId: entry.profileId!,
+              totalRequests: entry.totalRequests!,
+              successRequests: entry.successRequests!,
+              failedRequests: entry.failedRequests!,
+              promptTokens: entry.promptTokens!,
+              completionTokens: entry.completionTokens!,
+              totalTokens: entry.totalTokens!,
               hasEstimatedTokens: Boolean(entry.hasEstimatedTokens),
               lastUsedAt: typeof entry.lastUsedAt === 'string' ? entry.lastUsedAt : null,
             }

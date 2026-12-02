@@ -375,7 +375,6 @@ function estimateTokens(text: string): number {
 | `vision` | boolean | 是否声明视觉能力 |
 | `temperature` | number | 采样温度，范围 0–2；缺失时使用 0.7 |
 | `jsonMode` | boolean | 是否请求 OpenAI 兼容的 `response_format: { type: "json_object" }`；Anthropic 忽略该字段 |
-| `pricing` | `ModelPricing`（可选） | 可选每百万 Token 计费单价（`inputPerMillion`、`outputPerMillion`、`currency: 'USD' \| 'CNY'`），用于估算模型累计费用 |
 
 档案字段缺失时使用默认值：`contextWindow = 8192`、`maxOutputTokens = 2048`、`temperature = 0.7`、`vision = false`、`jsonMode = false`，并在设置页提示用户补全。
 
@@ -844,7 +843,7 @@ END;
 | 分组 | 设置项 |
 |---|---|
 | 通用 | 系统权限卡片（中文化状态徽章与一键授权/刷新）、界面语言（跟随系统、中文、English）、主题、翻译目标语言（常见语言下拉 + 自定义）、开机自启、单实例状态（只读）、排除应用（标签列表 + 常见应用快捷添加 + 手动补充） |
-| 模型 | 当前使用模型选择、流式输出开关（`streamOutput`）、**当前模型使用量统计卡片**（累计请求次数与成功/失败分布、输入/输出/总 Token、按可选单价累加的估算费用、最近使用时间、刷新与一键清零）、紧凑模型摘要列表（附已用请求数与 Token 概览，支持设为当前 / 测试连接 / 修改 / 删除）与独立“新增/修改模型”弹窗（服务商预设、协议、地址、模型 ID + 测试拉取下拉、API 密钥、上下文与输出档位下拉、温度滑块、视觉能力、JSON 模式、可选每百万 Token 计费单价） |
+| 模型 | 当前使用模型选择、流式输出开关（`streamOutput`）、**当前模型使用量统计卡片**（累计请求次数与成功/失败分布、输入/输出/总 Token、最近使用时间、刷新与一键清零）、紧凑模型摘要列表（附已用请求数与 Token 概览，支持设为当前 / 测试连接 / 修改 / 删除）与独立“新增/修改模型”弹窗（服务商预设、协议、地址、模型 ID + 测试拉取下拉、API 密钥、上下文与输出档位下拉、温度滑块、视觉能力、JSON 模式） |
 | 语境 | 默认语境预算档位下拉、L1/L2/L3/L4 开关（标注阶段状态）、OCR 语言多选标签 |
 | 搜索 | 默认搜索引擎、引擎列表与启用状态、右上角可折叠“新增自定义引擎”表单（含模板校验）、清除搜索会话数据 |
 | 知识库 | 已收录/待审核词条概览、待审核保留时长下拉、导出到 Obsidian（自动同步开关、仓库目录选择、人话命名方式下拉、M4 按需导出入口）及折叠的“高级导出与存储选项”（子目录、格式示例复制、打开数据目录） |
@@ -1944,14 +1943,6 @@ export interface SinkRetryRecord {
 ### 9.4 设置
 
 ```ts
-export type PricingCurrency = 'USD' | 'CNY'
-
-export interface ModelPricing {
-  inputPerMillion: number
-  outputPerMillion: number
-  currency: PricingCurrency
-}
-
 export interface ModelUsageStats {
   profileId: string
   totalRequests: number
@@ -1960,9 +1951,6 @@ export interface ModelUsageStats {
   promptTokens: number
   completionTokens: number
   totalTokens: number
-  estimatedCost: number
-  currency: PricingCurrency
-  hasCostData: boolean
   hasEstimatedTokens: boolean
   lastUsedAt: string | null
 }
@@ -1978,7 +1966,6 @@ export interface ModelProfileInput {
   vision: boolean
   temperature: number
   jsonMode: boolean
-  pricing?: ModelPricing
 }
 
 export interface ModelProfile extends ModelProfileInput {
