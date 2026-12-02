@@ -45,16 +45,6 @@
   cursor: not-allowed;
 }
 
-.actionBtnPrimary {
-  background: var(--accent);
-  color: #ffffff;
-}
-
-.actionBtnPrimary:hover:not(:disabled) {
-  background: var(--accent-hover);
-  color: #ffffff;
-}
-
 .splitGroup {
   display: inline-flex;
   align-items: center;

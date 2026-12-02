@@ -248,7 +248,7 @@ export function ToolbarSurface() {
       <div className={styles.bar} role="toolbar" aria-label="Glossae Actions">
         <button
           type="button"
-          className={`${styles.actionBtn} ${hasModel ? styles.actionBtnPrimary : ''}`}
+          className={styles.actionBtn}
           disabled={!l0Ready || !hasModel}
           aria-label={isZh ? '解释' : 'Explain'}
           onClick={() => void handleRunAction('explain')}
@@ -289,9 +289,7 @@ export function ToolbarSurface() {
         <div className={styles.splitGroup}>
           <button
             type="button"
-            className={`${styles.actionBtn} ${styles.splitPrimary} ${
-              !hasModel ? styles.actionBtnPrimary : ''
-            }`}
+            className={`${styles.actionBtn} ${styles.splitPrimary}`}
             disabled={!l0Ready}
             aria-label={isZh ? '搜索' : 'Search'}
             onClick={() => void handleSearchPrimaryClick()}

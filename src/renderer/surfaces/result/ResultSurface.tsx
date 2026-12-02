@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { extractStreamingCoreMeaning } from '@contracts/facade'
+import { extractStreamingAnswerPreview } from '@contracts/facade'
 import type {
   AiStartedPayload,
   AnswerPayload,
@@ -414,11 +414,32 @@ export function ResultSurface() {
         <div className={styles.body} aria-live="polite">
           {turns.map((turn) => {
             const labels = getActionLabels(turn.actionId, isZh)
-            const streamingCoreMeaning = extractStreamingCoreMeaning(turn.rawTextBuffer)
+            const preview = turn.answer ? null : extractStreamingAnswerPreview(turn.rawTextBuffer)
+            const streamingKeyPoints = preview?.keyPoints ?? []
+            const streamingEvidence = preview?.evidenceSpan ?? null
             const userBubbleText =
               turn.requestKind === 'first'
                 ? formatFirstUserMessage(turn.actionId, turn.promptText, isZh)
                 : turn.promptText || (isZh ? '继续追问' : 'Follow-up')
+            const showCoreCursor =
+              turn.streaming && !turn.answer && (!preview || !preview.coreMeaningDone)
+            const showKeyPointCursor =
+              turn.streaming &&
+              !turn.answer &&
+              Boolean(preview?.coreMeaningDone) &&
+              streamingKeyPoints.length > 0 &&
+              !preview?.keyPointsDone
+            const showEvidenceCursor =
+              turn.streaming &&
+              !turn.answer &&
+              streamingEvidence !== null &&
+              !preview?.evidenceSpanDone
+            const showTailProgress =
+              turn.streaming &&
+              !turn.answer &&
+              Boolean(preview?.coreMeaningDone) &&
+              !showKeyPointCursor &&
+              !showEvidenceCursor
             return (
               <div key={turn.requestId} className={styles.turnGroup}>
                 <div className={styles.messageRowUser}>
@@ -461,10 +482,10 @@ export function ResultSurface() {
                           {turn.answer ? (
                             turn.answer.coreMeaning ||
                             (isZh ? '（已中断，暂无内容）' : '(Interrupted, empty)')
-                          ) : streamingCoreMeaning !== null ? (
+                          ) : preview && preview.coreMeaning !== null ? (
                             <>
-                              {streamingCoreMeaning}
-                              {turn.streaming && (
+                              {preview.coreMeaning}
+                              {showCoreCursor && (
                                 <span className={styles.streamingCursor} aria-hidden="true" />
                               )}
                             </>
@@ -480,32 +501,58 @@ export function ResultSurface() {
                       </div>
                     )}
 
-                    {turn.answer && turn.answer.keyPoints.length > 0 && (
-                      <div>
-                        <div className={styles.sectionLabel}>{labels.keyPoints}</div>
-                        <ul className={styles.keyPoints}>
-                          {turn.answer.keyPoints.map((point, index) => (
-                            <li key={`${index}-${point.slice(0, 12)}`}>{point}</li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-
-                    {turn.answer && turn.answer.evidenceSpan && (
-                      <div className={styles.evidenceBox}>
-                        <div className={styles.evidenceHeader}>
-                          <span className={styles.sectionLabel}>
-                            {isZh ? '证据片段' : 'Evidence'}
-                          </span>
-                          <button
-                            type="button"
-                            className={styles.btn}
-                            onClick={() => void handleLocateEvidence(turn.requestId)}
-                          >
-                            {isZh ? '定位原文' : 'Locate Source'}
-                          </button>
+                    {!turn.error &&
+                      ((turn.answer && turn.answer.keyPoints.length > 0) ||
+                        (!turn.answer && streamingKeyPoints.length > 0)) && (
+                        <div>
+                          <div className={styles.sectionLabel}>{labels.keyPoints}</div>
+                          <ul className={styles.keyPoints}>
+                            {(turn.answer ? turn.answer.keyPoints : streamingKeyPoints).map(
+                              (point, index, list) => (
+                                <li key={`${index}-${point.slice(0, 12)}`}>
+                                  {point}
+                                  {showKeyPointCursor && index === list.length - 1 && (
+                                    <span className={styles.streamingCursor} aria-hidden="true" />
+                                  )}
+                                </li>
+                              ),
+                            )}
+                          </ul>
                         </div>
-                        <p className={styles.evidenceQuote}>{turn.answer.evidenceSpan}</p>
+                      )}
+
+                    {!turn.error &&
+                      ((turn.answer && turn.answer.evidenceSpan) ||
+                        (!turn.answer && streamingEvidence)) && (
+                        <div className={styles.evidenceBox}>
+                          <div className={styles.evidenceHeader}>
+                            <span className={styles.sectionLabel}>
+                              {isZh ? '证据片段' : 'Evidence'}
+                            </span>
+                            {turn.answer && (
+                              <button
+                                type="button"
+                                className={styles.btn}
+                                onClick={() => void handleLocateEvidence(turn.requestId)}
+                              >
+                                {isZh ? '定位原文' : 'Locate Source'}
+                              </button>
+                            )}
+                          </div>
+                          <p className={styles.evidenceQuote}>
+                            {turn.answer ? turn.answer.evidenceSpan : streamingEvidence}
+                            {showEvidenceCursor && (
+                              <span className={styles.streamingCursor} aria-hidden="true" />
+                            )}
+                          </p>
+                        </div>
+                      )}
+
+                    {showTailProgress && (
+                      <div className={styles.metaRow}>
+                        <span className={styles.badge}>
+                          {isZh ? '正在整理补充信息…' : 'Finalizing details…'}
+                        </span>
                       </div>
                     )}
 

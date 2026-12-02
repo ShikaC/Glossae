@@ -109,19 +109,23 @@ export interface AiErrorPayload {
   error: AppError
 }
 
-/**
- * 在流式输出阶段从不完整 JSON 文本中增量提取 coreMeaning 字段值，
- * 未解析出 coreMeaning 前返回 null（界面显示“生成中”）。
- */
-export function extractStreamingCoreMeaning(rawBuffer: string): string | null {
-  const keyMatch = /"coreMeaning"\s*:\s*"/.exec(rawBuffer)
-  if (!keyMatch || keyMatch.index === undefined) return null
+export interface StreamingAnswerPreview {
+  coreMeaning: string | null
+  coreMeaningDone: boolean
+  keyPoints: string[]
+  keyPointsDone: boolean
+  evidenceSpan: string | null
+  evidenceSpanDone: boolean
+}
 
-  const start = keyMatch.index + keyMatch[0].length
+function scanJsonStringLiteral(
+  rawBuffer: string,
+  contentStart: number,
+): { value: string; closed: boolean; endIndex: number } {
   let out = ''
   let escaped = false
 
-  for (let i = start; i < rawBuffer.length; i += 1) {
+  for (let i = contentStart; i < rawBuffer.length; i += 1) {
     const ch = rawBuffer[i]
     if (ch === undefined) break
 
@@ -136,8 +140,8 @@ export function extractStreamingCoreMeaning(rawBuffer: string): string | null {
           out += String.fromCharCode(parseInt(hex, 16))
           i += 4
         } else {
-          // Unicode 转义尚未完整到达，先停在已完整解析的位置
-          break
+          // Unicode 转义尚未完整到达，停在已完整解析的位置等待后续 chunk
+          return { value: out, closed: false, endIndex: i }
         }
       } else {
         out += ch
@@ -152,13 +156,120 @@ export function extractStreamingCoreMeaning(rawBuffer: string): string | null {
     }
 
     if (ch === '"') {
-      return out
+      return { value: out, closed: true, endIndex: i + 1 }
     }
 
     out += ch
   }
 
-  return out
+  return { value: out, closed: false, endIndex: rawBuffer.length }
+}
+
+function extractStreamingJsonStringField(
+  rawBuffer: string,
+  fieldName: string,
+): { value: string | null; closed: boolean } {
+  const regex = new RegExp(`"${fieldName}"\\s*:\\s*"`)
+  const keyMatch = regex.exec(rawBuffer)
+  if (!keyMatch || keyMatch.index === undefined) {
+    return { value: null, closed: false }
+  }
+  const scanned = scanJsonStringLiteral(rawBuffer, keyMatch.index + keyMatch[0].length)
+  return { value: scanned.value, closed: scanned.closed }
+}
+
+function extractStreamingJsonStringArrayField(
+  rawBuffer: string,
+  fieldName: string,
+): { items: string[]; closed: boolean } {
+  const regex = new RegExp(`"${fieldName}"\\s*:\\s*\\[`)
+  const keyMatch = regex.exec(rawBuffer)
+  if (!keyMatch || keyMatch.index === undefined) {
+    return { items: [], closed: false }
+  }
+
+  const items: string[] = []
+  let cursor = keyMatch.index + keyMatch[0].length
+
+  while (cursor < rawBuffer.length) {
+    // 跳过空白与逗号分隔符
+    while (cursor < rawBuffer.length) {
+      const ch = rawBuffer[cursor]
+      if (ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === ',') {
+        cursor += 1
+      } else {
+        break
+      }
+    }
+
+    if (cursor >= rawBuffer.length) {
+      return { items, closed: false }
+    }
+
+    const ch = rawBuffer[cursor]
+    if (ch === ']') {
+      return { items, closed: true }
+    }
+
+    if (ch === '"') {
+      const scanned = scanJsonStringLiteral(rawBuffer, cursor + 1)
+      if (scanned.value.length > 0 || !scanned.closed) {
+        items.push(scanned.value)
+      }
+      cursor = scanned.endIndex
+      if (!scanned.closed) {
+        return { items, closed: false }
+      }
+      continue
+    }
+
+    // 遇到非字符串异常 token，结束扫描
+    break
+  }
+
+  return { items, closed: false }
+}
+
+/**
+ * 在流式输出阶段从不完整 JSON 文本中逐字增量提取 coreMeaning、keyPoints 与 evidenceSpan，
+ * 避免 coreMeaning 结束后在 keyPoints/evidenceSpan 生成期间界面停顿，直到结束才一次性弹出。
+ */
+export function extractStreamingAnswerPreview(rawBuffer: string): StreamingAnswerPreview {
+  const core = extractStreamingJsonStringField(rawBuffer, 'coreMeaning')
+  const points = extractStreamingJsonStringArrayField(rawBuffer, 'keyPoints')
+  const evidence = extractStreamingJsonStringField(rawBuffer, 'evidenceSpan')
+
+  // 若模型未按 JSON 开头直接输出纯文本，超过少量前缀后直接回退流式展示纯文本
+  if (core.value === null) {
+    const trimmed = rawBuffer.trimStart()
+    if (trimmed.length >= 16 && !trimmed.startsWith('{') && !trimmed.startsWith('```')) {
+      return {
+        coreMeaning: trimmed,
+        coreMeaningDone: false,
+        keyPoints: [],
+        keyPointsDone: false,
+        evidenceSpan: null,
+        evidenceSpanDone: false,
+      }
+    }
+  }
+
+  return {
+    coreMeaning: core.value,
+    coreMeaningDone: core.closed,
+    keyPoints: points.items,
+    keyPointsDone: points.closed,
+    evidenceSpan: evidence.value,
+    evidenceSpanDone: evidence.closed,
+  }
+}
+
+/**
+ * 在流式输出阶段从不完整 JSON 文本中增量提取 coreMeaning 字段值，
+ * 未解析出 coreMeaning 前返回 null（界面显示“生成中”）。
+ */
+export function extractStreamingCoreMeaning(rawBuffer: string): string | null {
+  return extractStreamingJsonStringField(rawBuffer, 'coreMeaning').value
 }
 
 /**
