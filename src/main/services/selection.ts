@@ -68,7 +68,7 @@ export class SelectionContextService {
   handleSelectionDetected(
     selection: SelectionSnapshot,
     sourceWindowHandle?: unknown,
-    options?: { viaHotkey?: boolean },
+    options?: { viaHotkey?: boolean; pageUrl?: string },
   ): boolean {
     if (!selection.text.trim()) {
       return false
@@ -93,6 +93,7 @@ export class SelectionContextService {
     }
 
     const isLongSelection = codePointLength(selection.text) >= LONG_SELECTION_THRESHOLD
+    const hasSearchPageUrl = Boolean(selection.surface === 'search' && options?.pageUrl)
     const context: ContextSnapshot = {
       id: randomUUID(),
       selection: isLongSelection
@@ -103,13 +104,13 @@ export class SelectionContextService {
       ...(selection.sourceApp ? { sourceApp: selection.sourceApp } : {}),
       ...(selection.sourceAppId ? { sourceAppId: selection.sourceAppId } : {}),
       ...(selection.windowTitle ? { windowTitle: selection.windowTitle } : {}),
+      ...(hasSearchPageUrl && options?.pageUrl ? { pageUrl: options.pageUrl } : {}),
       ...(isLongSelection ? { documentText: selection.text } : {}),
       budgetTokens: settings.context.budgetTokens,
       layers: {
         l1: settings.context.enableWindowTitle,
-        // M1a 阶段语境卡片仅开放 L0/L1，L2–L4 保持关闭（长选区文档模式锁定 L4）
         l2: false,
-        l3: false,
+        l3: hasSearchPageUrl && settings.context.enableUrl,
         l4: isLongSelection,
       },
       capturedAt: selection.capturedAt,

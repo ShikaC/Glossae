@@ -1206,10 +1206,23 @@ export function SettingsSurface() {
               <button
                 type="button"
                 className={styles.btn}
-                disabled
-                title={isZh ? '将在 M1b 搜索窗口里程碑启用' : 'Available in M1b'}
+                disabled={saving}
+                onClick={async () => {
+                  try {
+                    await window.glossae.invoke('search:clearData')
+                    showToast(
+                      'success',
+                      isZh
+                        ? '已清除独立搜索会话数据（保留引擎列表与默认引擎）'
+                        : 'Search session data cleared',
+                    )
+                  } catch (err) {
+                    const appErr = err as AppError
+                    showToast('error', appErr.message ?? '清除失败')
+                  }
+                }}
               >
-                {t.search.clearData} (M1b)
+                {t.search.clearData}
               </button>
             </div>
           </section>

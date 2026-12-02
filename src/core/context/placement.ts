@@ -152,3 +152,118 @@ export function computeFloatingWindowPosition(params: {
     y: Math.round(clampedY),
   }
 }
+
+/**
+ * 搜索窗口与结果面板协同定位纯逻辑（AC-28 / PROJECT-SPEC.md 6.2 & 7.4）：
+ * - 单独显示搜索窗口时贴近选区或鼠标，超出工作区时自动翻转或回退居中
+ * - 与结果面板同时显示时，结果面板贴近选区，搜索窗口置于结果面板外侧且不重叠；
+ *   空间不足时先翻转结果面板，仍不足再翻转搜索窗口，始终优先保证搜索窗口完整可见。
+ */
+export function computeSearchAndResultPlacement(params: {
+  anchorBounds: Rect
+  searchSize: WindowSize
+  workArea: Rect
+  resultRect?: Rect | null
+  margin?: number
+}): {
+  searchPos: Point2D
+  resultPos?: Point2D
+} {
+  const { anchorBounds, searchSize, workArea, resultRect, margin = 8 } = params
+  const maxRight = workArea.x + workArea.width
+  const maxBottom = workArea.y + workArea.height
+
+  const clampSearchY = (rawY: number): number =>
+    Math.round(Math.max(workArea.y, Math.min(rawY, maxBottom - searchSize.height)))
+
+  // 1. 仅搜索窗口可见：贴近选区，超出则翻转，极端情况下居中
+  if (!resultRect) {
+    const candidate = computeFloatingWindowPosition({
+      anchorBounds,
+      windowSize: searchSize,
+      workArea,
+      margin,
+      align: 'bottomRight',
+    })
+    const fitsCompletely =
+      candidate.x >= workArea.x &&
+      candidate.y >= workArea.y &&
+      candidate.x + searchSize.width <= maxRight &&
+      candidate.y + searchSize.height <= maxBottom
+    if (fitsCompletely) {
+      return { searchPos: candidate }
+    }
+    return {
+      searchPos: {
+        x: Math.round(workArea.x + Math.max(0, (workArea.width - searchSize.width) / 2)),
+        y: Math.round(workArea.y + Math.max(0, (workArea.height - searchSize.height) / 2)),
+      },
+    }
+  }
+
+  // 2. 结果面板与搜索窗口同时可见：优先保证搜索窗口完整可见，结果面板位于选区与搜索窗口之间
+  const resultSize: WindowSize = { width: resultRect.width, height: resultRect.height }
+  const anchorCenterX = anchorBounds.x + anchorBounds.width / 2
+  const resultCenterX = resultRect.x + resultSize.width / 2
+  const resultIsOnRight = resultCenterX >= anchorCenterX
+
+  // 优先尝试放在结果面板外侧（远离选区的一侧）
+  const outerRightX = resultRect.x + resultSize.width + margin
+  const outerLeftX = resultRect.x - searchSize.width - margin
+
+  if (resultIsOnRight && outerRightX + searchSize.width <= maxRight) {
+    return {
+      searchPos: { x: Math.round(outerRightX), y: clampSearchY(resultRect.y) },
+      resultPos: { x: Math.round(resultRect.x), y: Math.round(resultRect.y) },
+    }
+  }
+
+  if (!resultIsOnRight && outerLeftX >= workArea.x) {
+    return {
+      searchPos: { x: Math.round(outerLeftX), y: clampSearchY(resultRect.y) },
+      resultPos: { x: Math.round(resultRect.x), y: Math.round(resultRect.y) },
+    }
+  }
+
+  // 外侧空间不足：先尝试翻转结果面板到选区另一侧，再把搜索窗口放到翻转后结果面板的外侧
+  const flippedResultX = resultIsOnRight
+    ? anchorBounds.x - resultSize.width - margin
+    : anchorBounds.x + anchorBounds.width + margin
+
+  if (flippedResultX >= workArea.x && flippedResultX + resultSize.width <= maxRight) {
+    const searchAfterFlipX = resultIsOnRight
+      ? flippedResultX - searchSize.width - margin
+      : flippedResultX + resultSize.width + margin
+    if (searchAfterFlipX >= workArea.x && searchAfterFlipX + searchSize.width <= maxRight) {
+      return {
+        searchPos: { x: Math.round(searchAfterFlipX), y: clampSearchY(resultRect.y) },
+        resultPos: { x: Math.round(flippedResultX), y: Math.round(resultRect.y) },
+      }
+    }
+  }
+
+  // 仍不足：翻转搜索窗口至工作区剩余空间更大的一侧，并紧贴不重叠（或纵向避让）
+  if (outerLeftX >= workArea.x) {
+    return {
+      searchPos: { x: Math.round(outerLeftX), y: clampSearchY(resultRect.y) },
+      resultPos: { x: Math.round(resultRect.x), y: Math.round(resultRect.y) },
+    }
+  }
+  if (outerRightX + searchSize.width <= maxRight) {
+    return {
+      searchPos: { x: Math.round(outerRightX), y: clampSearchY(resultRect.y) },
+      resultPos: { x: Math.round(resultRect.x), y: Math.round(resultRect.y) },
+    }
+  }
+
+  // 窄屏兜底：优先保证搜索窗口完整可见并停靠右侧，结果面板靠左紧邻
+  const clampedSearchX = Math.max(workArea.x, maxRight - searchSize.width - margin)
+  const adjustedResultX = Math.max(
+    workArea.x,
+    Math.min(resultRect.x, clampedSearchX - resultSize.width - margin),
+  )
+  return {
+    searchPos: { x: Math.round(clampedSearchX), y: clampSearchY(resultRect.y) },
+    resultPos: { x: Math.round(adjustedResultX), y: Math.round(resultRect.y) },
+  }
+}

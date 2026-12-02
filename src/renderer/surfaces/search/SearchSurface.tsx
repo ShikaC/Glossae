@@ -1,0 +1,358 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { AppError, RuntimeConfigView, SearchState } from '@contracts/types'
+import { getMessages } from '@renderer/i18n/index'
+import styles from './SearchSurface.module.css'
+
+/**
+ * 悬浮搜索窗口外壳表面（M1b）：
+ * - 顶部栏承载引擎切换、关键词编辑、后退/前进/刷新/停止、M3/M4 预留占位、在浏览器中打开、置顶与关闭
+ * - 快捷键：Cmd/Ctrl+L 聚焦关键词框，Cmd/Ctrl+R 刷新，Cmd/Ctrl+Shift+O 在浏览器打开，Esc 关闭
+ * - 页面区承载独立 persist:search 的 WebContentsView；空白起始页与加载失败/崩溃错误页由外壳渲染
+ */
+
+const EMPTY_STATE: SearchState = {
+  query: '',
+  engineId: null,
+  url: '',
+  title: '',
+  canGoBack: false,
+  canGoForward: false,
+  loading: false,
+  failed: false,
+  lastUrl: null,
+}
+
+export function SearchSurface() {
+  const [config, setConfig] = useState<RuntimeConfigView | null>(null)
+  const [state, setState] = useState<SearchState>(EMPTY_STATE)
+  const [queryInput, setQueryInput] = useState('')
+  const [pinned, setPinned] = useState(false)
+  const [toast, setToast] = useState<string | null>(null)
+  const inputRef = useRef<HTMLInputElement | null>(null)
+
+  function showToast(text: string): void {
+    setToast(text)
+    window.setTimeout(() => {
+      setToast((prev) => (prev === text ? null : prev))
+    }, 3000)
+  }
+
+  useEffect(() => {
+    let active = true
+    void window.glossae
+      .invoke('app:getRuntimeConfig')
+      .then((view) => {
+        if (active) setConfig(view)
+      })
+      .catch(() => undefined)
+
+    const unsubConfig = window.glossae.on('app:runtimeConfigChanged', (next) => {
+      setConfig(next)
+    })
+
+    const unsubState = window.glossae.on('search:state', (next) => {
+      setState(next)
+      setQueryInput(next.query)
+    })
+
+    return () => {
+      active = false
+      unsubConfig()
+      unsubState()
+    }
+  }, [])
+
+  const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
+  const isZh = locale === 'zh-CN'
+
+  useEffect(() => {
+    document.documentElement.lang = locale
+    if (config) {
+      const prefersDark =
+        typeof window !== 'undefined' &&
+        window.matchMedia &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches
+      document.documentElement.dataset.theme =
+        config.theme === 'system' ? (prefersDark ? 'dark' : 'light') : config.theme
+    }
+  }, [locale, config])
+
+  // 键盘快捷键（PROJECT-SPEC.md 7.3）
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        void window.glossae.invoke('search:close')
+        return
+      }
+      const mod = e.metaKey || e.ctrlKey
+      if (!mod) return
+      const lower = e.key.toLowerCase()
+      if (lower === 'l') {
+        e.preventDefault()
+        inputRef.current?.focus()
+        inputRef.current?.select()
+      } else if (lower === 'r') {
+        e.preventDefault()
+        void window.glossae.invoke('search:navigate', { action: 'reload' })
+      } else if (lower === 'o' && e.shiftKey) {
+        e.preventDefault()
+        void window.glossae.invoke('search:openExternal').catch(() => undefined)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  const enabledEngines = useMemo(
+    () =>
+      [...(config?.search.engines ?? [])]
+        .filter((e) => e.enabled)
+        .sort((a, b) => a.order - b.order),
+    [config?.search.engines],
+  )
+
+  async function handleSubmitQuery(overrideEngineId?: string): Promise<void> {
+    const trimmed = queryInput.trim()
+    if (!trimmed) return
+    try {
+      await window.glossae.invoke('search:update', {
+        query: trimmed,
+        ...(overrideEngineId ? { engineId: overrideEngineId } : {}),
+      })
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '发起搜索失败' : 'Search failed'))
+    }
+  }
+
+  async function handleEngineChange(nextEngineId: string): Promise<void> {
+    if (!nextEngineId) return
+    try {
+      await window.glossae.invoke('search:update', {
+        engineId: nextEngineId,
+        ...(queryInput.trim() ? { query: queryInput.trim() } : {}),
+      })
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '切换搜索引擎失败' : 'Failed to switch engine'))
+    }
+  }
+
+  async function handleOpenExternal(): Promise<void> {
+    try {
+      await window.glossae.invoke('search:openExternal')
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '暂无可打开的链接' : 'No URL to open'))
+    }
+  }
+
+  async function handleTogglePin(): Promise<void> {
+    try {
+      const res = await window.glossae.invoke('search:setPinned', { pinned: !pinned })
+      setPinned(res.pinned)
+    } catch {
+      showToast(isZh ? '切换置顶失败' : 'Failed to toggle pin')
+    }
+  }
+
+  const effectiveEngineId = state.engineId ?? config?.search.activeEngineId ?? ''
+
+  return (
+    <div className={styles.shell}>
+      <header className={styles.topBar}>
+        <div className={styles.navGroup}>
+          <button
+            type="button"
+            className={styles.iconBtn}
+            disabled={!state.canGoBack}
+            aria-label={isZh ? '后退' : 'Back'}
+            title={isZh ? '后退' : 'Back'}
+            onClick={() => void window.glossae.invoke('search:navigate', { action: 'back' })}
+          >
+            ←
+          </button>
+          <button
+            type="button"
+            className={styles.iconBtn}
+            disabled={!state.canGoForward}
+            aria-label={isZh ? '前进' : 'Forward'}
+            title={isZh ? '前进' : 'Forward'}
+            onClick={() => void window.glossae.invoke('search:navigate', { action: 'forward' })}
+          >
+            →
+          </button>
+          {state.loading ? (
+            <button
+              type="button"
+              className={styles.iconBtn}
+              aria-label={isZh ? '停止' : 'Stop'}
+              title={isZh ? '停止加载' : 'Stop'}
+              onClick={() => void window.glossae.invoke('search:navigate', { action: 'stop' })}
+            >
+              ✕
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={styles.iconBtn}
+              disabled={!state.url && !state.lastUrl}
+              aria-label={isZh ? '刷新' : 'Reload'}
+              title={isZh ? '刷新 (⌘/Ctrl+R)' : 'Reload'}
+              onClick={() => void window.glossae.invoke('search:navigate', { action: 'reload' })}
+            >
+              ↻
+            </button>
+          )}
+        </div>
+
+        <select
+          className={styles.engineSelect}
+          aria-label={isZh ? '搜索引擎' : 'Search Engine'}
+          value={effectiveEngineId}
+          onChange={(e) => void handleEngineChange(e.target.value)}
+        >
+          <option value="">{isZh ? '选择引擎' : 'Engine'}</option>
+          {enabledEngines.map((engine) => (
+            <option key={engine.id} value={engine.id}>
+              {engine.name}
+            </option>
+          ))}
+        </select>
+
+        <input
+          ref={inputRef}
+          className={styles.queryInput}
+          aria-label={isZh ? '搜索关键词' : 'Search query'}
+          placeholder={isZh ? '输入关键词按 Enter 搜索…' : 'Enter query and press Enter…'}
+          value={queryInput}
+          onChange={(e) => setQueryInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              void handleSubmitQuery()
+            }
+          }}
+        />
+
+        <span className={styles.divider} aria-hidden="true" />
+
+        <button
+          type="button"
+          className={styles.iconBtn}
+          disabled
+          title={isZh ? 'M3 启用' : 'Available in M3'}
+          aria-label={isZh ? '抓取正文' : 'Extract Page'}
+        >
+          {isZh ? '抓取' : 'Extract'}
+        </button>
+
+        <button
+          type="button"
+          className={styles.iconBtn}
+          disabled
+          title={isZh ? 'M3 启用' : 'Available in M3'}
+          aria-label={isZh ? '解释当前页面' : 'Explain Page'}
+        >
+          {isZh ? '解释页面' : 'Explain'}
+        </button>
+
+        <button
+          type="button"
+          className={styles.iconBtn}
+          disabled={!state.url && !state.lastUrl}
+          aria-label={isZh ? '在浏览器中打开' : 'Open in Browser'}
+          title={isZh ? '在系统浏览器中打开 (⌘/Ctrl+Shift+O)' : 'Open in default browser'}
+          onClick={() => void handleOpenExternal()}
+        >
+          ↗
+        </button>
+
+        <button
+          type="button"
+          className={`${styles.iconBtn} ${pinned ? styles.pinActive : ''}`}
+          aria-pressed={pinned}
+          aria-label={pinned ? (isZh ? '取消置顶' : 'Unpin') : isZh ? '置顶窗口' : 'Pin window'}
+          onClick={() => void handleTogglePin()}
+        >
+          {pinned ? (isZh ? '已置顶' : 'Pinned') : isZh ? '置顶' : 'Pin'}
+        </button>
+
+        <button
+          type="button"
+          className={styles.iconBtn}
+          aria-label={isZh ? '关闭搜索窗口' : 'Close search window'}
+          onClick={() => void window.glossae.invoke('search:close')}
+        >
+          ×
+        </button>
+      </header>
+
+      <div className={styles.progressTrack} aria-hidden="true">
+        {state.loading && <div className={styles.progressBar} />}
+      </div>
+
+      <main className={styles.viewport}>
+        {state.failed ? (
+          <div className={styles.overlayCard} role="alert">
+            <h3 className={styles.overlayTitle}>
+              {state.reason === 'crash'
+                ? isZh
+                  ? '页面已停止响应'
+                  : 'Page Unresponsive'
+                : isZh
+                  ? '页面加载失败'
+                  : 'Failed to Load Page'}
+            </h3>
+            {state.url && <p className={styles.overlayDesc}>{state.url}</p>}
+            <div className={styles.overlayActions}>
+              <button
+                type="button"
+                className={`${styles.btn} ${styles.btnPrimary}`}
+                onClick={() => void window.glossae.invoke('search:navigate', { action: 'reload' })}
+              >
+                {isZh ? '重试' : 'Retry'}
+              </button>
+              <button
+                type="button"
+                className={styles.btn}
+                onClick={() => void handleOpenExternal()}
+              >
+                {isZh ? '在浏览器中打开' : 'Open in Browser'}
+              </button>
+            </div>
+          </div>
+        ) : !state.url && !state.loading ? (
+          <div className={styles.overlayCard}>
+            <h3 className={styles.overlayTitle}>
+              {isZh ? '独立搜索窗口' : 'Isolated Search Window'}
+            </h3>
+            <p className={styles.overlayDesc}>
+              {isZh
+                ? '在上方输入关键词并按回车即可搜索；页面运行在独立会话分区中，不会影响系统浏览器标签页。'
+                : 'Enter a query above and press Enter. Pages run in an isolated session partition.'}
+            </p>
+            {enabledEngines.length === 0 && (
+              <div className={styles.overlayActions}>
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnPrimary}`}
+                  onClick={() => void window.glossae.invoke('settings:open', { section: 'search' })}
+                >
+                  {isZh ? '前往设置启用搜索引擎' : 'Enable Search Engines in Settings'}
+                </button>
+              </div>
+            )}
+          </div>
+        ) : null}
+      </main>
+
+      {toast && (
+        <div className={styles.toast} role="status">
+          {toast}
+        </div>
+      )}
+    </div>
+  )
+}

@@ -1,5 +1,6 @@
 import { WINDOW_SURFACES, type WindowSurface } from '@contracts/channels'
 import { ResultSurface } from '@renderer/surfaces/result/ResultSurface'
+import { SearchSurface } from '@renderer/surfaces/search/SearchSurface'
 import { SettingsSurface } from '@renderer/surfaces/settings/SettingsSurface'
 import { RuntimeSkeletonSurface } from '@renderer/surfaces/skeleton/RuntimeSkeletonSurface'
 import { ToolbarSurface } from '@renderer/surfaces/toolbar/ToolbarSurface'
@@ -23,6 +24,9 @@ export function App() {
   }
   if (surface === 'result') {
     return <ResultSurface />
+  }
+  if (surface === 'search') {
+    return <SearchSurface />
   }
   return <RuntimeSkeletonSurface surface={surface} />
 }

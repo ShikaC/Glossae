@@ -6,12 +6,13 @@ import type { PermissionPort, ProviderPort } from '@core/ports/index'
 import { validateSearchTemplate } from '@core/search/index'
 import type { StructuredLogger } from '../services/logger'
 import type { RequestPipelineService } from '../services/requests'
+import type { SearchService } from '../services/search'
 import type { SelectionContextService } from '../services/selection'
 import type { SettingsService } from '../services/settings'
 import { IpcRouter } from './router'
 
 /**
- * M0 + M1a 阶段全部 56 个 invoke 通道的业务路由装配（不直接依赖 Electron，便于纯 Node 集成测试）。
+ * M0 + M1a + M1b 阶段全部 58 个 invoke 通道的业务路由装配（不直接依赖 Electron，便于纯 Node 集成测试）。
  */
 
 export interface MainIpcDependencies {
@@ -21,6 +22,7 @@ export interface MainIpcDependencies {
   providerPort?: ProviderPort
   selectionService?: SelectionContextService
   requestPipeline?: RequestPipelineService
+  searchService?: SearchService
   onAccessibilityGranted?: () => void
   setResultPinned?: (pinned: boolean) => boolean
   openSettingsWindow: (section: SettingsSection) => void
@@ -204,22 +206,74 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
     return null
   })
 
-  // === M1b–M4 预留通道（保持全部 56 通道完整注册与契约校验） ===
+  // === M1b 搜索窗口与隔离会话通道 ===
+
+  router.register('search:open', async (payload) => {
+    if (!deps.searchService) {
+      throw new GlossaeError('E_REQUEST_STATE', '搜索服务尚未初始化')
+    }
+    return deps.searchService.openSearch(payload)
+  })
+
+  router.register('search:show', async () => {
+    if (!deps.searchService) {
+      throw new GlossaeError('E_REQUEST_STATE', '搜索服务尚未初始化')
+    }
+    await deps.searchService.showSearch()
+    return null
+  })
+
+  router.register('search:update', async (payload) => {
+    if (!deps.searchService) {
+      throw new GlossaeError('E_REQUEST_STATE', '搜索服务尚未初始化')
+    }
+    await deps.searchService.updateSearch(payload)
+    return null
+  })
+
+  router.register('search:navigate', ({ action }) => {
+    if (!deps.searchService) {
+      throw new GlossaeError('E_REQUEST_STATE', '搜索服务尚未初始化')
+    }
+    deps.searchService.navigateSearch(action)
+    return null
+  })
+
+  router.register('search:openExternal', async () => {
+    if (!deps.searchService) {
+      throw new GlossaeError('E_REQUEST_STATE', '搜索服务尚未初始化')
+    }
+    await deps.searchService.openExternal()
+    return null
+  })
+
+  router.register('search:close', () => {
+    deps.searchService?.closeSearch()
+    return null
+  })
+
+  router.register('search:clearData', async () => {
+    if (!deps.searchService) {
+      throw new GlossaeError('E_REQUEST_STATE', '搜索服务尚未初始化')
+    }
+    await deps.searchService.clearSearchData()
+    return null
+  })
+
+  router.register('search:setPinned', ({ pinned }) => {
+    const nextPinned = deps.searchService ? deps.searchService.setPinned(pinned) : pinned
+    return { pinned: nextPinned }
+  })
+
+  // === M2–M4 预留通道（保持全部 58 通道完整注册与契约校验） ===
 
   const deferredChannels: Array<{
     channel: InvokeChannel
     code: 'E_REQUEST_STATE' | 'E_CAPTURE_NOT_READY' | 'E_DRAFT_STATE' | 'E_SINK_STATE'
     milestone: string
   }> = [
-    { channel: 'search:open', code: 'E_REQUEST_STATE', milestone: 'M1b' },
-    { channel: 'search:show', code: 'E_REQUEST_STATE', milestone: 'M1b' },
-    { channel: 'search:update', code: 'E_REQUEST_STATE', milestone: 'M1b' },
-    { channel: 'search:navigate', code: 'E_REQUEST_STATE', milestone: 'M1b' },
-    { channel: 'search:openExternal', code: 'E_REQUEST_STATE', milestone: 'M1b' },
     { channel: 'search:extract', code: 'E_REQUEST_STATE', milestone: 'M3' },
     { channel: 'search:explainPage', code: 'E_REQUEST_STATE', milestone: 'M3' },
-    { channel: 'search:close', code: 'E_REQUEST_STATE', milestone: 'M1b' },
-    { channel: 'search:clearData', code: 'E_REQUEST_STATE', milestone: 'M1b' },
     { channel: 'capture:complete', code: 'E_CAPTURE_NOT_READY', milestone: 'M2' },
     { channel: 'capture:cancel', code: 'E_CAPTURE_NOT_READY', milestone: 'M2' },
     { channel: 'capture:ocr', code: 'E_CAPTURE_NOT_READY', milestone: 'M2' },

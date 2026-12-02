@@ -1,0 +1,370 @@
+import { randomUUID } from 'node:crypto'
+import { BrowserWindow, session, shell, WebContentsView, type WebContents } from 'electron'
+import type { Rect, SearchState, SelectionSnapshot } from '@contracts/types'
+import type { StructuredLogger } from '../services/logger'
+import { isSafeExternalUrl } from './manager'
+
+/**
+ * 搜索窗口内置 WebContentsView 控制器（M1b）：
+ * - 使用独立会话分区 persist:search，与系统浏览器 Cookie/登录态完全隔离
+ * - target=_blank / window.open 在同一视图内打开（AC-21）；下载交由系统浏览器处理
+ * - 监听加载进度、失败与崩溃，同步推送 SearchState；失败或空白起始页时隐藏视图以露出外壳错误页/起始页
+ * - 监听搜索页内鼠标松开选区，构造 surface: 'search' 的 SelectionSnapshot 唤醒划词工具栏（AC-26）
+ * - 关闭搜索窗口时释放 WebContentsView 内存，保留 persist:search Cookie；退出时清理临时缓存
+ */
+
+export const SEARCH_PARTITION = 'persist:search'
+export const SEARCH_TOP_BAR_HEIGHT = 48
+
+export interface SearchViewControllerOptions {
+  onStatePatch: (patch: Partial<SearchState>) => void
+  onPageSelection: (snapshot: SelectionSnapshot, pageUrl?: string) => void
+  logger?: StructuredLogger
+}
+
+let downloadHookInstalled = false
+
+export class SearchViewController {
+  private readonly onStatePatch: (patch: Partial<SearchState>) => void
+  private readonly onPageSelection: (snapshot: SelectionSnapshot, pageUrl?: string) => void
+  private readonly logger?: StructuredLogger
+  private view: WebContentsView | null = null
+  private attachedWindow: BrowserWindow | null = null
+  private overlayMode = true
+  private lastAttemptedUrl: string | null = null
+  private selectionTimer: ReturnType<typeof setTimeout> | null = null
+
+  constructor(options: SearchViewControllerOptions) {
+    this.onStatePatch = options.onStatePatch
+    this.onPageSelection = options.onPageSelection
+    this.logger = options.logger
+  }
+
+  private ensureDownloadPolicy(): void {
+    if (downloadHookInstalled) return
+    downloadHookInstalled = true
+    const searchSession = session.fromPartition(SEARCH_PARTITION)
+    searchSession.on('will-download', (event, item) => {
+      event.preventDefault()
+      const url = item.getURL()
+      if (isSafeExternalUrl(url)) {
+        void shell.openExternal(url)
+      }
+    })
+  }
+
+  attachToWindow(win: BrowserWindow): WebContentsView {
+    this.ensureDownloadPolicy()
+
+    if (this.view && this.attachedWindow === win && !win.isDestroyed()) {
+      this.syncBounds()
+      return this.view
+    }
+
+    if (this.view) {
+      this.detachAndDestroy()
+    }
+
+    const view = new WebContentsView({
+      webPreferences: {
+        partition: SEARCH_PARTITION,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    })
+
+    const wc = view.webContents
+    this.view = view
+    this.attachedWindow = win
+    win.contentView.addChildView(view)
+
+    this.bindWebContentsEvents(win, wc)
+    this.syncBounds()
+    return view
+  }
+
+  async loadUrl(win: BrowserWindow, url: string): Promise<void> {
+    const view = this.attachToWindow(win)
+    this.lastAttemptedUrl = url
+    this.overlayMode = false
+    this.syncBounds()
+
+    try {
+      await view.webContents.loadURL(url)
+    } catch (err) {
+      const code = (err as { code?: string; errno?: number })?.errno
+      // ERR_ABORTED (-3) 属于用户点击停止或发起新导航的正常中止，不视为错误
+      if (code === -3) return
+      this.overlayMode = true
+      this.syncBounds()
+      this.onStatePatch({
+        loading: false,
+        failed: true,
+        reason: 'load',
+      })
+    }
+  }
+
+  showBlankOverlay(): void {
+    this.overlayMode = true
+    this.syncBounds()
+  }
+
+  navigate(action: 'back' | 'forward' | 'reload' | 'stop'): void {
+    const wc = this.view?.webContents
+    if (!wc || wc.isDestroyed()) return
+
+    switch (action) {
+      case 'back':
+        if (wc.navigationHistory.canGoBack()) {
+          this.overlayMode = false
+          this.syncBounds()
+          wc.navigationHistory.goBack()
+        }
+        break
+      case 'forward':
+        if (wc.navigationHistory.canGoForward()) {
+          this.overlayMode = false
+          this.syncBounds()
+          wc.navigationHistory.goForward()
+        }
+        break
+      case 'reload': {
+        this.overlayMode = false
+        this.syncBounds()
+        const currentUrl = wc.getURL()
+        if (!isSafeExternalUrl(currentUrl) && this.lastAttemptedUrl && this.attachedWindow) {
+          void this.loadUrl(this.attachedWindow, this.lastAttemptedUrl)
+        } else {
+          wc.reload()
+        }
+        break
+      }
+      case 'stop':
+        wc.stop()
+        this.onStatePatch({ loading: false })
+        break
+    }
+  }
+
+  syncBounds(): void {
+    if (!this.view || !this.attachedWindow || this.attachedWindow.isDestroyed()) return
+    if (this.overlayMode) {
+      this.view.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+      return
+    }
+    const [width, height] = this.attachedWindow.getContentSize()
+    this.view.setBounds({
+      x: 0,
+      y: SEARCH_TOP_BAR_HEIGHT,
+      width: Math.max(0, width ?? 0),
+      height: Math.max(0, (height ?? 0) - SEARCH_TOP_BAR_HEIGHT),
+    })
+  }
+
+  detachAndDestroy(): void {
+    if (this.selectionTimer) {
+      clearTimeout(this.selectionTimer)
+      this.selectionTimer = null
+    }
+    if (this.view && this.attachedWindow && !this.attachedWindow.isDestroyed()) {
+      try {
+        this.attachedWindow.contentView.removeChildView(this.view)
+      } catch {
+        // 忽略已移除的视图
+      }
+    }
+    if (this.view) {
+      try {
+        const wc = this.view.webContents as WebContents & { close?: () => void }
+        if (!wc.isDestroyed()) {
+          wc.stop()
+          wc.close?.()
+        }
+      } catch {
+        // 忽略销毁阶段异常
+      }
+    }
+    this.view = null
+    this.attachedWindow = null
+    this.overlayMode = true
+  }
+
+  async clearSessionData(): Promise<void> {
+    this.detachAndDestroy()
+    const searchSession = session.fromPartition(SEARCH_PARTITION)
+    await searchSession.clearStorageData()
+    await searchSession.clearCache()
+  }
+
+  async clearCacheOnQuit(): Promise<void> {
+    try {
+      await session.fromPartition(SEARCH_PARTITION).clearCache()
+    } catch {
+      // 退出清理缓存失败不阻断退出
+    }
+  }
+
+  private bindWebContentsEvents(win: BrowserWindow, wc: WebContents): void {
+    // target=_blank 与 window.open 在同一视图内打开（AC-21）
+    wc.setWindowOpenHandler(({ url }) => {
+      if (isSafeExternalUrl(url) && !wc.isDestroyed()) {
+        this.overlayMode = false
+        this.syncBounds()
+        void wc.loadURL(url)
+      }
+      return { action: 'deny' }
+    })
+
+    // 仅允许 http 与 https 导航
+    wc.on('will-navigate', (event, targetUrl) => {
+      if (!isSafeExternalUrl(targetUrl)) {
+        event.preventDefault()
+      }
+    })
+
+    const syncNavigationMeta = () => {
+      if (wc.isDestroyed()) return
+      const currentUrl = wc.getURL()
+      const safeUrl = isSafeExternalUrl(currentUrl) ? currentUrl : undefined
+      this.onStatePatch({
+        ...(safeUrl ? { url: safeUrl, lastUrl: safeUrl } : {}),
+        ...(safeUrl ? { title: wc.getTitle() } : {}),
+        canGoBack: wc.navigationHistory.canGoBack(),
+        canGoForward: wc.navigationHistory.canGoForward(),
+      })
+    }
+
+    wc.on('did-start-loading', () => {
+      this.onStatePatch({ loading: true, failed: false, reason: undefined })
+    })
+
+    wc.on('did-stop-loading', () => {
+      this.onStatePatch({ loading: false })
+      syncNavigationMeta()
+    })
+
+    wc.on('did-navigate', () => {
+      syncNavigationMeta()
+    })
+
+    wc.on('did-navigate-in-page', () => {
+      syncNavigationMeta()
+    })
+
+    wc.on('page-title-updated', (_event, title) => {
+      this.onStatePatch({ title })
+    })
+
+    wc.on('did-fail-load', (_event, errorCode, _errorDesc, validatedUrl, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3) return
+      this.overlayMode = true
+      this.syncBounds()
+      this.onStatePatch({
+        loading: false,
+        failed: true,
+        reason: 'load',
+        ...(validatedUrl ? { url: validatedUrl, lastUrl: validatedUrl } : {}),
+      })
+      this.logger?.warn('search', {
+        code: 'E_NETWORK_UNAVAILABLE',
+        message: `search page load failed code=${String(errorCode)}`,
+      })
+    })
+
+    wc.on('render-process-gone', () => {
+      this.overlayMode = true
+      this.syncBounds()
+      this.onStatePatch({
+        loading: false,
+        failed: true,
+        reason: 'crash',
+      })
+      this.logger?.warn('search', {
+        code: 'E_RENDERER_TIMEOUT',
+        message: 'search WebContentsView render-process-gone',
+      })
+    })
+
+    // AC-26：搜索页内选中文字后唤醒划词工具栏
+    wc.on('input-event', (_event, inputEvent) => {
+      if (inputEvent.type === 'mouseUp') {
+        if (this.selectionTimer) clearTimeout(this.selectionTimer)
+        this.selectionTimer = setTimeout(() => {
+          void this.inspectSearchViewSelection(win, wc)
+        }, 45)
+      }
+    })
+  }
+
+  /**
+   * 从搜索页 WebContentsView 读取当前选区文本与屏幕坐标，唤醒划词工具栏（AC-26）。
+   */
+  async inspectSearchViewSelection(win: BrowserWindow, wc?: WebContents): Promise<boolean> {
+    const targetWc = wc ?? this.view?.webContents
+    if (!targetWc || targetWc.isDestroyed() || win.isDestroyed() || !win.isVisible()) {
+      return false
+    }
+
+    try {
+      const result = (await targetWc.executeJavaScript(
+        `(() => {
+          const sel = window.getSelection();
+          if (!sel || sel.isCollapsed) return null;
+          const text = sel.toString().trim();
+          if (!text) return null;
+          const range = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+          const rect = range ? range.getBoundingClientRect() : null;
+          return {
+            text,
+            rect: rect ? { x: rect.left, y: rect.top, width: rect.width, height: rect.height } : null,
+            title: document.title || '',
+            url: location.href || '',
+          };
+        })()`,
+        true,
+      )) as {
+        text: string
+        rect: Rect | null
+        title: string
+        url: string
+      } | null
+
+      if (!result || !result.text.trim()) {
+        return false
+      }
+
+      const contentBounds = win.getContentBounds()
+      const bounds: Rect = result.rect
+        ? {
+            x: Math.round(contentBounds.x + result.rect.x),
+            y: Math.round(contentBounds.y + SEARCH_TOP_BAR_HEIGHT + result.rect.y),
+            width: Math.max(12, Math.round(result.rect.width)),
+            height: Math.max(18, Math.round(result.rect.height)),
+          }
+        : {
+            x: Math.round(contentBounds.x + contentBounds.width / 2),
+            y: Math.round(contentBounds.y + SEARCH_TOP_BAR_HEIGHT + 80),
+            width: 12,
+            height: 18,
+          }
+
+      const snapshot: SelectionSnapshot = {
+        id: randomUUID(),
+        text: result.text,
+        sourceApp: 'Glossae Search',
+        sourceAppId: 'com.glossae.search',
+        ...(result.title ? { windowTitle: result.title } : {}),
+        surface: 'search',
+        bounds,
+        capturedAt: new Date().toISOString(),
+      }
+
+      this.onPageSelection(snapshot, result.url || undefined)
+      return true
+    } catch {
+      return false
+    }
+  }
+}

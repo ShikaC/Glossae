@@ -440,6 +440,7 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
   'search:extract': voidPayloadSchema,
   'search:explainPage': voidPayloadSchema,
   'search:close': voidPayloadSchema,
+  'search:setPinned': z.object({ pinned: z.boolean() }).strict(),
   'search:test': z.object({ template: z.string() }).strict(),
   'search:clearData': voidPayloadSchema,
   'clipboard:writeText': z.object({ text: z.string() }).strict(),
@@ -571,6 +572,7 @@ export interface IpcInvokeMap {
   'search:extract': { req: undefined; res: null }
   'search:explainPage': { req: undefined; res: null }
   'search:close': { req: undefined; res: null }
+  'search:setPinned': { req: { pinned: boolean }; res: { pinned: boolean } }
   'search:test': {
     req: { template: string }
     res: { ok: boolean; resolvedUrl?: string; error?: AppError }

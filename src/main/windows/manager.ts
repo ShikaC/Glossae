@@ -17,7 +17,10 @@ import type {
   SelectionSnapshot,
   SettingsSection,
 } from '@contracts/types'
-import { computeFloatingWindowPosition } from '@core/context/placement'
+import {
+  computeFloatingWindowPosition,
+  computeSearchAndResultPlacement,
+} from '@core/context/placement'
 import type { IpcSenderContext } from '../ipc/router'
 import type { StructuredLogger } from '../services/logger'
 
@@ -53,8 +56,8 @@ const SURFACE_SPECS: Readonly<Record<WindowSurface, WindowSizeSpec>> = {
     resizable: true,
   },
   toolbar: {
-    width: 416,
-    height: 260,
+    width: 456,
+    height: 300,
     frame: false,
     transparent: true,
     alwaysOnTop: true,
@@ -76,7 +79,7 @@ const SURFACE_SPECS: Readonly<Record<WindowSurface, WindowSizeSpec>> = {
     minWidth: 480,
     minHeight: 360,
     frame: false,
-    alwaysOnTop: true,
+    alwaysOnTop: false,
     resizable: true,
   },
   knowledge: {
@@ -130,8 +133,13 @@ export class WindowManager {
   private currentSettingsSection: SettingsSection = 'general'
   private isQuitting = false
   private resultPinned = false
+  private searchPinned = false
+  private readonly searchBoundsByDisplay = new Map<number, Rect>()
   private onResultPanelReloaded?: () => void
   private onToolbarReloaded?: () => void
+  private onSearchWindowLoaded?: () => void
+  private onSearchWindowResize?: () => void
+  private onSearchWindowClosedByUser?: () => void
 
   constructor(options: WindowManagerOptions) {
     this.options = options
@@ -150,9 +158,15 @@ export class WindowManager {
   setReloadCallbacks(callbacks: {
     onResultPanelReloaded?: () => void
     onToolbarReloaded?: () => void
+    onSearchWindowLoaded?: () => void
+    onSearchWindowResize?: () => void
+    onSearchWindowClosedByUser?: () => void
   }): void {
     this.onResultPanelReloaded = callbacks.onResultPanelReloaded
     this.onToolbarReloaded = callbacks.onToolbarReloaded
+    this.onSearchWindowLoaded = callbacks.onSearchWindowLoaded
+    this.onSearchWindowResize = callbacks.onSearchWindowResize
+    this.onSearchWindowClosedByUser = callbacks.onSearchWindowClosedByUser
   }
 
   markQuitting(): void {
@@ -315,6 +329,90 @@ export class WindowManager {
   }
 
   /**
+   * 以 showInactive() 打开或显示搜索窗口（AC-15 / AC-28 / AC-48）：
+   * - 与结果面板同显时通过 computeSearchAndResultPlacement 协同防重叠定位
+   * - 单独显示时优先复用同显示器会话内记忆位置，否则贴近选区/鼠标
+   * - 默认普通窗口层级，标题栏支持按需置顶切换（同时置顶时低于结果面板）
+   */
+  openSearchWindow(anchorBounds?: Rect): BrowserWindow {
+    this.hideUnfocusedSettingsOnMac()
+    const entry = this.ensureSingleWindow('search', { show: false })
+    const win = entry.window
+
+    const cursor = screen.getCursorScreenPoint()
+    const anchor: Rect = anchorBounds ?? { x: cursor.x, y: cursor.y, width: 12, height: 18 }
+    const display = screen.getDisplayNearestPoint({ x: anchor.x, y: anchor.y })
+    const resultEntry = this.singleWindows.get('result')
+    const resultVisible = Boolean(
+      resultEntry && !resultEntry.window.isDestroyed() && resultEntry.window.isVisible(),
+    )
+
+    if (!win.isVisible()) {
+      const remembered = !resultVisible ? this.searchBoundsByDisplay.get(display.id) : undefined
+      if (remembered) {
+        win.setBounds(remembered, false)
+      } else {
+        const [width, height] = win.getSize()
+        const placement = computeSearchAndResultPlacement({
+          anchorBounds: anchor,
+          searchSize: { width: width ?? 720, height: height ?? 560 },
+          workArea: display.workArea,
+          resultRect: resultVisible && resultEntry ? resultEntry.window.getBounds() : null,
+        })
+        win.setPosition(placement.searchPos.x, placement.searchPos.y, false)
+        if (resultVisible && resultEntry && placement.resultPos) {
+          resultEntry.window.setPosition(placement.resultPos.x, placement.resultPos.y, false)
+        }
+      }
+    }
+
+    this.applySearchPinnedState(win)
+    win.showInactive()
+    if (!this.searchPinned && !win.isDestroyed()) {
+      win.setAlwaysOnTop(true, 'normal')
+      win.setAlwaysOnTop(false)
+    }
+    this.onSearchWindowResize?.()
+    return win
+  }
+
+  hideSearchWindow(): void {
+    const entry = this.singleWindows.get('search')
+    if (!entry || entry.window.isDestroyed()) return
+    entry.window.hide()
+  }
+
+  setSearchPinned(pinned: boolean): boolean {
+    this.searchPinned = pinned
+    const entry = this.singleWindows.get('search')
+    if (entry && !entry.window.isDestroyed()) {
+      this.applySearchPinnedState(entry.window)
+    }
+    return this.searchPinned
+  }
+
+  private applySearchPinnedState(win: BrowserWindow): void {
+    if (this.searchPinned) {
+      if (process.platform === 'darwin') {
+        win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+        win.setAlwaysOnTop(true, 'floating')
+      } else {
+        win.setAlwaysOnTop(true, 'floating')
+      }
+      // 两者同时置顶时保证结果面板高于搜索窗口
+      const resultEntry = this.singleWindows.get('result')
+      if (this.resultPinned && resultEntry && !resultEntry.window.isDestroyed()) {
+        resultEntry.window.setAlwaysOnTop(true, 'pop-up-menu')
+      }
+    } else {
+      win.setAlwaysOnTop(false)
+      if (process.platform === 'darwin') {
+        win.setVisibleOnAllWorkspaces(false)
+      }
+    }
+  }
+
+  /**
    * macOS 上当用户已在其他应用中工作、设置窗口仅停留在后台（未聚焦）时，
    * 呼出浮层或点击结果面板前先静默隐藏该后台设置窗口，防止系统激活进程时把设置窗口拉到前台。
    */
@@ -401,8 +499,8 @@ export class WindowManager {
       minHeight: spec.minHeight,
       frame: spec.frame,
       transparent: spec.transparent ?? false,
-      // 透明无边框浮层关闭系统原生窗口阴影，避免 macOS 窗口服务器绘制偏移的椭圆灰线残影
-      hasShadow: !(spec.transparent ?? false),
+      // 无边框浮层关闭系统原生窗口阴影，避免 macOS 窗口服务器绘制偏移灰线残影
+      hasShadow: spec.frame,
       ...(spec.transparent
         ? {}
         : { backgroundColor: nativeTheme.shouldUseDarkColors ? '#11141a' : '#f7f8fa' }),
@@ -495,15 +593,38 @@ export class WindowManager {
       if (isReload && surface === 'toolbar') {
         this.onToolbarReloaded?.()
       }
+      if (surface === 'search') {
+        this.onSearchWindowLoaded?.()
+      }
     })
 
     // 单实例窗口关闭时隐藏而非销毁，退出应用时放行销毁
     win.on('close', (event) => {
       if (!this.isQuitting && surface !== 'capture') {
         event.preventDefault()
-        win.hide()
+        if (surface === 'search') {
+          this.onSearchWindowClosedByUser?.()
+        } else {
+          win.hide()
+        }
       }
     })
+
+    if (surface === 'search') {
+      const recordSearchBounds = () => {
+        if (win.isDestroyed() || !win.isVisible()) return
+        const bounds = win.getBounds()
+        const display = screen.getDisplayMatching(bounds)
+        this.searchBoundsByDisplay.set(display.id, bounds)
+      }
+      win.on('resize', () => {
+        this.onSearchWindowResize?.()
+        recordSearchBounds()
+      })
+      win.on('moved', () => {
+        recordSearchBounds()
+      })
+    }
 
     win.on('closed', () => {
       this.senderToSurface.delete(senderId)

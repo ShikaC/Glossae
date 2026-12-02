@@ -39,6 +39,7 @@ export {
 export {
   BUILTIN_SEARCH_ENGINES,
   createDefaultSearchEngines,
+  pickEffectiveSearchEngine,
   resolveSearchUrl,
   validateSearchTemplate,
 } from '../core/search/index'

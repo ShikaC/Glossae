@@ -12,9 +12,11 @@ import { ElectronWindowAdapter } from './platform/window'
 import { CompositeProviderAdapter } from './providers/registry'
 import { StructuredLogger } from './services/logger'
 import { RequestPipelineService } from './services/requests'
+import { SearchService } from './services/search'
 import { SelectionContextService } from './services/selection'
 import { SettingsService } from './services/settings'
 import { resolvePreloadPath, resolveRendererHtmlPath, WindowManager } from './windows/manager'
+import { SearchViewController } from './windows/search-view'
 
 /**
  * Glossae 主进程入口：单实例锁、日志、安全存储、设置服务、划词监听、双协议模型适配、
@@ -34,6 +36,7 @@ let tray: Tray | null = null
 let windowManager: WindowManager | null = null
 let selectionAdapter: ElectronSelectionAdapter | null = null
 let hotkeyAdapter: ElectronHotkeyAdapter | null = null
+let searchViewController: SearchViewController | null = null
 let toolbarAppWatchTimer: ReturnType<typeof setInterval> | null = null
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
@@ -54,6 +57,8 @@ if (!hasSingleInstanceLock) {
       clearInterval(toolbarAppWatchTimer)
       toolbarAppWatchTimer = null
     }
+    searchViewController?.detachAndDestroy()
+    void searchViewController?.clearCacheOnQuit()
     hotkeyAdapter?.unregisterAll()
     selectionAdapter?.stop()
     windowManager?.markQuitting()
@@ -212,6 +217,59 @@ function bootstrapMainProcess(): void {
 
   const platformHelpers = createElectronIpcPlatformHelpers(windowManager)
 
+  let searchServiceRef: SearchService | null = null
+  searchViewController = new SearchViewController({
+    onStatePatch: (patch) => {
+      searchServiceRef?.syncFromView(patch)
+    },
+    onPageSelection: (snapshot, pageUrl) => {
+      selectionService.handleSelectionDetected(snapshot, null, { pageUrl })
+    },
+    logger,
+  })
+
+  const searchService = new SearchService({
+    settingsService,
+    selectionService,
+    openSettingsWindow: (section) => {
+      windowManager?.openSettings(section)
+    },
+    openExternalUrl: platformHelpers.openExternal,
+    logger,
+    windowBridge: {
+      openAndLoadUrl: async (url, anchorBounds) => {
+        if (!windowManager || !searchViewController) return
+        const win = windowManager.openSearchWindow(anchorBounds)
+        await searchViewController.loadUrl(win, url)
+      },
+      showBlankOrUrl: async (url, anchorBounds) => {
+        if (!windowManager || !searchViewController) return
+        const win = windowManager.openSearchWindow(anchorBounds)
+        if (url) {
+          await searchViewController.loadUrl(win, url)
+        } else {
+          searchViewController.showBlankOverlay()
+        }
+      },
+      navigate: (action) => {
+        searchViewController?.navigate(action)
+      },
+      hideAndReleaseView: () => {
+        searchViewController?.detachAndDestroy()
+        windowManager?.hideSearchWindow()
+      },
+      clearSessionData: async () => {
+        await searchViewController?.clearSessionData()
+        windowManager?.hideSearchWindow()
+      },
+      broadcastState: (state) => {
+        windowManager?.sendToSurface('search', 'search:state', state)
+      },
+      setPinned: (pinned) => windowManager?.setSearchPinned(pinned) ?? pinned,
+    },
+  })
+  searchServiceRef = searchService
+
   const requestPipeline = new RequestPipelineService({
     settingsService,
     selectionService,
@@ -256,6 +314,15 @@ function bootstrapMainProcess(): void {
         windowManager?.sendToSurface('toolbar', 'context:changed', current.context)
       }
     },
+    onSearchWindowLoaded: () => {
+      windowManager?.sendToSurface('search', 'search:state', searchService.getState())
+    },
+    onSearchWindowResize: () => {
+      searchViewController?.syncBounds()
+    },
+    onSearchWindowClosedByUser: () => {
+      searchService.closeSearch()
+    },
   })
 
   const router = createAppIpcRouter({
@@ -265,6 +332,7 @@ function bootstrapMainProcess(): void {
     providerPort,
     selectionService,
     requestPipeline,
+    searchService,
     onAccessibilityGranted: () => {
       selectionAdapter?.ensureStarted()
     },
@@ -277,7 +345,7 @@ function bootstrapMainProcess(): void {
   })
 
   bindRouterToElectronIpc(router, windowManager, logger)
-  createAppTray(windowManager)
+  createAppTray(windowManager, searchService)
 
   // 启动全局划词监听
   selectionAdapter = new ElectronSelectionAdapter({
@@ -313,17 +381,45 @@ function bootstrapMainProcess(): void {
     shortcuts: currentSettingsForHotkey.shortcuts,
   })
 
-  // 仅在 E2E 测试环境下暴露主进程选区注入钩子，不面向 renderer 或生产环境
+  // 仅在 E2E 测试环境下暴露主进程选区与搜索页选区钩子，不面向 renderer 或生产环境
   if (process.env.GLOSSAE_E2E_HOOKS === '1') {
     ;(
       globalThis as unknown as {
         __glossaeE2e?: {
           emitSelection: (snapshot: SelectionSnapshot, handle?: unknown) => boolean
+          inspectSearchViewSelection: () => Promise<boolean>
+          selectTextInSearchView: (selector: string) => Promise<boolean>
         }
       }
     ).__glossaeE2e = {
       emitSelection: (snapshot, handle) =>
         selectionService.handleSelectionDetected(snapshot, handle),
+      inspectSearchViewSelection: async () => {
+        const searchWin = windowManager?.getWindow('search')
+        if (!searchWin || !searchViewController) return false
+        return searchViewController.inspectSearchViewSelection(searchWin)
+      },
+      selectTextInSearchView: async (selector: string) => {
+        const searchWin = windowManager?.getWindow('search')
+        if (!searchWin || !searchViewController) return false
+        const views = searchWin.contentView.children
+        const childView = views[0] as { webContents?: Electron.WebContents } | undefined
+        if (!childView?.webContents || childView.webContents.isDestroyed()) return false
+        await childView.webContents.executeJavaScript(
+          `(() => {
+            const el = document.querySelector(${JSON.stringify(selector)});
+            if (!el) return false;
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            const sel = window.getSelection();
+            sel?.removeAllRanges();
+            sel?.addRange(range);
+            return true;
+          })()`,
+          true,
+        )
+        return searchViewController.inspectSearchViewSelection(searchWin, childView.webContents)
+      },
     }
   }
 
@@ -340,10 +436,10 @@ function bootstrapMainProcess(): void {
     }, 300)
   }
 
-  logger.info('app', { message: 'Glossae M1a main process ready' })
+  logger.info('app', { message: 'Glossae M1b main process ready' })
 }
 
-function createAppTray(manager: WindowManager): void {
+function createAppTray(manager: WindowManager, searchService: SearchService): void {
   const icon = createTrayNativeImage()
 
   tray = new Tray(icon)
@@ -355,11 +451,13 @@ function createAppTray(manager: WindowManager): void {
       click: () => manager.openSettings('general'),
     },
     {
-      label: '显示搜索窗口（M1b）',
-      enabled: false,
+      label: '显示搜索窗口',
+      click: () => {
+        void searchService.showSearch()
+      },
     },
     {
-      label: '打开术语库（M4）',
+      label: '打开知识库（M4）',
       enabled: false,
     },
     { type: 'separator' },
