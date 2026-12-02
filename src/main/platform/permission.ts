@@ -1,4 +1,4 @@
-import { shell, systemPreferences } from 'electron'
+import { desktopCapturer, shell, systemPreferences } from 'electron'
 import type { PermissionPort } from '@core/ports/index'
 import type { PermissionState, PermissionStatus } from '@contracts/types'
 
@@ -42,6 +42,10 @@ export class ElectronPermissionAdapter implements PermissionPort {
           )
           .catch(() => undefined)
       } else {
+        // 主动触发一次最小化屏幕源探测，促使 macOS 将当前进程注册至“录屏与系统录音”列表
+        await desktopCapturer
+          .getSources({ types: ['screen'], thumbnailSize: { width: 1, height: 1 } })
+          .catch(() => undefined)
         await shell
           .openExternal(
             'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',

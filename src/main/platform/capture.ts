@@ -191,3 +191,37 @@ export function writeImageDataUrlToClipboard(dataUrl: string): void {
   })
   void clipboard.write([item]).catch(() => undefined)
 }
+
+/**
+ * 将内存中的高分辨率 PNG 截图压缩为适合视觉模型上传的 data URL（纯内存，零落盘）：
+ * - 最长边超过 maxDimension（默认 1600px）时等比缩小，保持文字清晰可读
+ * - 以 JPEG quality=85 编码，将 Retina 2x 截图体积从数 MB 降至百 KB 级别，显著降低上传超时风险
+ * - 若输入无法解码（如单测占位串），安全原样返回
+ */
+export function prepareImageForVisionModel(dataUrl: string, maxDimension = 1600): string {
+  try {
+    const img = nativeImage.createFromDataURL(dataUrl)
+    if (img.isEmpty()) return dataUrl
+    const { width, height } = img.getSize()
+    if (width <= 0 || height <= 0) return dataUrl
+
+    let target = img
+    const longest = Math.max(width, height)
+    if (longest > maxDimension) {
+      const scale = maxDimension / longest
+      target = img.resize({
+        width: Math.max(1, Math.round(width * scale)),
+        height: Math.max(1, Math.round(height * scale)),
+        quality: 'good',
+      })
+    }
+
+    const jpegBuf = target.toJPEG(85)
+    if (jpegBuf.length === 0) return dataUrl
+    const jpegDataUrl = `data:image/jpeg;base64,${jpegBuf.toString('base64')}`
+    // 仅在压缩确实更小时采用 JPEG，极小图片保持原样
+    return jpegDataUrl.length < dataUrl.length ? jpegDataUrl : dataUrl
+  } catch {
+    return dataUrl
+  }
+}

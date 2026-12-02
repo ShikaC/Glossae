@@ -4,7 +4,11 @@ import type { SelectionSnapshot } from '@contracts/types'
 import type { CapturePort, OcrPort } from '@core/ports/index'
 import { bindRouterToElectronIpc, createElectronIpcPlatformHelpers } from './ipc/electron-ipc'
 import { createAppIpcRouter } from './ipc/handlers'
-import { ElectronCaptureAdapter, writeImageDataUrlToClipboard } from './platform/capture'
+import {
+  ElectronCaptureAdapter,
+  prepareImageForVisionModel,
+  writeImageDataUrlToClipboard,
+} from './platform/capture'
 import { ElectronHotkeyAdapter } from './platform/hotkey'
 import { GutenOcrAdapter } from './platform/ocr'
 import { ElectronPermissionAdapter } from './platform/permission'
@@ -402,6 +406,7 @@ function bootstrapMainProcess(): void {
     },
     writeImageDataUrl: writeImageDataUrlToClipboard,
     writeClipboardText: platformHelpers.writeClipboardText,
+    prepareVisionImage: (url) => prepareImageForVisionModel(url),
     onExplainLaunch: (payload) => {
       requestPipeline.runCaptureAction(payload)
     },

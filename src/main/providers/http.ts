@@ -182,10 +182,12 @@ export async function fetchWithRetryAndTimeout(params: {
       }
 
       return { response, clearTotalTimeout, controller }
-    } catch {
+    } catch (fetchErr) {
       clearTotalTimeout()
       if (timedOut) {
-        throw new GlossaeError('E_PROVIDER_TIMEOUT', '模型请求超时')
+        throw new GlossaeError('E_PROVIDER_TIMEOUT', '模型请求超时', {
+          details: { reason: 'totalTimeout', totalTimeoutMs },
+        })
       }
       if (params.signal?.aborted) {
         throw new DOMException('Aborted', 'AbortError')
@@ -195,7 +197,13 @@ export async function fetchWithRetryAndTimeout(params: {
         attempt += 1
         continue
       }
-      throw new GlossaeError('E_PROVIDER_TIMEOUT', '连接模型服务失败，请检查网络或服务地址')
+      const errCause =
+        fetchErr instanceof Error
+          ? `${fetchErr.name}: ${fetchErr.message}`.slice(0, 120)
+          : 'unknown'
+      throw new GlossaeError('E_PROVIDER_TIMEOUT', '连接模型服务失败，请检查网络或服务地址', {
+        details: { reason: 'networkError', cause: errCause },
+      })
     }
   }
 }

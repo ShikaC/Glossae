@@ -905,6 +905,10 @@ export class RequestPipelineService {
         profileId: profile.id,
       })
 
+      const imgKB =
+        shouldAttachImage && conv.captureImageDataUrl
+          ? Math.round(conv.captureImageDataUrl.length / 1024)
+          : 0
       this.logger?.error('requests', {
         requestId: record.requestId,
         baseRequestId: record.baseRequestId,
@@ -912,6 +916,7 @@ export class RequestPipelineService {
         model: profile.model,
         code: appError.code,
         durationMs: Date.now() - startedAt,
+        message: `${appError.message} imgKB=${imgKB} details=${JSON.stringify(appError.details ?? {})}`,
       })
 
       this.callbacks.sendAiError({ requestId: record.requestId, error: appError })

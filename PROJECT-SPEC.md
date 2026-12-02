@@ -330,9 +330,9 @@ function estimateTokens(text: string): number {
 
 #### 6.4.2 图片通道
 
-- 模型档案声明 `vision: true` 时，发送裁剪图、窗口标题与可选 OCR 文本。
+- 模型档案声明 `vision: true` 时，发送裁剪图、窗口标题与可选 OCR 文本；发往模型前在内存中对超大图按最长边（1600px）等比缩放与 JPEG 编码压缩以降低上传超时风险，剪贴板复制与本地 OCR 保持无损原图。
 - 视觉通道也在本地执行 OCR 作为证据源；OCR 失败或结果为空时不阻塞图片请求，`ContextSnapshot.selection` 取空字符串，结果标记 `evidenceUnverified = true`，置信度降为 `low`。视觉通道的 `capture:explain.ocrText` 只表示覆盖层已有的可选 OCR 结果，不触发确认；文字通道的 `ocrText` 必须来自用户确认。
-- 模型档案声明 `vision: false` 时，先通过 `capture:ocr` 获取 OCR，再把用户确认后的文本作为 L0 主文本走文字通道；OCR 失败或结果为空时返回 `E_OCR_FAILED`，保留原图供重试。首次发送前展示可编辑 OCR 文本给用户确认。`capture:explain` 未携带 `ocrText` 时，主进程执行一次 OCR 并通过 `capture:ocrResult` 返回，等待确认，不启动模型请求。
+- 模型档案声明 `vision: false` 时，点击“解释图片”须立即向用户展示明确警告提示（说明当前为非视觉模型，接下来将通过本地 OCR 提取截图中的文字并由用户确认后以纯文本方式发送解释），随后通过 `capture:ocr` 获取 OCR，再把用户确认后的文本作为 L0 主文本走文字通道；OCR 失败或结果为空时返回 `E_OCR_FAILED`，保留原图供重试。首次发送前展示可编辑 OCR 文本给用户确认。`capture:explain` 未携带 `ocrText` 时，主进程执行一次 OCR 并通过 `capture:ocrResult` 返回，等待确认，不启动模型请求。
 - 服务端返回 400 或 415 且请求包含图片时，自动降级一次：改用 OCR 文本重试，设置 `degradedReasons = ['visionFallback']`，并在结果中标记“已降级”。OCR 按请求中的 `ocrText`、当前会话 OCR 副本、主进程即时 OCR 的顺序取用；三者都不可用时返回 `E_PROVIDER_BAD_REQUEST`，保留原图供用户切换视觉模型后重试。该重试是 OCR 确认的例外，结果面板保留“查看 OCR 文本”入口。
 - 图片以 data URL 形式随请求发送，不写入磁盘；主进程按 `captureSessionId` 持有原图与 OCR 副本，直到结果面板关闭、截图覆盖层关闭且未进入结果面板、用户明确丢弃、取消截图或应用退出。
 - 默认只发送框选区域；整屏截图需要用户在覆盖层中主动选择“整屏”。跨屏框选按 `CaptureResult.displayRects` 中每个显示器的 `displayId`、`rect` 与 `scaleFactor` 由主进程裁剪并合并为一张图。

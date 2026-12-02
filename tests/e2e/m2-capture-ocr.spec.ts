@@ -138,11 +138,14 @@ test('M2 截图覆盖层 -> OCR 编辑确认 -> 双通道解释与 415 自动降
       capturePage.getByRole('button', { name: /截取当前屏|Capture Screen/ }),
     ).toBeVisible()
 
-    // 3. 点击整屏抓取 -> 出现截图工具栏 -> 点击“解释图片”触发非视觉 OCR 确认框
+    // 3. 点击整屏抓取 -> 出现截图工具栏 -> 点击“解释图片”触发非视觉警告与 OCR 确认框
     await capturePage.getByRole('button', { name: /截取当前屏|Capture Screen/ }).click()
     await expect(capturePage.getByRole('button', { name: /解释图片|Explain Image/ })).toBeVisible()
     await capturePage.getByRole('button', { name: /解释图片|Explain Image/ }).click()
 
+    await expect(
+      capturePage.getByRole('alert').filter({ hasText: /非视觉模型|text-only/ }),
+    ).toBeVisible()
     const ocrBox = capturePage.getByLabel(/OCR 可编辑文本框|Editable OCR text/)
     await expect(ocrBox).toBeVisible()
     await expect(ocrBox).toHaveValue('Raw OCR Concept')

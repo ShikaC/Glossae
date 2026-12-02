@@ -462,9 +462,13 @@ export function CaptureSurface() {
                 ? '正在截取画面…'
                 : 'Capturing…'
               : completion
-                ? isZh
-                  ? '已截取选区，请选择后续操作'
-                  : 'Region captured, choose an action'
+                ? config?.model.activeProfileVision === false
+                  ? isZh
+                    ? '已截取选区 · 当前为非视觉模型，解释图片将先提取文字'
+                    : 'Captured · Text-only model: Explain Image will extract OCR text first'
+                  : isZh
+                    ? '已截取选区，请选择后续操作'
+                    : 'Region captured, choose an action'
                 : isZh
                   ? '拖拽框选区域，或按 Enter 截取整屏（Esc 取消）'
                   : 'Drag to select region, Enter for fullscreen (Esc to cancel)'}
@@ -559,11 +563,24 @@ export function CaptureSurface() {
             </h2>
           </div>
 
+          {ocrPanelMode === 'confirmExplain' && (
+            <div className={styles.ocrWarningBanner} role="alert">
+              <span className={styles.ocrWarningIcon} aria-hidden="true">
+                ⚠
+              </span>
+              <span>
+                {isZh
+                  ? '当前模型为非视觉模型，无法直接解析图片。接下来将通过本地 OCR 提取截图中的文字，由你确认后以纯文本方式发送解释。'
+                  : 'Warning: The active model is text-only and cannot process images directly. Glossae will extract text via local OCR first and send your confirmed text for explanation.'}
+              </span>
+            </div>
+          )}
+
           <p className={styles.ocrSub}>
             {ocrPanelMode === 'confirmExplain'
               ? isZh
-                ? '当前模型走纯文字通道，请检查或修正下方识别文本后再发送给模型（Ctrl/Cmd + Enter 快捷发送）。'
-                : 'Current model uses text mode. Review or edit the OCR text before sending.'
+                ? '请检查或修正下方识别出的文字后再发送给模型（Ctrl/Cmd + Enter 快捷发送）。'
+                : 'Review or edit the extracted text below before sending (Ctrl/Cmd + Enter).'
               : isZh
                 ? '以下文本由本地 OCR 提取，可直接编辑、复制或送入模型解释。'
                 : 'Recognized locally via OCR. Edit, copy, or send to explain.'}

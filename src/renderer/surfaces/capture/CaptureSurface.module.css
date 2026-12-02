@@ -154,6 +154,25 @@
   margin: 0;
 }
 
+.ocrWarningBanner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.ocrWarningIcon {
+  flex-shrink: 0;
+  font-weight: 700;
+  color: #d97706;
+}
+
 .ocrTextarea {
   width: 100%;
   min-height: 150px;

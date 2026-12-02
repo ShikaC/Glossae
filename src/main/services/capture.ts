@@ -65,6 +65,8 @@ export interface CaptureServiceOptions {
   openSettingsWindow: (section: SettingsSection) => void
   writeImageDataUrl: (dataUrl: string) => void
   writeClipboardText: (text: string) => void
+  /** 可选：将高分辨率 PNG 压缩为适合视觉模型上传的 data URL（不影响剪贴板与 OCR 原图） */
+  prepareVisionImage?: (pngDataUrl: string) => string
   onExplainLaunch: (payload: CaptureExplainLaunchPayload) => void
   logger?: StructuredLogger
   /** 隐藏覆盖层后等待窗口合成器刷新的毫秒数（单测可设为 0） */
@@ -94,6 +96,7 @@ export class CaptureService {
   private readonly openSettingsWindow: (section: SettingsSection) => void
   private readonly writeImageDataUrl: (dataUrl: string) => void
   private readonly writeClipboardText: (text: string) => void
+  private readonly prepareVisionImage: (pngDataUrl: string) => string
   private readonly onExplainLaunch: (payload: CaptureExplainLaunchPayload) => void
   private readonly logger?: StructuredLogger
   private readonly captureSettleMs: number
@@ -109,6 +112,7 @@ export class CaptureService {
     this.openSettingsWindow = options.openSettingsWindow
     this.writeImageDataUrl = options.writeImageDataUrl
     this.writeClipboardText = options.writeClipboardText
+    this.prepareVisionImage = options.prepareVisionImage ?? ((url) => url)
     this.onExplainLaunch = options.onExplainLaunch
     this.logger = options.logger
     this.captureSettleMs = options.captureSettleMs ?? 45
@@ -440,7 +444,7 @@ export class CaptureService {
       this.onExplainLaunch({
         captureSessionId: rec.session.sessionId,
         context: frozenContext,
-        imageDataUrl: rec.latestPngDataUrl,
+        imageDataUrl: this.prepareVisionImage(rec.latestPngDataUrl),
         ocrText: confirmed,
         includeImage: false,
         sourceWindowHandle: rec.sourceWindowHandle,
@@ -486,7 +490,7 @@ export class CaptureService {
     this.onExplainLaunch({
       captureSessionId: rec.session.sessionId,
       context: frozenContext,
-      imageDataUrl: rec.latestPngDataUrl,
+      imageDataUrl: this.prepareVisionImage(rec.latestPngDataUrl),
       ocrText: resolvedOcr,
       includeImage: true,
       sourceWindowHandle: rec.sourceWindowHandle,
