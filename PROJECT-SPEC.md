@@ -161,7 +161,7 @@ Windows 真机验收环境在 M1b 完成后提供即可。M1-W 使用 CI 产出�
 
 **工具栏**
 
-- 默认动作：解释、翻译、总结、润色、搜索、复制。
+- 默认动作：解释、翻译、总结、润色、搜索、复制；所有动作按钮采用统一视觉风格（默认透明底，悬停时统一高亮，不单独突出某个按钮）。
 - 选区达到 2,000 字符（按 Unicode 码点计）时，“总结”按钮切换为“总结全文”；点击后进入文档模式。
 - 选区确定后，工具栏同时显示可展开的“语境”卡片摘要。卡片按 L0–L4 展示将要发送的语境层；L0 始终启用且可编辑，加载期间显示只读状态，加载完成后可编辑文本，不可关闭；L1–L4 可以在点击动作前逐层关闭或编辑，文档模式下 L4 固定启用；点击动作时直接使用卡片当前状态发送，不另设强制确认页。
 - 搜索按钮右侧带下拉箭头，展开已启用的引擎列表；点击引擎名称后直接执行本次搜索。
@@ -375,6 +375,7 @@ function estimateTokens(text: string): number {
 | `vision` | boolean | 是否声明视觉能力 |
 | `temperature` | number | 采样温度，范围 0–2；缺失时使用 0.7 |
 | `jsonMode` | boolean | 是否请求 OpenAI 兼容的 `response_format: { type: "json_object" }`；Anthropic 忽略该字段 |
+| `pricing` | `ModelPricing`（可选） | 可选每百万 Token 计费单价（`inputPerMillion`、`outputPerMillion`、`currency: 'USD' \| 'CNY'`），用于估算模型累计费用 |
 
 档案字段缺失时使用默认值：`contextWindow = 8192`、`maxOutputTokens = 2048`、`temperature = 0.7`、`vision = false`、`jsonMode = false`，并在设置页提示用户补全。
 
@@ -400,9 +401,9 @@ function estimateTokens(text: string): number {
 
 **流式输出**
 
-- 设置项 `streamOutput`（默认 `true`，可在设置页“模型”分区切换）控制回答呈现方式：开启时通过 SSE 流式增量解析 `coreMeaning` 字段并实时逐字渲染（提示词契约将 `coreMeaning` 置为 JSON 首个字段以加速首字上屏）；关闭时等待整段回答完成后一次展示。
-- JSON 结构尚未解析出 `coreMeaning` 时显示“生成中”，原始 JSON 语法保留在内部。
-- 完整 JSON 到达后，再补齐要点、证据、置信度与备选含义。
+- 设置项 `streamOutput`（默认 `true`，可在设置页“模型”分区切换）控制回答呈现方式：开启时通过 SSE 流式逐字增量解析 `coreMeaning`、`keyPoints`（逐条实时上屏）与 `evidenceSpan` 字段并随生成进度移动流式光标，避免 `coreMeaning` 完成后在补充要点生成阶段出现界面停顿；关闭时等待整段回答完成后一次展示。
+- JSON 结构尚未解析出 `coreMeaning` 时显示“生成中”，原始 JSON 语法保留在内部；若模型未按 JSON 开头直接返回纯文本，则自动回退为纯文本流式展示。
+- 完整 JSON 与证据校验完成后，补齐置信度、领域、备选含义与“定位原文”交互入口。
 - 思考型模型的推理片段折叠展示，正文区只显示最终答案。
 - 用户可以在生成过程中取消；取消后保留已生成部分，设置 `interrupted = true` 并标记“已中断”；被中断的首轮回答不自动生成草稿。
 - 若最终无法解析 JSON，按 9.2 的降级规则展示原始文本，并标记“结构解析失败”。
@@ -843,7 +844,7 @@ END;
 | 分组 | 设置项 |
 |---|---|
 | 通用 | 系统权限卡片（中文化状态徽章与一键授权/刷新）、界面语言（跟随系统、中文、English）、主题、翻译目标语言（常见语言下拉 + 自定义）、开机自启、单实例状态（只读）、排除应用（标签列表 + 常见应用快捷添加 + 手动补充） |
-| 模型 | 当前使用模型选择、流式输出开关（`streamOutput`）、紧凑模型摘要列表（设为当前 / 测试连接 / 修改 / 删除）与独立“新增/修改模型”弹窗（服务商预设、协议、地址、模型 ID + 测试拉取下拉、API 密钥、上下文与输出档位下拉、温度滑块、视觉能力、JSON 模式） |
+| 模型 | 当前使用模型选择、流式输出开关（`streamOutput`）、**当前模型使用量统计卡片**（累计请求次数与成功/失败分布、输入/输出/总 Token、按可选单价累加的估算费用、最近使用时间、刷新与一键清零）、紧凑模型摘要列表（附已用请求数与 Token 概览，支持设为当前 / 测试连接 / 修改 / 删除）与独立“新增/修改模型”弹窗（服务商预设、协议、地址、模型 ID + 测试拉取下拉、API 密钥、上下文与输出档位下拉、温度滑块、视觉能力、JSON 模式、可选每百万 Token 计费单价） |
 | 语境 | 默认语境预算档位下拉、L1/L2/L3/L4 开关（标注阶段状态）、OCR 语言多选标签 |
 | 搜索 | 默认搜索引擎、引擎列表与启用状态、右上角可折叠“新增自定义引擎”表单（含模板校验）、清除搜索会话数据 |
 | 知识库 | 已收录/待审核词条概览、待审核保留时长下拉、导出到 Obsidian（自动同步开关、仓库目录选择、人话命名方式下拉、M4 按需导出入口）及折叠的“高级导出与存储选项”（子目录、格式示例复制、打开数据目录） |
@@ -1021,7 +1022,7 @@ CaptureOverlay | CaptureComplete | CaptureAction | OcrConfirm → CaptureCancell
 | 最高 | 截图覆盖层（所有显示器，压暗层满载） |
 | 高 | 审核窗口（聚焦时置于结果面板之上） |
 | 中高 | 结果面板（默认普通窗口层级，切至其他应用时自然退至后台保留会话；点击标题栏置顶后提升至 `floating`） |
-| 中 | 搜索窗口（`floating`，与已置顶的结果面板同显时低于结果面板） |
+| 中 | 搜索窗口（默认普通窗口层级，点击置顶后提升至 `floating`，与已置顶的结果面板同显时低于结果面板） |
 | 低 | 工具栏（macOS 非激活 `panel` 浮层，切应用/点击外部自动隐藏）、设置窗口与知识库窗口 |
 
 截图覆盖层打开时提升到所有普通窗口之上，并在 macOS 全屏 Space 中保持可见；macOS 应用以 `LSUIElement: true`（纯菜单栏常驻模式）运行，保持程序坞（Dock）静默。
@@ -1222,6 +1223,8 @@ core     → 无 Electron、无 Node 内置模块、无网络、无第三方运�
 | `settings:update` | renderer → main | `SettingsPatch` |
 | `model:test` | renderer → main | `{ profileId }` |
 | `model:list` | renderer → main | `{ profileId }` |
+| `model:getUsage` | settings → main | 无；响应 `{ byProfile: Record<string, ModelUsageStats> }` |
+| `model:resetUsage` | settings → main | `{ profileId }`；响应 `{ stats: ModelUsageStats }` |
 | `draft:create` | main → result | `{ requestId, draft: DraftEntryView } \| { requestId, error: AppError }` |
 | `draft:init` | main → review | `{ draftId }` |
 | `draft:list` | renderer → main | `{ status?: DraftStatus }` |
@@ -1313,7 +1316,7 @@ core     → 无 Electron、无 Node 内置模块、无网络、无第三方运�
 | toolbar | `app:getRuntimeConfig`、`context:update`、`toolbar:run`、`toolbar:dismiss`、`search:open`、`search:show`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`selection:changed`、`context:changed`、`toolbar:hide` |
 | result | `app:getRuntimeConfig`、`result:ready`、`result:close`、`result:retry`、`result:followUp`、`result:copy`、`result:revealSource`、`result:setPinned`、`draft:createRevision`、`draft:open`、`knowledge:open`、`knowledge:retrySink`、`knowledge:stopRetry`、`knowledge:getSinkStatus`、`ai:cancel`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`result:open`、`ai:started`、`ai:delta`、`ai:done`、`ai:error`、`draft:create`、`knowledge:sinkStatus` |
 | search | `app:getRuntimeConfig`、`search:open`、`search:update`、`search:navigate`、`search:openExternal`、`search:extract`、`search:explainPage`、`search:close`、`search:setPinned`、`knowledge:open`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`search:state`、`search:extracted` |
-| settings | `settings:get`、`settings:update`、`model:test`、`model:list`、`permission:status`、`permission:request`、`dialog:pickDirectory`、`search:test`、`search:clearData`、`knowledge:rebuild`、`system:openPath`、`shell:openExternal`、`clipboard:writeText` | `settings:navigate` |
+| settings | `settings:get`、`settings:update`、`model:test`、`model:list`、`model:getUsage`、`model:resetUsage`、`permission:status`、`permission:request`、`dialog:pickDirectory`、`search:test`、`search:clearData`、`knowledge:rebuild`、`system:openPath`、`shell:openExternal`、`clipboard:writeText` | `settings:navigate` |
 | knowledge | `app:getRuntimeConfig`、`knowledge:search`、`knowledge:list`、`knowledge:getEntry`、`knowledge:approve`、`knowledge:reject`、`knowledge:retrySink`、`knowledge:stopRetry`、`knowledge:getSinkStatus`、`knowledge:rebuild`、`draft:list`、`draft:get`、`draft:createFromEntry`、`draft:purge`、`draft:open`、`settings:open` | `app:runtimeConfigChanged`、`knowledge:init`、`knowledge:sinkStatus`、`knowledge:indexStatus` |
 | review | `app:getRuntimeConfig`、`draft:get`、`draft:update`、`draft:reject`、`knowledge:getEntry`、`knowledge:approve`、`knowledge:reject`、`knowledge:retrySink`、`knowledge:stopRetry`、`knowledge:getSinkStatus`、`settings:open` | `app:runtimeConfigChanged`、`draft:init`、`knowledge:sinkStatus` |
 | capture | 所有覆盖层：`app:getRuntimeConfig`、`capture:cancel`；仅承载工具栏的覆盖层：`capture:complete`、`capture:ocr`、`capture:explain`、`capture:copyImage`、`capture:copyText` | 所有覆盖层：`app:runtimeConfigChanged`、`capture:start`、`capture:activate`；仅抓取 owner 覆盖层：`capture:completed`、`capture:ocrResult` |
@@ -1941,6 +1944,29 @@ export interface SinkRetryRecord {
 ### 9.4 设置
 
 ```ts
+export type PricingCurrency = 'USD' | 'CNY'
+
+export interface ModelPricing {
+  inputPerMillion: number
+  outputPerMillion: number
+  currency: PricingCurrency
+}
+
+export interface ModelUsageStats {
+  profileId: string
+  totalRequests: number
+  successRequests: number
+  failedRequests: number
+  promptTokens: number
+  completionTokens: number
+  totalTokens: number
+  estimatedCost: number
+  currency: PricingCurrency
+  hasCostData: boolean
+  hasEstimatedTokens: boolean
+  lastUsedAt: string | null
+}
+
 export interface ModelProfileInput {
   id: string
   name: string
@@ -1952,6 +1978,7 @@ export interface ModelProfileInput {
   vision: boolean
   temperature: number
   jsonMode: boolean
+  pricing?: ModelPricing
 }
 
 export interface ModelProfile extends ModelProfileInput {
