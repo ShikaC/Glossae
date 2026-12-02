@@ -1,10 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { DEFAULT_TRIGGER_TOOLBAR_SHORTCUT, MODEL_PROFILE_DEFAULTS } from '@contracts/facade'
+import {
+  createEmptyModelUsageStats,
+  DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
+  formatTokenCount,
+  formatUsageCost,
+  MODEL_PROFILE_DEFAULTS,
+} from '@contracts/facade'
 import type {
   AppError,
   AppSettingsView,
   ModelProfileInput,
   ModelProfileView,
+  ModelUsageStats,
   PermissionState,
   PermissionStatus,
   SettingsPatch,
@@ -125,6 +132,7 @@ export function SettingsSurface() {
     profile: ModelProfileView
   } | null>(null)
   const [fetchedModels, setFetchedModels] = useState<Record<string, string[]>>({})
+  const [modelUsage, setModelUsage] = useState<Record<string, ModelUsageStats>>({})
 
   // 低频自定义输入辅助状态
   const [customTargetLangMode, setCustomTargetLangMode] = useState(false)
@@ -150,17 +158,28 @@ export function SettingsSurface() {
     return () => window.clearTimeout(timer)
   }, [statusMessage])
 
+  const refreshModelUsage = useCallback(async () => {
+    try {
+      const res = await window.glossae.invoke('model:getUsage')
+      setModelUsage(res.byProfile)
+    } catch {
+      // 忽略用量读取瞬时异常
+    }
+  }, [])
+
   useEffect(() => {
     let active = true
     async function load() {
       try {
-        const [view, perm] = await Promise.all([
+        const [view, perm, usageRes] = await Promise.all([
           window.glossae.invoke('settings:get'),
           window.glossae.invoke('permission:status'),
+          window.glossae.invoke('model:getUsage'),
         ])
         if (!active) return
         setSettings(view)
         setPermissions(perm)
+        setModelUsage(usageRes.byProfile)
         setCustomTargetLangMode(
           !TRANSLATION_LANGUAGE_PRESETS.some((p) => p.value === view.translationTargetLanguage),
         )
@@ -185,11 +204,31 @@ export function SettingsSurface() {
       setSection(nextSection)
     })
 
+    const onFocus = () => {
+      void refreshModelUsage()
+    }
+    window.addEventListener('focus', onFocus)
+
     return () => {
       active = false
       unsubscribe()
+      window.removeEventListener('focus', onFocus)
     }
-  }, [showToast])
+  }, [showToast, refreshModelUsage])
+
+  useEffect(() => {
+    if (section !== 'model') return
+    let active = true
+    void window.glossae
+      .invoke('model:getUsage')
+      .then((res) => {
+        if (active) setModelUsage(res.byProfile)
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [section])
 
   const { locale, t } = useMemo(
     () => getMessages(settings?.language ?? 'system'),
@@ -863,12 +902,158 @@ export function SettingsSurface() {
               </span>
             </label>
 
+            {(() => {
+              const activeProfile = settings.profiles.find((p) => p.id === settings.activeProfileId)
+              if (!activeProfile) return null
+              const stats =
+                modelUsage[activeProfile.id] ??
+                createEmptyModelUsageStats(
+                  activeProfile.id,
+                  activeProfile.pricing?.currency ?? 'USD',
+                )
+              const hasPricingOrCost = Boolean(activeProfile.pricing) || stats.hasCostData
+              const formattedLastUsed = stats.lastUsedAt
+                ? new Date(stats.lastUsedAt).toLocaleString(locale, {
+                    month: '2-digit',
+                    day: '2-digit',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })
+                : isZh
+                  ? '尚未使用'
+                  : 'Not used yet'
+
+              return (
+                <div
+                  className={styles.usageCard}
+                  aria-label={isZh ? '当前模型使用量' : 'Active Model Usage'}
+                >
+                  <div className={styles.usageHeader}>
+                    <div>
+                      <strong className={styles.usageTitle}>
+                        {isZh
+                          ? `当前模型使用量 · ${activeProfile.name}`
+                          : `Active Model Usage · ${activeProfile.name}`}
+                      </strong>
+                      <div className={styles.hint}>
+                        {stats.hasEstimatedTokens
+                          ? isZh
+                            ? '按本地累计统计（部分网关未上报 usage 时已自动按字符估算）'
+                            : 'Local cumulative stats (includes character-based estimate where gateway omits usage)'
+                          : isZh
+                            ? '按模型服务返回的真实 Token 与本地请求累计统计'
+                            : 'Cumulative stats based on provider token usage'}
+                      </div>
+                    </div>
+                    <div className={styles.actions}>
+                      <button
+                        type="button"
+                        className={`${styles.btn} ${styles.btnSm}`}
+                        onClick={() => void refreshModelUsage()}
+                      >
+                        {isZh ? '刷新' : 'Refresh'}
+                      </button>
+                      <button
+                        type="button"
+                        className={`${styles.btn} ${styles.btnSm}`}
+                        disabled={stats.totalRequests === 0}
+                        onClick={async () => {
+                          try {
+                            const res = await window.glossae.invoke('model:resetUsage', {
+                              profileId: activeProfile.id,
+                            })
+                            setModelUsage((prev) => ({ ...prev, [activeProfile.id]: res.stats }))
+                            showToast(
+                              'success',
+                              isZh
+                                ? `已清零「${activeProfile.name}」的使用量统计`
+                                : `Usage stats reset for ${activeProfile.name}`,
+                            )
+                          } catch (err) {
+                            const appErr = err as AppError
+                            showToast('error', appErr.message ?? '清零失败')
+                          }
+                        }}
+                      >
+                        {isZh ? '清零统计' : 'Reset Stats'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className={styles.usageGrid}>
+                    <div className={styles.usageMetric}>
+                      <span className={styles.usageLabel}>{isZh ? '请求次数' : 'Requests'}</span>
+                      <strong className={styles.usageValue}>
+                        {stats.totalRequests.toLocaleString('en-US')}
+                      </strong>
+                      <span className={styles.usageSub}>
+                        {isZh
+                          ? `成功 ${stats.successRequests} · 失败 ${stats.failedRequests}`
+                          : `OK ${stats.successRequests} · Err ${stats.failedRequests}`}
+                      </span>
+                    </div>
+
+                    <div className={styles.usageMetric}>
+                      <span className={styles.usageLabel}>
+                        {isZh ? '总 Token' : 'Total Tokens'}
+                      </span>
+                      <strong className={styles.usageValue}>
+                        {formatTokenCount(stats.totalTokens)}
+                      </strong>
+                      <span className={styles.usageSub}>
+                        {isZh
+                          ? `输入 ${formatTokenCount(stats.promptTokens)} · 输出 ${formatTokenCount(stats.completionTokens)}`
+                          : `In ${formatTokenCount(stats.promptTokens)} · Out ${formatTokenCount(stats.completionTokens)}`}
+                      </span>
+                    </div>
+
+                    <div className={styles.usageMetric}>
+                      <span className={styles.usageLabel}>
+                        {isZh ? '累计费用' : 'Estimated Cost'}
+                      </span>
+                      <strong className={styles.usageValue}>
+                        {hasPricingOrCost
+                          ? formatUsageCost(stats.estimatedCost, stats.currency)
+                          : isZh
+                            ? '未配置单价'
+                            : 'No pricing'}
+                      </strong>
+                      <span className={styles.usageSub}>
+                        {activeProfile.pricing ? (
+                          isZh ? (
+                            `单价 ${activeProfile.pricing.currency === 'CNY' ? '¥' : '$'}${activeProfile.pricing.inputPerMillion} / ${activeProfile.pricing.outputPerMillion} 每百万`
+                          ) : (
+                            `${activeProfile.pricing.currency === 'CNY' ? '¥' : '$'}${activeProfile.pricing.inputPerMillion} / ${activeProfile.pricing.outputPerMillion} per 1M`
+                          )
+                        ) : (
+                          <button
+                            type="button"
+                            className={styles.inlineLinkBtn}
+                            onClick={() => handleOpenEditModel(activeProfile)}
+                          >
+                            {isZh ? '去设置单价' : 'Set pricing'}
+                          </button>
+                        )}
+                      </span>
+                    </div>
+
+                    <div className={styles.usageMetric}>
+                      <span className={styles.usageLabel}>{isZh ? '最近使用' : 'Last Used'}</span>
+                      <strong className={styles.usageValueSm}>{formattedLastUsed}</strong>
+                      <span className={styles.usageSub}>{activeProfile.model}</span>
+                    </div>
+                  </div>
+                </div>
+              )
+            })()}
+
             {settings.profiles.length === 0 ? (
               <p className={styles.hint}>{t.model.emptyProfiles}</p>
             ) : (
               <div className={styles.modelList}>
                 {settings.profiles.map((profile) => {
                   const isActive = settings.activeProfileId === profile.id
+                  const rowUsage = modelUsage[profile.id]
                   return (
                     <div
                       key={profile.id}
@@ -897,6 +1082,16 @@ export function SettingsSurface() {
                           <code className={styles.modelIdCode}>{profile.model}</code>
                           <span>·</span>
                           <span>{Math.round(profile.contextWindow / 1024)}K ctx</span>
+                          {rowUsage && rowUsage.totalRequests > 0 && (
+                            <>
+                              <span>·</span>
+                              <span>
+                                {isZh
+                                  ? `${rowUsage.totalRequests} 次请求 · ${formatTokenCount(rowUsage.totalTokens)} tok`
+                                  : `${rowUsage.totalRequests} req · ${formatTokenCount(rowUsage.totalTokens)} tok`}
+                              </span>
+                            </>
+                          )}
                         </div>
                       </div>
 

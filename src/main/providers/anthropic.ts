@@ -32,6 +32,16 @@ export interface AnthropicProviderConfig {
 
 interface AnthropicDeltaEvent {
   type?: string
+  message?: {
+    usage?: {
+      input_tokens?: number
+      output_tokens?: number
+    }
+  }
+  usage?: {
+    input_tokens?: number
+    output_tokens?: number
+  }
   delta?: {
     type?: string
     text?: string
@@ -121,12 +131,25 @@ export class AnthropicMessagesProvider implements ProviderPort {
       try {
         const json = (await response.json()) as {
           content?: Array<{ type?: string; text?: string; thinking?: string }>
+          usage?: { input_tokens?: number; output_tokens?: number }
         }
         for (const block of json.content ?? []) {
           if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking) {
             yield { type: 'reasoning', text: block.thinking }
           } else if (block.type === 'text' && typeof block.text === 'string' && block.text) {
             yield { type: 'text', text: block.text }
+          }
+        }
+        const promptTokens =
+          typeof json.usage?.input_tokens === 'number' ? json.usage.input_tokens : 0
+        const completionTokens =
+          typeof json.usage?.output_tokens === 'number' ? json.usage.output_tokens : 0
+        if (promptTokens > 0 || completionTokens > 0) {
+          yield {
+            type: 'usage',
+            promptTokens,
+            completionTokens,
+            totalTokens: promptTokens + completionTokens,
           }
         }
         yield { type: 'done' }
@@ -141,6 +164,9 @@ export class AnthropicMessagesProvider implements ProviderPort {
       throw new GlossaeError('E_PROVIDER_BAD_REQUEST', 'Anthropic 服务未返回流式响应体')
     }
 
+    let promptTokens = 0
+    let completionTokens = 0
+
     try {
       for await (const sse of parseSseStream(response.body, {
         signal: controller.signal,
@@ -154,7 +180,33 @@ export class AnthropicMessagesProvider implements ProviderPort {
           continue
         }
 
+        if (evt.type === 'message_start' && evt.message?.usage) {
+          if (typeof evt.message.usage.input_tokens === 'number') {
+            promptTokens = evt.message.usage.input_tokens
+          }
+          if (typeof evt.message.usage.output_tokens === 'number') {
+            completionTokens = Math.max(completionTokens, evt.message.usage.output_tokens)
+          }
+        }
+
+        if (evt.type === 'message_delta' && evt.usage) {
+          if (typeof evt.usage.output_tokens === 'number') {
+            completionTokens = evt.usage.output_tokens
+          }
+          if (typeof evt.usage.input_tokens === 'number') {
+            promptTokens = Math.max(promptTokens, evt.usage.input_tokens)
+          }
+        }
+
         if (evt.type === 'message_stop') {
+          if (promptTokens > 0 || completionTokens > 0) {
+            yield {
+              type: 'usage',
+              promptTokens,
+              completionTokens,
+              totalTokens: promptTokens + completionTokens,
+            }
+          }
           yield { type: 'done' }
           return
         }
@@ -168,6 +220,14 @@ export class AnthropicMessagesProvider implements ProviderPort {
         }
       }
 
+      if (promptTokens > 0 || completionTokens > 0) {
+        yield {
+          type: 'usage',
+          promptTokens,
+          completionTokens,
+          totalTokens: promptTokens + completionTokens,
+        }
+      }
       yield { type: 'done' }
     } catch (err) {
       if (err instanceof FirstTokenTimeoutError) {

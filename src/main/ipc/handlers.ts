@@ -9,10 +9,12 @@ import type { RequestPipelineService } from '../services/requests'
 import type { SearchService } from '../services/search'
 import type { SelectionContextService } from '../services/selection'
 import type { SettingsService } from '../services/settings'
+import type { ModelUsageService } from '../services/usage'
+import { createEmptyModelUsageStats } from '@core/routing/index'
 import { IpcRouter } from './router'
 
 /**
- * M0 + M1a + M1b 阶段全部 58 个 invoke 通道的业务路由装配（不直接依赖 Electron，便于纯 Node 集成测试）。
+ * M0 + M1a + M1b 阶段全部 60 个 invoke 通道的业务路由装配（不直接依赖 Electron，便于纯 Node 集成测试）。
  */
 
 export interface MainIpcDependencies {
@@ -23,6 +25,7 @@ export interface MainIpcDependencies {
   selectionService?: SelectionContextService
   requestPipeline?: RequestPipelineService
   searchService?: SearchService
+  usageService?: ModelUsageService
   onAccessibilityGranted?: () => void
   setResultPinned?: (pinned: boolean) => boolean
   openSettingsWindow: (section: SettingsSection) => void
@@ -40,7 +43,13 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
 
   router.register('settings:get', () => deps.settingsService.getSettingsView())
 
-  router.register('settings:update', (patch) => deps.settingsService.updateSettings(patch))
+  router.register('settings:update', (patch) => {
+    const updated = deps.settingsService.updateSettings(patch)
+    if (patch.profiles && deps.usageService) {
+      deps.usageService.pruneUnknownProfiles(new Set(updated.profiles.map((p) => p.id)))
+    }
+    return updated
+  })
 
   router.register('settings:open', (payload) => {
     deps.openSettingsWindow(payload?.section ?? 'general')
@@ -129,6 +138,21 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
       throw new GlossaeError('E_PROVIDER_BAD_REQUEST', '模型适配器尚未初始化')
     }
     return deps.providerPort.listModels(profile)
+  })
+
+  router.register('model:getUsage', () => {
+    return {
+      byProfile: deps.usageService ? deps.usageService.getAll() : {},
+    }
+  })
+
+  router.register('model:resetUsage', ({ profileId }) => {
+    const profile = deps.settingsService.getProfileById(profileId)
+    const currency = profile?.pricing?.currency ?? 'USD'
+    const stats = deps.usageService
+      ? deps.usageService.resetProfile(profileId, currency)
+      : createEmptyModelUsageStats(profileId, currency)
+    return { stats }
   })
 
   router.register('context:update', (payload) => {

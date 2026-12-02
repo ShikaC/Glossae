@@ -25,12 +25,17 @@ import {
 import { buildInterruptedAnswerPlaceholder, extractStreamingCoreMeaning } from '@core/answer/index'
 import { collectEnabledEvidenceCorpus, verifyEvidenceAgainstContext } from '@core/answer/evidence'
 import { buildSchemaFallbackAnswer, parseModelAnswerJson } from '@core/answer/parser'
-import { SELECTION_PREVIEW_MAX_LENGTH, sliceByCodePoints } from '@core/context/index'
+import {
+  estimateTokens,
+  SELECTION_PREVIEW_MAX_LENGTH,
+  sliceByCodePoints,
+} from '@core/context/index'
 import type { ProviderPort, WindowPort } from '@core/ports/index'
 import { isAbortError } from '../providers/http'
 import type { StructuredLogger } from './logger'
 import type { SelectionContextService } from './selection'
 import type { SettingsService } from './settings'
+import type { ModelUsageService } from './usage'
 
 /**
  * 主进程统一请求注册表与执行管线（单一权威）：
@@ -91,6 +96,7 @@ export interface RequestPipelineOptions {
   providerPort: ProviderPort
   windowPort: WindowPort
   callbacks: RequestPipelineCallbacks
+  usageService?: ModelUsageService
   logger?: StructuredLogger
   readyTimeoutMs?: number
 }
@@ -119,6 +125,7 @@ export class RequestPipelineService {
   private readonly providerPort: ProviderPort
   private readonly windowPort: WindowPort
   private readonly callbacks: RequestPipelineCallbacks
+  private readonly usageService?: ModelUsageService
   private readonly logger?: StructuredLogger
   private readonly readyTimeoutMs: number
   private conversation: ActiveConversationState | null = null
@@ -129,6 +136,7 @@ export class RequestPipelineService {
     this.providerPort = options.providerPort
     this.windowPort = options.windowPort
     this.callbacks = options.callbacks
+    this.usageService = options.usageService
     this.logger = options.logger
     this.readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS
   }
@@ -510,6 +518,14 @@ export class RequestPipelineService {
       degradedReasons: [],
     })
 
+    const usageAccumulator = {
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      sawProviderUsage: false,
+    }
+    let reasoningChars = ''
+
     try {
       const streamEnabled = settings.streamOutput ?? true
       record.status = 'streaming'
@@ -538,6 +554,7 @@ export class RequestPipelineService {
             })
           }
         } else if (delta.type === 'reasoning') {
+          reasoningChars += delta.text
           if (streamEnabled) {
             this.callbacks.sendAiDelta({
               requestId: record.requestId,
@@ -545,6 +562,20 @@ export class RequestPipelineService {
               text: delta.text,
             })
           }
+        } else if (delta.type === 'usage') {
+          usageAccumulator.sawProviderUsage = true
+          usageAccumulator.promptTokens = Math.max(
+            usageAccumulator.promptTokens,
+            delta.promptTokens,
+          )
+          usageAccumulator.completionTokens = Math.max(
+            usageAccumulator.completionTokens,
+            delta.completionTokens,
+          )
+          usageAccumulator.totalTokens = Math.max(
+            usageAccumulator.totalTokens,
+            delta.totalTokens ?? delta.promptTokens + delta.completionTokens,
+          )
         }
       }
 
@@ -552,16 +583,43 @@ export class RequestPipelineService {
         return
       }
 
+      // 若上游未上报 usage，使用本地字符估算兜底主请求的输入输出 Token
+      let estimatedUsage = !usageAccumulator.sawProviderUsage
+      if (!usageAccumulator.sawProviderUsage) {
+        const estimatedPrompt =
+          estimateTokens(prompt.system) +
+          prompt.messages.reduce((sum, msg) => sum + estimateTokens(msg.content), 0)
+        const estimatedCompletion = estimateTokens(record.rawStreamBuffer + reasoningChars)
+        usageAccumulator.promptTokens = estimatedPrompt
+        usageAccumulator.completionTokens = estimatedCompletion
+        usageAccumulator.totalTokens = estimatedPrompt + estimatedCompletion
+      }
+
       // 解析 JSON + 证据校验（schema 修复与证据修复的模型重试合计最多 1 次）
+      const repairUsage = {
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        estimated: false,
+      }
       const finalAnswer = await this.finalizeAndVerifyAnswer(
         record,
         snapshot,
         profile,
         abortController.signal,
+        repairUsage,
       )
       if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
         return
       }
+
+      const finalPromptTokens = usageAccumulator.promptTokens + repairUsage.promptTokens
+      const finalCompletionTokens = usageAccumulator.completionTokens + repairUsage.completionTokens
+      const finalTotalTokens = Math.max(
+        finalPromptTokens + finalCompletionTokens,
+        usageAccumulator.totalTokens + repairUsage.totalTokens,
+      )
+      estimatedUsage = estimatedUsage || repairUsage.estimated
 
       record.answer = finalAnswer
       record.status = 'done'
@@ -578,6 +636,15 @@ export class RequestPipelineService {
         : finalAnswer.coreMeaning
       conv.historyTurns.push({ role: 'assistant', content: assistantSummary })
 
+      this.usageService?.recordSuccess({
+        profileId: profile.id,
+        promptTokens: finalPromptTokens,
+        completionTokens: finalCompletionTokens,
+        totalTokens: finalTotalTokens,
+        estimated: estimatedUsage,
+        ...(profile.pricing ? { pricing: profile.pricing } : {}),
+      })
+
       this.logger?.info('requests', {
         requestId: record.requestId,
         baseRequestId: record.baseRequestId,
@@ -585,7 +652,7 @@ export class RequestPipelineService {
         model: profile.model,
         promptVersion: actionDef.promptVersion ?? undefined,
         durationMs: Date.now() - startedAt,
-        usage: { inputTokens: prompt.estimatedInputTokens },
+        usage: { inputTokens: finalPromptTokens, outputTokens: finalCompletionTokens },
       })
 
       this.callbacks.sendAiDone({ requestId: record.requestId, answer: finalAnswer })
@@ -608,6 +675,11 @@ export class RequestPipelineService {
       record.status = 'error'
       record.abortController = null
 
+      this.usageService?.recordFailure({
+        profileId: profile.id,
+        ...(profile.pricing ? { pricing: profile.pricing } : {}),
+      })
+
       this.logger?.error('requests', {
         requestId: record.requestId,
         baseRequestId: record.baseRequestId,
@@ -626,6 +698,12 @@ export class RequestPipelineService {
     snapshot: ContextSnapshot,
     profile: NonNullable<ReturnType<SettingsService['getActiveProfile']>>,
     signal: AbortSignal,
+    repairUsage: {
+      promptTokens: number
+      completionTokens: number
+      totalTokens: number
+      estimated: boolean
+    },
   ): Promise<AnswerPayload> {
     const fallbackTitle = this.getFallbackTitle(snapshot)
     let modelRetryUsed = false
@@ -660,6 +738,7 @@ export class RequestPipelineService {
           jsonMode: profile.jsonMode,
         },
         signal,
+        repairUsage,
       )
       parsed = parseModelAnswerJson(repairedRaw, record.actionId, fallbackTitle)
       if (!parsed.ok) {
@@ -712,6 +791,7 @@ export class RequestPipelineService {
           jsonMode: profile.jsonMode,
         },
         signal,
+        repairUsage,
       )
       const repairedParsed = parseModelAnswerJson(repairedRaw, record.actionId, fallbackTitle)
       if (repairedParsed.ok) {
@@ -734,17 +814,51 @@ export class RequestPipelineService {
   private async collectStreamText(
     req: Parameters<ProviderPort['stream']>[0],
     signal: AbortSignal,
+    usageTarget?: {
+      promptTokens: number
+      completionTokens: number
+      totalTokens: number
+      estimated: boolean
+    },
   ): Promise<string> {
     let out = ''
+    let sawUsage = false
+    let promptTok = 0
+    let completionTok = 0
+    let totalTok = 0
     try {
       for await (const delta of this.providerPort.stream(req, signal)) {
         if (signal.aborted) break
         if (delta.type === 'text') {
           out += delta.text
+        } else if (delta.type === 'usage') {
+          sawUsage = true
+          promptTok = Math.max(promptTok, delta.promptTokens)
+          completionTok = Math.max(completionTok, delta.completionTokens)
+          totalTok = Math.max(
+            totalTok,
+            delta.totalTokens ?? delta.promptTokens + delta.completionTokens,
+          )
         }
       }
     } catch {
       // 模型修复重试异常时退回上一次降级处理，不覆盖主流程错误
+    }
+    if (usageTarget) {
+      if (sawUsage) {
+        usageTarget.promptTokens += promptTok
+        usageTarget.completionTokens += completionTok
+        usageTarget.totalTokens += totalTok
+      } else if (out.length > 0) {
+        const estPrompt =
+          estimateTokens(req.system) +
+          req.messages.reduce((sum, msg) => sum + estimateTokens(msg.content), 0)
+        const estCompletion = estimateTokens(out)
+        usageTarget.promptTokens += estPrompt
+        usageTarget.completionTokens += estCompletion
+        usageTarget.totalTokens += estPrompt + estCompletion
+        usageTarget.estimated = true
+      }
     }
     return out
   }

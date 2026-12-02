@@ -28,6 +28,12 @@ export interface OpenAiProviderConfig {
   httpOptions?: ProviderHttpOptions
 }
 
+interface OpenAiUsage {
+  prompt_tokens?: number
+  completion_tokens?: number
+  total_tokens?: number
+}
+
 interface OpenAiChatChunk {
   choices?: Array<{
     delta?: {
@@ -37,6 +43,7 @@ interface OpenAiChatChunk {
     }
     finish_reason?: string | null
   }>
+  usage?: OpenAiUsage | null
 }
 
 function buildOpenAiMessages(request: ProviderRequest): Array<Record<string, unknown>> {
@@ -71,6 +78,29 @@ function isResponseFormatRejected(status: number, bodyText: string): boolean {
   )
 }
 
+function isStreamOptionsRejected(status: number, bodyText: string): boolean {
+  if (status !== 400) return false
+  const lower = bodyText.toLowerCase()
+  return lower.includes('stream_options') || lower.includes('include_usage')
+}
+
+function extractOpenAiUsageDelta(usage?: OpenAiUsage | null): ProviderDelta | null {
+  if (!usage) return null
+  const promptTokens = typeof usage.prompt_tokens === 'number' ? usage.prompt_tokens : 0
+  const completionTokens = typeof usage.completion_tokens === 'number' ? usage.completion_tokens : 0
+  const totalTokens =
+    typeof usage.total_tokens === 'number' ? usage.total_tokens : promptTokens + completionTokens
+  if (promptTokens <= 0 && completionTokens <= 0 && totalTokens <= 0) {
+    return null
+  }
+  return {
+    type: 'usage',
+    promptTokens,
+    completionTokens,
+    totalTokens,
+  }
+}
+
 export class OpenAiCompatibleProvider implements ProviderPort {
   private readonly getApiKey: (profileId: string) => string | null
   private readonly httpOptions?: ProviderHttpOptions
@@ -89,6 +119,8 @@ export class OpenAiCompatibleProvider implements ProviderPort {
     const useStream = request.stream ?? true
     let useJsonMode = request.jsonMode
     let retriedWithoutJsonMode = false
+    let useStreamOptions = useStream
+    let retriedWithoutStreamOptions = false
 
     while (true) {
       const body: Record<string, unknown> = {
@@ -97,6 +129,9 @@ export class OpenAiCompatibleProvider implements ProviderPort {
         temperature: request.temperature,
         max_tokens: request.maxOutputTokens,
         messages: buildOpenAiMessages(request),
+      }
+      if (useStreamOptions) {
+        body.stream_options = { include_usage: true }
       }
       if (useJsonMode) {
         body.response_format = { type: 'json_object' }
@@ -131,6 +166,17 @@ export class OpenAiCompatibleProvider implements ProviderPort {
           continue
         }
 
+        // 部分第三方 OpenAI 兼容网关不支持 stream_options，收到 400 时自动关闭重试一次
+        if (
+          useStreamOptions &&
+          !retriedWithoutStreamOptions &&
+          isStreamOptionsRejected(response.status, errText)
+        ) {
+          useStreamOptions = false
+          retriedWithoutStreamOptions = true
+          continue
+        }
+
         throw mapHttpStatusToGlossaeError(response.status, errText)
       }
 
@@ -144,6 +190,7 @@ export class OpenAiCompatibleProvider implements ProviderPort {
                 reasoning?: string | null
               }
             }>
+            usage?: OpenAiUsage | null
           }
           const msg = json.choices?.[0]?.message
           const reasoning = msg?.reasoning_content ?? msg?.reasoning
@@ -152,6 +199,10 @@ export class OpenAiCompatibleProvider implements ProviderPort {
           }
           if (typeof msg?.content === 'string' && msg.content.length > 0) {
             yield { type: 'text', text: msg.content }
+          }
+          const usageDelta = extractOpenAiUsageDelta(json.usage)
+          if (usageDelta) {
+            yield usageDelta
           }
           yield { type: 'done' }
           return
@@ -179,6 +230,10 @@ export class OpenAiCompatibleProvider implements ProviderPort {
             chunk = JSON.parse(sse.data) as OpenAiChatChunk
           } catch {
             continue
+          }
+          const usageDelta = extractOpenAiUsageDelta(chunk.usage)
+          if (usageDelta) {
+            yield usageDelta
           }
           const delta = chunk.choices?.[0]?.delta
           if (!delta) continue

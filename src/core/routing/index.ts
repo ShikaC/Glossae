@@ -1,4 +1,19 @@
 import { createAppError, type AppError } from '../errors'
+import type { ModelPricing } from './usage'
+
+export {
+  applyUsageFailure,
+  applyUsageSuccess,
+  calculateRequestCost,
+  createEmptyModelUsageStats,
+  formatTokenCount,
+  formatUsageCost,
+  type ModelPricing,
+  type ModelUsageStats,
+  type PricingCurrency,
+  type UsageFailureInput,
+  type UsageSuccessInput,
+} from './usage'
 
 /**
  * 模型档案默认值、校验规则与长文/图片分流策略。
@@ -18,6 +33,7 @@ export interface ModelProfileInput {
   vision: boolean
   temperature: number
   jsonMode: boolean
+  pricing?: ModelPricing
 }
 
 export interface ModelProfile extends ModelProfileInput {
@@ -86,6 +102,18 @@ export function validateModelProfileInput(profile: ModelProfileInput): AppError 
 
   if (!Number.isFinite(profile.temperature) || profile.temperature < 0 || profile.temperature > 2) {
     return createAppError('E_MODEL_PROFILE_INVALID', '采样温度必须在 0 到 2 之间')
+  }
+
+  if (profile.pricing) {
+    const { inputPerMillion, outputPerMillion } = profile.pricing
+    if (
+      !Number.isFinite(inputPerMillion) ||
+      inputPerMillion < 0 ||
+      !Number.isFinite(outputPerMillion) ||
+      outputPerMillion < 0
+    ) {
+      return createAppError('E_MODEL_PROFILE_INVALID', '模型单价必须为不小于 0 的有效数字')
+    }
   }
 
   return null

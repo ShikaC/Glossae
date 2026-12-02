@@ -22,6 +22,7 @@ import type {
   KnowledgeOpenState,
   KnowledgeStatus,
   ModelActionId,
+  ModelUsageStats,
   PermissionStatus,
   ProviderTestResult,
   ResultOpenPayload,
@@ -470,6 +471,8 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
   'settings:update': settingsPatchSchema,
   'model:test': z.object({ profileId: nonEmptyString }).strict(),
   'model:list': z.object({ profileId: nonEmptyString }).strict(),
+  'model:getUsage': voidPayloadSchema,
+  'model:resetUsage': z.object({ profileId: nonEmptyString }).strict(),
   'draft:list': z.object({ status: draftStatusSchema.optional() }).strict().optional(),
   'draft:get': z.object({ draftId: nonEmptyString }).strict(),
   'draft:update': z.object({ draftId: nonEmptyString, patch: draftPatchSchema }).strict(),
@@ -599,6 +602,8 @@ export interface IpcInvokeMap {
   'settings:update': { req: SettingsPatch; res: AppSettingsView }
   'model:test': { req: { profileId: string }; res: ProviderTestResult }
   'model:list': { req: { profileId: string }; res: string[] }
+  'model:getUsage': { req: undefined; res: { byProfile: Record<string, ModelUsageStats> } }
+  'model:resetUsage': { req: { profileId: string }; res: { stats: ModelUsageStats } }
   'draft:list': { req: { status?: DraftStatus } | undefined; res: DraftEntryView[] }
   'draft:get': { req: { draftId: string }; res: DraftEntryView }
   'draft:update': { req: { draftId: string; patch: DraftPatch }; res: DraftEntryView }

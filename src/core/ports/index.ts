@@ -70,7 +70,10 @@ export interface ProviderTestResult {
 }
 
 export type ProviderDelta =
-  { type: 'text'; text: string } | { type: 'reasoning'; text: string } | { type: 'done' }
+  | { type: 'text'; text: string }
+  | { type: 'reasoning'; text: string }
+  | { type: 'usage'; promptTokens: number; completionTokens: number; totalTokens?: number }
+  | { type: 'done' }
 
 export interface ProviderPort {
   stream(request: ProviderRequest, signal: AbortSignal): AsyncIterable<ProviderDelta>

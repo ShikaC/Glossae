@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { buildActionPrompt, normalizeConversationHistory } from '@core/actions/prompts'
+import { extractStreamingAnswerPreview } from '@core/answer/index'
 import { verifyEvidenceAgainstContext } from '@core/answer/evidence'
 import { buildSchemaFallbackAnswer, parseModelAnswerJson } from '@core/answer/parser'
 import type { ContextSnapshot } from '@core/context/index'
@@ -7,6 +8,13 @@ import {
   computeFloatingWindowPosition,
   resolveSelectionBoundsFromPoints,
 } from '@core/context/placement'
+import {
+  applyUsageFailure,
+  applyUsageSuccess,
+  calculateRequestCost,
+  formatTokenCount,
+  formatUsageCost,
+} from '@core/routing/index'
 
 describe('M1a: JSON 解析、本地修复与降级', () => {
   it('直接解析标准 AnswerPayload JSON', () => {
@@ -212,5 +220,66 @@ describe('M1a: 提示词构造与悬浮窗口多边缘定位', () => {
       fallbackCursor: { x: 720, y: 450 },
     })
     expect(fallback).toEqual({ x: 720, y: 450, width: 12, height: 18 })
+  })
+
+  it('流式全字段增量解析实时提取 coreMeaning、keyPoints 与 evidenceSpan，并在纯文本时安全回退', () => {
+    const step1 = extractStreamingAnswerPreview('{"coreMeaning":"核心含义正在')
+    expect(step1.coreMeaning).toBe('核心含义正在')
+    expect(step1.coreMeaningDone).toBe(false)
+    expect(step1.keyPoints).toEqual([])
+
+    const step2 = extractStreamingAnswerPreview(
+      '{"coreMeaning":"核心含义完成","keyPoints":["第一条补充","第二条正在生',
+    )
+    expect(step2.coreMeaning).toBe('核心含义完成')
+    expect(step2.coreMeaningDone).toBe(true)
+    expect(step2.keyPoints).toEqual(['第一条补充', '第二条正在生'])
+    expect(step2.keyPointsDone).toBe(false)
+
+    const step3 = extractStreamingAnswerPreview(
+      '{"coreMeaning":"核心含义完成","keyPoints":["第一条补充","第二条完成"],"evidenceSpan":"原文片段正',
+    )
+    expect(step3.keyPointsDone).toBe(true)
+    expect(step3.evidenceSpan).toBe('原文片段正')
+    expect(step3.evidenceSpanDone).toBe(false)
+
+    const plainFallback = extractStreamingAnswerPreview(
+      '这是一段模型直接返回的纯文本解释内容，没有按 JSON 开头。',
+    )
+    expect(plainFallback.coreMeaning).toContain('纯文本解释内容')
+  })
+
+  it('模型使用量统计准确累计请求次数、Token 与按单价估算的费用', () => {
+    const pricing = { inputPerMillion: 2, outputPerMillion: 8, currency: 'CNY' as const }
+    const cost = calculateRequestCost(500_000, 250_000, pricing)
+    expect(cost.hasCostData).toBe(true)
+    expect(cost.currency).toBe('CNY')
+    expect(cost.cost).toBe(3)
+
+    const after1 = applyUsageSuccess(undefined, 'p1', {
+      promptTokens: 1200,
+      completionTokens: 300,
+      estimated: false,
+      pricing,
+      timestamp: '2026-12-02T15:00:00.000Z',
+    })
+    expect(after1.totalRequests).toBe(1)
+    expect(after1.successRequests).toBe(1)
+    expect(after1.totalTokens).toBe(1500)
+    expect(after1.hasCostData).toBe(true)
+    expect(after1.estimatedCost).toBeCloseTo(0.0048, 6)
+
+    const after2 = applyUsageFailure(after1, 'p1', {
+      pricing,
+      timestamp: '2026-12-02T15:05:00.000Z',
+    })
+    expect(after2.totalRequests).toBe(2)
+    expect(after2.successRequests).toBe(1)
+    expect(after2.failedRequests).toBe(1)
+    expect(after2.totalTokens).toBe(1500)
+
+    expect(formatTokenCount(12_500)).toBe('12.5K')
+    expect(formatUsageCost(0.0048, 'CNY')).toBe('¥0.0048')
+    expect(formatUsageCost(1.25, 'USD')).toBe('$1.25')
   })
 })

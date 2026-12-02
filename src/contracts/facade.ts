@@ -9,7 +9,7 @@ export {
   isModelActionId,
   MODEL_ACTION_IDS,
 } from '../core/actions/index'
-export { extractStreamingCoreMeaning } from '../core/answer/index'
+export { extractStreamingAnswerPreview, extractStreamingCoreMeaning } from '../core/answer/index'
 export {
   codePointLength,
   DEFAULT_CONTEXT_BUDGET_TOKENS,
@@ -32,6 +32,10 @@ export {
   validateDraftReview,
 } from '../core/review/index'
 export {
+  calculateRequestCost,
+  createEmptyModelUsageStats,
+  formatTokenCount,
+  formatUsageCost,
   MIN_AVAILABLE_CONTEXT_WINDOW,
   MODEL_PROFILE_DEFAULTS,
   validateModelProfileInput,

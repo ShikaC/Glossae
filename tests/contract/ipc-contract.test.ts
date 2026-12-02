@@ -18,7 +18,7 @@ import { settingsPatchSchema } from '@contracts/settings'
 import { IpcRouter } from '@main/ipc/router'
 
 describe('IPC 通道注册表与发送方白名单契约', () => {
-  it('全部 58 个 invoke 通道与 21 个 send 通道均拥有唯一 schema', () => {
+  it('全部 60 个 invoke 通道与 21 个 send 通道均拥有唯一 schema', () => {
     expect(Object.keys(IPC_INVOKE_REQUEST_SCHEMAS).sort()).toEqual([...INVOKE_CHANNELS].sort())
     expect(Object.keys(IPC_SEND_PAYLOAD_SCHEMAS).sort()).toEqual([...SEND_CHANNELS].sort())
   })

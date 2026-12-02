@@ -15,6 +15,7 @@ import { RequestPipelineService } from './services/requests'
 import { SearchService } from './services/search'
 import { SelectionContextService } from './services/selection'
 import { SettingsService } from './services/settings'
+import { ModelUsageService } from './services/usage'
 import { resolvePreloadPath, resolveRendererHtmlPath, WindowManager } from './windows/manager'
 import { SearchViewController } from './windows/search-view'
 
@@ -270,11 +271,17 @@ function bootstrapMainProcess(): void {
   })
   searchServiceRef = searchService
 
+  const usageService = new ModelUsageService({
+    userDataDir,
+    logger,
+  })
+
   const requestPipeline = new RequestPipelineService({
     settingsService,
     selectionService,
     providerPort,
     windowPort,
+    usageService,
     logger,
     callbacks: {
       openResultPanel: (payload, anchorBounds) => {
@@ -333,6 +340,7 @@ function bootstrapMainProcess(): void {
     selectionService,
     requestPipeline,
     searchService,
+    usageService,
     onAccessibilityGranted: () => {
       selectionAdapter?.ensureStarted()
     },

@@ -18,6 +18,7 @@ export type {
   FollowUpRequest,
   RequestKind,
   ResultOpenPayload,
+  StreamingAnswerPreview,
 } from '../core/answer/index'
 export type {
   CaptureCompletion,
@@ -72,10 +73,13 @@ export type {
   SinkTargetStatus,
 } from '../core/review/index'
 export type {
+  ModelPricing,
   ModelProfile,
   ModelProfileInput,
   ModelProfileView,
   ModelProtocol,
+  ModelUsageStats,
+  PricingCurrency,
   TextRouteDecision,
   TextRouteStrategy,
 } from '../core/routing/index'

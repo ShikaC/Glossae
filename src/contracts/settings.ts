@@ -4,9 +4,11 @@ import { DEFAULT_DRAFT_RETENTION_DAYS } from '../core/review/index'
 import {
   MIN_AVAILABLE_CONTEXT_WINDOW,
   MODEL_PROFILE_DEFAULTS,
+  type ModelPricing,
   type ModelProfile,
   type ModelProfileInput,
   type ModelProfileView,
+  type ModelUsageStats,
 } from '../core/routing/index'
 import {
   createDefaultSearchEngines,
@@ -61,6 +63,27 @@ const httpOrHttpsUrlSchema = z
     { message: '只允许 http 或 https 地址' },
   )
 
+export const modelPricingSchema: z.ZodType<ModelPricing> = z.object({
+  inputPerMillion: z.number().min(0),
+  outputPerMillion: z.number().min(0),
+  currency: z.enum(['USD', 'CNY']),
+})
+
+export const modelUsageStatsSchema: z.ZodType<ModelUsageStats> = z.object({
+  profileId: z.string().trim().min(1),
+  totalRequests: z.number().int().nonnegative(),
+  successRequests: z.number().int().nonnegative(),
+  failedRequests: z.number().int().nonnegative(),
+  promptTokens: z.number().int().nonnegative(),
+  completionTokens: z.number().int().nonnegative(),
+  totalTokens: z.number().int().nonnegative(),
+  estimatedCost: z.number().min(0),
+  currency: z.enum(['USD', 'CNY']),
+  hasCostData: z.boolean(),
+  hasEstimatedTokens: z.boolean(),
+  lastUsedAt: z.string().nullable(),
+})
+
 export const modelProfileInputSchema: z.ZodType<ModelProfileInput> = z
   .object({
     id: z.string().trim().min(1),
@@ -73,6 +96,7 @@ export const modelProfileInputSchema: z.ZodType<ModelProfileInput> = z
     vision: z.boolean().default(MODEL_PROFILE_DEFAULTS.vision),
     temperature: z.number().min(0).max(2).default(MODEL_PROFILE_DEFAULTS.temperature),
     jsonMode: z.boolean().default(MODEL_PROFILE_DEFAULTS.jsonMode),
+    pricing: modelPricingSchema.optional(),
   })
   .superRefine((profile, ctx) => {
     if (
@@ -100,6 +124,7 @@ export const modelProfileSchema: z.ZodType<ModelProfile> = z
     vision: z.boolean(),
     temperature: z.number().min(0).max(2),
     jsonMode: z.boolean(),
+    pricing: modelPricingSchema.optional(),
   })
   .superRefine((profile, ctx) => {
     if (
@@ -125,6 +150,7 @@ export const modelProfileViewSchema: z.ZodType<ModelProfileView> = z.object({
   vision: z.boolean(),
   temperature: z.number().min(0).max(2),
   jsonMode: z.boolean(),
+  pricing: modelPricingSchema.optional(),
   apiKeyLastFour: z.string().nullable(),
 })
 
