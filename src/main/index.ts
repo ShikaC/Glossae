@@ -45,9 +45,9 @@ if (!hasSingleInstanceLock) {
   })
 
   app.whenReady().then(() => {
-    // 必须在 whenReady() 之后再切换 accessory 策略与隐藏 Dock，
-    // 否则过早调用会干扰 macOS finishLaunching 信号并导致 Dock 图标停留在 Foreground 状态持续跳动
-    if (process.platform === 'darwin') {
+    // 打包后的正式 .app 已在 Info.plist 声明 LSUIElement: true，静默驻留菜单栏；
+    // 未打包开发态使用默认 Electron.app（无 LSUIElement），保持 regular 策略让启动完成一次即静止常驻，避免与系统 Dock 冲突导致图标反复跳动
+    if (process.platform === 'darwin' && app.isPackaged) {
       app.setActivationPolicy('accessory')
       app.dock?.hide()
     }
