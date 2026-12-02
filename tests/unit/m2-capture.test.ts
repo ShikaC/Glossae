@@ -1,0 +1,115 @@
+import { describe, expect, it } from 'vitest'
+import {
+  buildFullscreenDisplayRect,
+  buildSingleDisplayRectFromDip,
+  computeCompositeCanvasLayout,
+  splitSelectionAcrossDisplays,
+  type DisplayGeometry,
+} from '@core/capture/index'
+
+describe('M2 core/capture 多显示器物理坐标与画布拼接布局', () => {
+  const displays: DisplayGeometry[] = [
+    {
+      displayId: 1,
+      bounds: { x: 0, y: 0, width: 2880, height: 1800 },
+      workArea: { x: 0, y: 50, width: 2880, height: 1750 },
+      scaleFactor: 2,
+      isPrimary: true,
+    },
+    {
+      displayId: 2,
+      bounds: { x: -1920, y: 0, width: 1920, height: 1080 },
+      workArea: { x: -1920, y: 0, width: 1920, height: 1040 },
+      scaleFactor: 1,
+      isPrimary: false,
+    },
+  ]
+
+  it('跨主副屏（含负坐标副屏）框选正确拆分为各显示器相对物理矩形', () => {
+    const rects = splitSelectionAcrossDisplays(
+      { x: -400, y: 200, width: 900, height: 400 },
+      displays,
+    )
+    expect(rects).toHaveLength(2)
+
+    const leftPart = rects.find((r) => r.displayId === 2)
+    const rightPart = rects.find((r) => r.displayId === 1)
+    expect(leftPart).toEqual({
+      displayId: 2,
+      scaleFactor: 1,
+      rect: { x: 1520, y: 200, width: 400, height: 400 },
+    })
+    expect(rightPart).toEqual({
+      displayId: 1,
+      scaleFactor: 2,
+      rect: { x: 0, y: 200, width: 500, height: 400 },
+    })
+  })
+
+  it('buildFullscreenDisplayRect 输出整块显示器的物理像素裁剪矩形', () => {
+    const full = buildFullscreenDisplayRect(displays[0]!)
+    expect(full).toEqual({
+      displayId: 1,
+      scaleFactor: 2,
+      rect: { x: 0, y: 0, width: 2880, height: 1800 },
+    })
+  })
+
+  it('buildSingleDisplayRectFromDip 将 Retina DIP 选区精确换算并边界裁剪为物理像素', () => {
+    const rect = buildSingleDisplayRectFromDip(
+      { x: 100, y: 150, width: 320, height: 200 },
+      displays[0]!,
+    )
+    expect(rect).toEqual({
+      displayId: 1,
+      scaleFactor: 2,
+      rect: { x: 200, y: 300, width: 640, height: 400 },
+    })
+
+    // 超出显示器右/下边界时自动截断至物理边界内
+    const clipped = buildSingleDisplayRectFromDip(
+      { x: 1400, y: 850, width: 200, height: 200 },
+      displays[0]!,
+    )
+    expect(clipped).toEqual({
+      displayId: 1,
+      scaleFactor: 2,
+      rect: { x: 2800, y: 1700, width: 80, height: 100 },
+    })
+
+    expect(
+      buildSingleDisplayRectFromDip({ x: 10, y: 10, width: 0, height: 20 }, displays[0]!),
+    ).toBeNull()
+  })
+
+  it('computeCompositeCanvasLayout 正确计算跨双屏（含负坐标）的拼接总画布与贴图偏移', () => {
+    const rects = splitSelectionAcrossDisplays(
+      { x: -400, y: 200, width: 900, height: 400 },
+      displays,
+    )
+    const layout = computeCompositeCanvasLayout(rects, displays)
+    expect(layout).not.toBeNull()
+    expect(layout?.width).toBe(900)
+    expect(layout?.height).toBe(400)
+    expect(layout?.placements).toEqual(
+      expect.arrayContaining([
+        {
+          displayId: 2,
+          sourceRect: { x: 1520, y: 200, width: 400, height: 400 },
+          destX: 0,
+          destY: 0,
+          width: 400,
+          height: 400,
+        },
+        {
+          displayId: 1,
+          sourceRect: { x: 0, y: 200, width: 500, height: 400 },
+          destX: 400,
+          destY: 0,
+          width: 500,
+          height: 400,
+        },
+      ]),
+    )
+  })
+})
