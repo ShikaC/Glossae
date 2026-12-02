@@ -1200,6 +1200,7 @@ core     → 无 Electron、无 Node 内置模块、无网络、无第三方运�
 | `search:extracted` | main → renderer | `{ title, url, text?, error?: AppError }` |
 | `search:explainPage` | renderer → main | 无 |
 | `search:close` | renderer → main | 无 |
+| `search:setPinned` | search → main | `{ pinned: boolean }`；响应 `{ pinned: boolean }` |
 | `search:test` | renderer → main | `{ template }`；响应 `{ ok, resolvedUrl?, error?: AppError }` |
 | `clipboard:writeText` | renderer → main | `{ text }` |
 | `ai:started` | main → renderer | `AiStartedPayload` |
@@ -1311,7 +1312,7 @@ core     → 无 Electron、无 Node 内置模块、无网络、无第三方运�
 |---|---|---|
 | toolbar | `app:getRuntimeConfig`、`context:update`、`toolbar:run`、`toolbar:dismiss`、`search:open`、`search:show`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`selection:changed`、`context:changed`、`toolbar:hide` |
 | result | `app:getRuntimeConfig`、`result:ready`、`result:close`、`result:retry`、`result:followUp`、`result:copy`、`result:revealSource`、`result:setPinned`、`draft:createRevision`、`draft:open`、`knowledge:open`、`knowledge:retrySink`、`knowledge:stopRetry`、`knowledge:getSinkStatus`、`ai:cancel`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`result:open`、`ai:started`、`ai:delta`、`ai:done`、`ai:error`、`draft:create`、`knowledge:sinkStatus` |
-| search | `app:getRuntimeConfig`、`search:open`、`search:update`、`search:navigate`、`search:openExternal`、`search:extract`、`search:explainPage`、`search:close`、`knowledge:open`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`search:state`、`search:extracted` |
+| search | `app:getRuntimeConfig`、`search:open`、`search:update`、`search:navigate`、`search:openExternal`、`search:extract`、`search:explainPage`、`search:close`、`search:setPinned`、`knowledge:open`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`search:state`、`search:extracted` |
 | settings | `settings:get`、`settings:update`、`model:test`、`model:list`、`permission:status`、`permission:request`、`dialog:pickDirectory`、`search:test`、`search:clearData`、`knowledge:rebuild`、`system:openPath`、`shell:openExternal`、`clipboard:writeText` | `settings:navigate` |
 | knowledge | `app:getRuntimeConfig`、`knowledge:search`、`knowledge:list`、`knowledge:getEntry`、`knowledge:approve`、`knowledge:reject`、`knowledge:retrySink`、`knowledge:stopRetry`、`knowledge:getSinkStatus`、`knowledge:rebuild`、`draft:list`、`draft:get`、`draft:createFromEntry`、`draft:purge`、`draft:open`、`settings:open` | `app:runtimeConfigChanged`、`knowledge:init`、`knowledge:sinkStatus`、`knowledge:indexStatus` |
 | review | `app:getRuntimeConfig`、`draft:get`、`draft:update`、`draft:reject`、`knowledge:getEntry`、`knowledge:approve`、`knowledge:reject`、`knowledge:retrySink`、`knowledge:stopRetry`、`knowledge:getSinkStatus`、`settings:open` | `app:runtimeConfigChanged`、`draft:init`、`knowledge:sinkStatus` |
