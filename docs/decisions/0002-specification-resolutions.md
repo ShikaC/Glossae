@@ -31,6 +31,7 @@
 19. 实现前第四轮审计收口：`settings` 发送方白名单补齐 `clipboard:writeText` 以支持设置页“复制模板”；`ContextBuilding` 或 `Requesting` 阶段尚无文本时取消所下发的 `interrupted = true` 占位 `AnswerPayload` 使用选区/页面标题、动作默认 `kind`、空 `coreMeaning` 与 `confidence = 'low'`，且 `coreMeaning` 为空时禁用“更新术语”；链接抓取文档模式（`origin = 'link'`）跳过 L2 条带采集以保持准备态唯一；仓库从首个提交起按公开开源项目维护。
 20. 悬浮工具栏触发增强：`AppSettings` 新增 `selectionTriggerMode`（`'both' | 'hotkey' | 'auto'`，默认 `'both'`）与 `shortcuts.triggerToolbar`（默认 `'CommandOrControl+Shift+E'`），支持自动划词与快捷键主动呼出并存；快捷键呼出优先读取当前选区，读取为空时尝试模拟复制并恢复原剪贴板，既有设置文件通过幂等迁移无损补齐默认值。
 21. 结果面板交互与流式配置收口（M1a 实机验收）：结果面板默认使用普通窗口层级（切至其他应用时自然退至后台保留会话），标题栏提供一键置顶切换（`result:setPinned`）；去掉“追问”折叠按钮，直接在底部常驻聊天输入框（首次出现仍以 `showInactive()` 保持原应用焦点，点击输入框后再聚焦）；新增 `AppSettings.streamOutput`（默认 `true`），允许用户在设置页切换流式输出或整段完成后展示，并将 JSON 契约中的 `coreMeaning` 置为首个字段加速首字上屏；结果面板操作精简为保留“定位原文”（支持 `result:revealSource { mode: 'activate', locateInPage: true }`，切回来源窗口并触发 `Cmd/Ctrl+F` 粘贴证据跳转）及流式中的“取消”/可重试时的“重试”，界面移除冗余的“复制”与“回到原文”按钮；macOS 入口提前隐藏 Dock 并配置 `LSUIElement: true` 实现纯状态栏静默驻留；所有透明浮层移除外投影以消除多余视觉干扰。
+22. 知识库设置界面去代码化与 Obsidian 导出定位：设置页“知识库”默认面向普通阅读用户展示已收录词条、待审核词条与待审核保留时长，将存储路径、子目录与 Markdown 格式示例折叠至“高级导出与存储选项”；M4 知识库阶段默认在应用内查看、审核与检索词条，并在知识库页面提供按需“导出到 Obsidian”及可选的“收录时自动同步到 Obsidian”。
 
 ## 结果
 
