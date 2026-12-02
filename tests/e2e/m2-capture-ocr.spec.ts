@@ -154,13 +154,18 @@ test('M2 截图覆盖层 -> OCR 编辑确认 -> 双通道解释与 415 自动降
     await ocrBox.fill('Edited OCR Concept')
     await capturePage.getByRole('button', { name: /确认并解释|Confirm & Explain/ }).click()
 
-    // 5. 结果面板展示结构化回答与可折叠“查看 OCR 文本”（AC-04 / AC-67）
+    // 5. 结果面板展示原图预览（含复制/保存按钮）、结构化回答与可折叠“查看 OCR 文本”（AC-04 / AC-67）
     const resultPage = await waitForSurfacePage(electronApp, 'surface=result')
     await expect(
       resultPage.getByText('这是用户编辑确认 OCR 文本后经文字通道生成的结构化解释。'),
     ).toBeVisible({
       timeout: 15000,
     })
+    await expect(resultPage.getByAltText(/截图原图|Captured image/)).toBeVisible()
+    await expect(resultPage.getByRole('button', { name: /复制图片|Copy Image/ })).toBeVisible()
+    await expect(resultPage.getByRole('button', { name: /保存图片|Save Image/ })).toBeVisible()
+    await resultPage.getByRole('button', { name: /复制图片|Copy Image/ }).click()
+    await expect(resultPage.getByText(/已复制原图|Original image copied/)).toBeVisible()
     await resultPage.getByText(/查看 OCR 文本|View OCR Text/).click()
     await expect(resultPage.locator('pre').filter({ hasText: 'Edited OCR Concept' })).toBeVisible()
 

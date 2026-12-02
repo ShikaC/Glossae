@@ -1,5 +1,7 @@
-import { clipboard, dialog, ipcMain, shell } from 'electron'
+import path from 'node:path'
+import { app, clipboard, dialog, ipcMain, shell } from 'electron'
 import { INVOKE_CHANNELS } from '@contracts/channels'
+import { saveImageDataUrlToFile } from '../platform/capture'
 import type { StructuredLogger } from '../services/logger'
 import type { WindowManager } from '../windows/manager'
 import type { IpcRouter } from './router'
@@ -46,6 +48,23 @@ export function createElectronIpcPlatformHelpers(windowManager: Pick<WindowManag
           })
       if (result.canceled || result.filePaths.length === 0) return null
       return result.filePaths[0] ?? null
+    },
+    saveCaptureImage: async (dataUrl: string): Promise<{ saved: boolean; filePath?: string }> => {
+      const parent = windowManager.getWindow('result')
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+      const defaultPath = path.join(app.getPath('desktop'), `glossae-capture-${stamp}.png`)
+      const dialogOpts: Electron.SaveDialogOptions = {
+        defaultPath,
+        filters: [{ name: 'PNG Image', extensions: ['png'] }],
+      }
+      const result = parent
+        ? await dialog.showSaveDialog(parent, dialogOpts)
+        : await dialog.showSaveDialog(dialogOpts)
+      if (result.canceled || !result.filePath) {
+        return { saved: false }
+      }
+      saveImageDataUrlToFile(dataUrl, result.filePath)
+      return { saved: true, filePath: result.filePath }
     },
   }
 }

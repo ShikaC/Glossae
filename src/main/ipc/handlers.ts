@@ -213,6 +213,21 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
     return null
   })
 
+  router.register('result:copyImage', ({ requestId }) => {
+    if (!deps.requestPipeline) {
+      throw new GlossaeError('E_REQUEST_STATE', '请求管线尚未初始化')
+    }
+    deps.requestPipeline.copyCaptureImage(requestId)
+    return null
+  })
+
+  router.register('result:saveImage', async ({ requestId }) => {
+    if (!deps.requestPipeline) {
+      throw new GlossaeError('E_REQUEST_STATE', '请求管线尚未初始化')
+    }
+    return deps.requestPipeline.saveCaptureImage(requestId)
+  })
+
   router.register('result:revealSource', async (payload) => {
     if (!deps.requestPipeline) {
       throw new GlossaeError('E_REQUEST_STATE', '请求管线尚未初始化')

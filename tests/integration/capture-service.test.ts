@@ -174,6 +174,7 @@ function createM2Harness(options: {
 
   const openedSettings: SettingsSection[] = []
   const copiedImages: string[] = []
+  const savedImages: string[] = []
   const copiedTexts: string[] = []
   const overlayEvents: {
     activeDisplayId: number | null
@@ -268,6 +269,11 @@ function createM2Harness(options: {
       sendAiError: (payload) => pipelineEvents.errors.push(payload),
       writeClipboardText: (text) => copiedTexts.push(text),
       openExternalUrl: async () => undefined,
+      writeImageDataUrl: (url) => copiedImages.push(url),
+      saveImageDataUrl: async (url) => {
+        savedImages.push(url)
+        return { saved: true, filePath: '/tmp/glossae-capture-test.png' }
+      },
       onReleaseCaptureSession: (sessionId) => captureServiceRef?.releaseSession(sessionId),
       resolveOcrForVisionFallback: async (sessionId) =>
         (await captureServiceRef?.resolveOcrForVisionFallback(sessionId)) ?? null,
@@ -318,6 +324,7 @@ function createM2Harness(options: {
     router,
     openedSettings,
     copiedImages,
+    savedImages,
     copiedTexts,
     overlayEvents,
     pipelineEvents,
@@ -726,8 +733,32 @@ describe('M2 截图与 OCR 全链路集成测试（AC-04/05/31/32/41/49/62/67/71
 
     expect(h.pipelineEvents.opens).toHaveLength(1)
     expect(h.pipelineEvents.opens[0]?.view.promptInstruction).toBe('这个报错怎么修？')
+    expect(h.pipelineEvents.opens[0]?.view.capturePreviewDataUrl).toMatch(
+      /^data:image\/png;base64,/,
+    )
 
     const reqId = h.pipelineEvents.opens[0]!.requestId
+
+    // 结果面板支持复制原图与显式保存原图
+    const copyRes = await h.router.dispatch(
+      'result:copyImage',
+      { requestId: reqId },
+      { senderId: 201, surface: 'result' },
+    )
+    expect(copyRes.ok).toBe(true)
+    expect(h.copiedImages).toHaveLength(1)
+
+    const saveRes = await h.router.dispatch(
+      'result:saveImage',
+      { requestId: reqId },
+      { senderId: 201, surface: 'result' },
+    )
+    expect(saveRes.ok).toBe(true)
+    if (saveRes.ok) {
+      expect(saveRes.data.saved).toBe(true)
+    }
+    expect(h.savedImages).toHaveLength(1)
+
     h.requestPipeline.handleResultReady(reqId)
     await viWaitFor(() => h.pipelineEvents.dones.length === 1)
 

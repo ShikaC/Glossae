@@ -385,6 +385,8 @@ function bootstrapMainProcess(): void {
       },
       writeClipboardText: platformHelpers.writeClipboardText,
       openExternalUrl: platformHelpers.openExternal,
+      writeImageDataUrl: writeImageDataUrlToClipboard,
+      saveImageDataUrl: platformHelpers.saveCaptureImage,
       onReleaseCaptureSession: (sessionId) => {
         captureServiceRef?.releaseSession(sessionId)
       },

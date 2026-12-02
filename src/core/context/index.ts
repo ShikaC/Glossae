@@ -74,6 +74,8 @@ export interface ResultContextView {
   ocrText?: string
   /** M2 截图“基于图片提问”时用户输入的首轮问题（仅展示） */
   promptInstruction?: string
+  /** M2 截图原图内存预览 data URL（仅结果面板展示，不落盘，随面板关闭释放） */
+  capturePreviewDataUrl?: string
 }
 
 export type ContextLayerPatch =

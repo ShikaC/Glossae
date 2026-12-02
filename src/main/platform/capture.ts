@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import { clipboard, ClipboardItem, desktopCapturer, nativeImage, screen } from 'electron'
 import { GlossaeError } from '@contracts/errors'
 import {
@@ -190,6 +191,18 @@ export function writeImageDataUrlToClipboard(dataUrl: string): void {
     'image/png': new Blob([new Uint8Array(pngBuffer)], { type: 'image/png' }),
   })
   void clipboard.write([item]).catch(() => undefined)
+}
+
+/**
+ * 仅在用户于结果面板主动点击“保存图片”并选定目标路径后写入 PNG 文件。
+ */
+export function saveImageDataUrlToFile(dataUrl: string, filePath: string): void {
+  const img = nativeImage.createFromDataURL(dataUrl)
+  if (img.isEmpty()) {
+    throw new GlossaeError('E_CAPTURE_FAILED', '图片数据无效，无法保存为文件', { retryable: false })
+  }
+  const pngBuffer = img.toPNG()
+  fs.writeFileSync(filePath, pngBuffer)
 }
 
 /**

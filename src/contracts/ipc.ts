@@ -266,6 +266,7 @@ export const resultContextViewSchema = z.object({
   segmentCount: z.number().int().positive().optional(),
   ocrText: z.string().optional(),
   promptInstruction: z.string().optional(),
+  capturePreviewDataUrl: z.string().optional(),
 })
 
 export const resultOpenPayloadSchema: z.ZodType<ResultOpenPayload> = z.object({
@@ -463,6 +464,8 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
     })
     .strict(),
   'result:copy': z.object({ requestId: nonEmptyString }).strict(),
+  'result:copyImage': z.object({ requestId: nonEmptyString }).strict(),
+  'result:saveImage': z.object({ requestId: nonEmptyString }).strict(),
   'result:revealSource': z
     .object({
       requestId: nonEmptyString,
@@ -596,6 +599,8 @@ export interface IpcInvokeMap {
   'result:retry': { req: { requestId: string }; res: null }
   'result:followUp': { req: FollowUpInput; res: null }
   'result:copy': { req: { requestId: string }; res: null }
+  'result:copyImage': { req: { requestId: string }; res: null }
+  'result:saveImage': { req: { requestId: string }; res: { saved: boolean; filePath?: string } }
   'result:revealSource': {
     req: {
       requestId: string

@@ -75,8 +75,10 @@ interface ActiveConversationState {
   session: ConversationSession
   sourceWindowHandle: unknown
   anchorBounds?: Rect
-  /** M2 截图原图内存引用（绝不通过 IPC 发送或落盘，面板关闭时释放） */
+  /** M2 截图视觉上传与结果预览用内存引用（面板关闭时释放，不落盘） */
   captureImageDataUrl?: string
+  /** M2 截图 100% 原始无损 PNG 内存引用（供结果面板复制与用户主动保存，面板关闭时释放） */
+  captureOriginalPngDataUrl?: string
   /** M2 截图本地 OCR 展示与降级副本（绝不落盘，面板关闭时释放） */
   captureOcrText?: string | null
   /** M2 截图“基于图片提问”的首轮用户提问 */
@@ -96,6 +98,10 @@ export interface RequestPipelineCallbacks {
   sendAiError: (payload: AiErrorPayload) => void
   writeClipboardText: (text: string) => void
   openExternalUrl: (url: string) => Promise<void>
+  /** M2：在结果面板中将高清原图写入系统剪贴板 */
+  writeImageDataUrl?: (dataUrl: string) => void
+  /** M2：在结果面板中弹出保存对话框将高清原图写入用户指定路径 */
+  saveImageDataUrl?: (dataUrl: string) => Promise<{ saved: boolean; filePath?: string }>
   /** M2：在结果面板关闭或开启新首轮对话时释放对应 CaptureSession 内存副本（AC-62） */
   onReleaseCaptureSession?: (sessionId: string) => void
   /** M2：视觉请求遇 400/415 时按会话副本 -> 即时 OCR 顺序获取降级文本（AC-05） */
@@ -118,9 +124,14 @@ function buildResultContextView(
   preparation: ResultContextView['preparation'] = 'ready',
   ocrText?: string | null,
   promptInstruction?: string,
+  capturePreviewDataUrl?: string,
 ): ResultContextView {
   const normalizedOcr = ocrText?.trim() || ''
   const normalizedInstruction = promptInstruction?.trim() || ''
+  const normalizedPreview =
+    snapshot.origin === 'capture' && capturePreviewDataUrl?.startsWith('data:image/')
+      ? capturePreviewDataUrl
+      : ''
   return {
     mode: snapshot.mode,
     origin: snapshot.origin,
@@ -132,6 +143,7 @@ function buildResultContextView(
     hasOcrText: normalizedOcr.length > 0,
     ...(normalizedOcr.length > 0 ? { ocrText: normalizedOcr } : {}),
     ...(normalizedInstruction.length > 0 ? { promptInstruction: normalizedInstruction } : {}),
+    ...(normalizedPreview.length > 0 ? { capturePreviewDataUrl: normalizedPreview } : {}),
     selectionPreview: sliceByCodePoints(snapshot.selection, SELECTION_PREVIEW_MAX_LENGTH),
     preparation,
   }
@@ -269,6 +281,7 @@ export class RequestPipelineService {
       sourceWindowHandle: payload.sourceWindowHandle ?? null,
       anchorBounds: payload.anchorBounds,
       captureImageDataUrl: payload.imageDataUrl,
+      captureOriginalPngDataUrl: payload.originalImageDataUrl || payload.imageDataUrl,
       captureOcrText: payload.ocrText,
       captureInstruction: normalizedInstruction,
       currentRequestId: requestId,
@@ -488,6 +501,40 @@ export class RequestPipelineService {
   }
 
   /**
+   * M2：在结果面板中将当前截图会话的高清原图复制到剪贴板。
+   */
+  copyCaptureImage(requestId: string): void {
+    const imageUrl = this.requireCaptureImageForRequest(requestId)
+    if (!this.callbacks.writeImageDataUrl) {
+      throw new GlossaeError('E_CAPTURE_FAILED', '当前环境不支持复制图片到剪贴板')
+    }
+    this.callbacks.writeImageDataUrl(imageUrl)
+  }
+
+  /**
+   * M2：在结果面板中由用户显式通过保存对话框将当前截图高清原图保存为本地 PNG。
+   */
+  async saveCaptureImage(requestId: string): Promise<{ saved: boolean; filePath?: string }> {
+    const imageUrl = this.requireCaptureImageForRequest(requestId)
+    if (!this.callbacks.saveImageDataUrl) {
+      throw new GlossaeError('E_CAPTURE_FAILED', '当前环境不支持保存图片')
+    }
+    return this.callbacks.saveImageDataUrl(imageUrl)
+  }
+
+  private requireCaptureImageForRequest(requestId: string): string {
+    if (!this.conversation || !this.conversation.requests.has(requestId)) {
+      throw new GlossaeError('E_REQUEST_NOT_FOUND', '当前对话快照不存在或已释放')
+    }
+    const imageUrl =
+      this.conversation.captureOriginalPngDataUrl || this.conversation.captureImageDataUrl
+    if (!imageUrl) {
+      throw new GlossaeError('E_CAPTURE_NOT_READY', '当前对话没有关联的截图原图')
+    }
+    return imageUrl
+  }
+
+  /**
    * 定位原文 / 回到原文（AC-39 / AC-55）。
    */
   async revealSource(params: {
@@ -547,6 +594,7 @@ export class RequestPipelineService {
         'ready',
         this.conversation.captureOcrText,
         this.conversation.captureInstruction,
+        this.conversation.captureImageDataUrl,
       ),
     }
 

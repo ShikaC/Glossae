@@ -432,7 +432,8 @@ function estimateTokens(text: string): number {
 | 审核并保存 | 通过 `draft:open { draftId }` 打开独立审核窗口，确认后写入知识库（M4） |
 | 查术语库 | 打开知识库页面/窗口，以当前术语预填查询（M4） |
 
-说明：底层 IPC 保留 `result:copy` 与 `result:revealSource { mode: 'openOriginal' }` 注册以兼容历史契约及后续 M3 浏览器链接兜底，结果面板界面保持精简不展示冗余按钮。
+- 结果面板在截图解释/提问场景下，在首轮消息中直接展示内存中的截图原图预览（支持点击放大/收起），并提供 **“复制图片”**（`result:copyImage`，复制高清无损原图到剪贴板）与 **“保存图片”**（`result:saveImage`，弹出系统保存框由用户显式保存为本地 PNG）；默认仍保持零自动落盘，结果面板关闭即释放内存图像副本。
+- 底层 IPC 保留 `result:copy` 与 `result:revealSource { mode: 'openOriginal' }` 注册以兼容历史契约及后续 M3 浏览器链接兜底，结果面板界面保持精简不展示冗余按钮。
 
 ### 6.6 搜索窗口
 
@@ -1214,6 +1215,8 @@ core     → 无 Electron、无 Node 内置模块、无网络、无第三方运�
 | `result:retry` | result → main | `{ requestId }` |
 | `result:followUp` | result → main | `{ baseRequestId, instruction?, includeDocumentText?, includeImage? }` |
 | `result:copy` | renderer → main | `{ requestId }` |
+| `result:copyImage` | result → main | `{ requestId }`；响应 `null` |
+| `result:saveImage` | result → main | `{ requestId }`；响应 `{ saved: boolean; filePath?: string }` |
 | `result:revealSource` | renderer → main | `{ requestId, mode: 'activate' \| 'copyEvidence' \| 'openOriginal', locateInPage?: boolean }`；响应 `{ target: 'window' \| 'clipboard' \| 'browser' }` |
 | `result:setPinned` | result → main | `{ pinned: boolean }`；响应 `{ pinned: boolean }` |
 | `settings:open` | renderer → main | `{ section?: 'general' \| 'model' \| 'context' \| 'search' \| 'knowledge' \| 'shortcuts' \| 'about' }` |
@@ -1313,7 +1316,7 @@ core     → 无 Electron、无 Node 内置模块、无网络、无第三方运�
 | surface | 允许发送的 invoke | 允许接收的 send |
 |---|---|---|
 | toolbar | `app:getRuntimeConfig`、`context:update`、`toolbar:run`、`toolbar:dismiss`、`search:open`、`search:show`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`selection:changed`、`context:changed`、`toolbar:hide` |
-| result | `app:getRuntimeConfig`、`result:ready`、`result:close`、`result:retry`、`result:followUp`、`result:copy`、`result:revealSource`、`result:setPinned`、`draft:createRevision`、`draft:open`、`knowledge:open`、`knowledge:retrySink`、`knowledge:stopRetry`、`knowledge:getSinkStatus`、`ai:cancel`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`result:open`、`ai:started`、`ai:delta`、`ai:done`、`ai:error`、`draft:create`、`knowledge:sinkStatus` |
+| result | `app:getRuntimeConfig`、`result:ready`、`result:close`、`result:retry`、`result:followUp`、`result:copy`、`result:copyImage`、`result:saveImage`、`result:revealSource`、`result:setPinned`、`draft:createRevision`、`draft:open`、`knowledge:open`、`knowledge:retrySink`、`knowledge:stopRetry`、`knowledge:getSinkStatus`、`ai:cancel`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`result:open`、`ai:started`、`ai:delta`、`ai:done`、`ai:error`、`draft:create`、`knowledge:sinkStatus` |
 | search | `app:getRuntimeConfig`、`search:open`、`search:update`、`search:navigate`、`search:openExternal`、`search:extract`、`search:explainPage`、`search:close`、`search:setPinned`、`knowledge:open`、`settings:open`、`clipboard:writeText` | `app:runtimeConfigChanged`、`search:state`、`search:extracted` |
 | settings | `settings:get`、`settings:update`、`model:test`、`model:list`、`model:getUsage`、`model:resetUsage`、`permission:status`、`permission:request`、`dialog:pickDirectory`、`search:test`、`search:clearData`、`knowledge:rebuild`、`system:openPath`、`shell:openExternal`、`clipboard:writeText` | `settings:navigate` |
 | knowledge | `app:getRuntimeConfig`、`knowledge:search`、`knowledge:list`、`knowledge:getEntry`、`knowledge:approve`、`knowledge:reject`、`knowledge:retrySink`、`knowledge:stopRetry`、`knowledge:getSinkStatus`、`knowledge:rebuild`、`draft:list`、`draft:get`、`draft:createFromEntry`、`draft:purge`、`draft:open`、`settings:open` | `app:runtimeConfigChanged`、`knowledge:init`、`knowledge:sinkStatus`、`knowledge:indexStatus` |

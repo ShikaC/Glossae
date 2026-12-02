@@ -22,7 +22,10 @@ import type { SettingsService } from './settings'
 export interface CaptureExplainLaunchPayload {
   captureSessionId: string
   context: ContextSnapshot
+  /** 视觉模型上传与结果面板预览用 data URL（已做内存压缩） */
   imageDataUrl: string
+  /** 100% 原始无损 PNG data URL（供结果面板“复制图片”与“保存图片”使用） */
+  originalImageDataUrl: string
   ocrText: string | null
   includeImage: boolean
   /** 用户基于图片主动输入的首轮提问（可选） */
@@ -448,6 +451,7 @@ export class CaptureService {
         captureSessionId: rec.session.sessionId,
         context: frozenContext,
         imageDataUrl: this.prepareVisionImage(rec.latestPngDataUrl),
+        originalImageDataUrl: rec.latestPngDataUrl,
         ocrText: confirmed,
         includeImage: false,
         ...(normalizedInstruction ? { instruction: normalizedInstruction } : {}),
@@ -495,6 +499,7 @@ export class CaptureService {
       captureSessionId: rec.session.sessionId,
       context: frozenContext,
       imageDataUrl: this.prepareVisionImage(rec.latestPngDataUrl),
+      originalImageDataUrl: rec.latestPngDataUrl,
       ocrText: resolvedOcr,
       includeImage: true,
       ...(normalizedInstruction ? { instruction: normalizedInstruction } : {}),

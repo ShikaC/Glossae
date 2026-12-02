@@ -149,6 +149,7 @@ export function ResultSurface() {
   const [baseRequestId, setBaseRequestId] = useState<string | null>(null)
   const [turns, setTurns] = useState<ConversationTurnItem[]>([])
   const [pinned, setPinned] = useState(false)
+  const [expandedCaptureImage, setExpandedCaptureImage] = useState(false)
   const [followUpText, setFollowUpText] = useState('')
   const [toast, setToast] = useState<string | null>(null)
 
@@ -187,6 +188,7 @@ export function ResultSurface() {
 
       if (payload.requestKind === 'first') {
         setBaseRequestId(payload.requestId)
+        setExpandedCaptureImage(false)
         setFollowUpText('')
         pendingFollowUpTextRef.current = null
         setTurns([
@@ -504,6 +506,32 @@ export function ResultSurface() {
     }
   }
 
+  async function handleCopyCaptureImage(): Promise<void> {
+    if (!openPayload) return
+    try {
+      await window.glossae.invoke('result:copyImage', { requestId: openPayload.requestId })
+      showToast(isZh ? '已复制原图到剪贴板' : 'Original image copied')
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '复制原图失败' : 'Failed to copy image'))
+    }
+  }
+
+  async function handleSaveCaptureImage(): Promise<void> {
+    if (!openPayload) return
+    try {
+      const res = await window.glossae.invoke('result:saveImage', {
+        requestId: openPayload.requestId,
+      })
+      if (res.saved) {
+        showToast(isZh ? '原图已保存' : 'Original image saved')
+      }
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '保存原图失败' : 'Failed to save image'))
+    }
+  }
+
   async function handleLocateEvidence(requestId: string): Promise<void> {
     try {
       await window.glossae.invoke('result:revealSource', {
@@ -642,11 +670,68 @@ export function ResultSurface() {
             return (
               <div key={turn.requestId} className={styles.turnGroup}>
                 <div className={styles.messageRowUser}>
-                  <div
-                    className={styles.userBubble}
-                    aria-label={isZh ? '用户消息' : 'User message'}
-                  >
-                    {userBubbleText}
+                  <div className={styles.userColumn}>
+                    {turn.requestKind === 'first' &&
+                      isCaptureOrigin &&
+                      openPayload.view.capturePreviewDataUrl && (
+                        <div
+                          className={styles.capturePreviewCard}
+                          aria-label={isZh ? '截图原图预览' : 'Captured image preview'}
+                        >
+                          <img
+                            src={openPayload.view.capturePreviewDataUrl}
+                            alt={isZh ? '截图原图' : 'Captured image'}
+                            className={
+                              expandedCaptureImage
+                                ? styles.capturePreviewImgExpanded
+                                : styles.capturePreviewImg
+                            }
+                            title={
+                              expandedCaptureImage
+                                ? isZh
+                                  ? '点击收起原图'
+                                  : 'Click to collapse'
+                                : isZh
+                                  ? '点击放大查看原图'
+                                  : 'Click to expand'
+                            }
+                            onClick={() => setExpandedCaptureImage((prev) => !prev)}
+                          />
+                          <div className={styles.capturePreviewActions}>
+                            <span className={styles.capturePreviewHint}>
+                              {expandedCaptureImage
+                                ? isZh
+                                  ? '点击图片收起'
+                                  : 'Click image to collapse'
+                                : isZh
+                                  ? '点击图片放大'
+                                  : 'Click image to expand'}
+                            </span>
+                            <div className={styles.capturePreviewBtns}>
+                              <button
+                                type="button"
+                                className={styles.btn}
+                                onClick={() => void handleCopyCaptureImage()}
+                              >
+                                {isZh ? '复制图片' : 'Copy Image'}
+                              </button>
+                              <button
+                                type="button"
+                                className={styles.btn}
+                                onClick={() => void handleSaveCaptureImage()}
+                              >
+                                {isZh ? '保存图片' : 'Save Image'}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    <div
+                      className={styles.userBubble}
+                      aria-label={isZh ? '用户消息' : 'User message'}
+                    >
+                      {userBubbleText}
+                    </div>
                   </div>
                 </div>
 
