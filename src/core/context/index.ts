@@ -72,6 +72,8 @@ export interface ResultContextView {
   estimatedInputTokens?: number
   segmentCount?: number
   ocrText?: string
+  /** M2 截图“基于图片提问”时用户输入的首轮问题（仅展示） */
+  promptInstruction?: string
 }
 
 export type ContextLayerPatch =

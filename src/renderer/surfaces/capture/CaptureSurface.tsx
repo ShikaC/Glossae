@@ -13,10 +13,11 @@ import styles from './CaptureSurface.module.css'
 
 /**
  * M2 多显示器截图覆盖层表面：
- * - 仅 active owner 显示器渲染模式栏、操作工具栏与 OCR 确认面板（AC-71）
+ * - 工具栏视觉规范与划词悬浮工具栏（ToolbarSurface）完全一致，自动适配系统浅/深色主题
+ * - 仅 active owner 显示器渲染模式栏、操作工具栏、提问卡片与 OCR 确认面板（AC-71）
  * - 支持自由框选（region）与整屏抓取（fullscreen）（AC-31）
+ * - 支持“解释图片”与“基于图片提问”（视觉直发 / 非视觉模型先警告并经本地 OCR 确认后发送）（AC-04 / AC-32）
  * - 严格按 imageRevision + ocrRevision 过滤迟到 OCR 结果（AC-62）
- * - 支持非视觉模型 OCR 确认后发送（AC-04 / AC-32）与提取文字复制（AC-49）
  */
 
 function resolveDisplayIdFromQuery(): number | null {
@@ -49,13 +50,18 @@ export function CaptureSurface() {
   const [selectionRect, setSelectionRect] = useState<Rect | null>(null)
   const [completion, setCompletion] = useState<CaptureCompletion | null>(null)
   const [busyAction, setBusyAction] = useState<'capturing' | 'ocr' | 'explaining' | null>(null)
-  const [ocrPanelMode, setOcrPanelMode] = useState<'extract' | 'confirmExplain' | null>(null)
+  const [askBoxOpen, setAskBoxOpen] = useState(false)
+  const [questionText, setQuestionText] = useState('')
+  const [ocrPanelMode, setOcrPanelMode] = useState<
+    'extract' | 'confirmExplain' | 'askExplain' | null
+  >(null)
   const [ocrText, setOcrText] = useState('')
   const [ocrError, setOcrError] = useState<AppError | null>(null)
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
 
   const sessionRef = useRef<CaptureSession | null>(null)
   const completionRef = useRef<CaptureCompletion | null>(null)
+  const askInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     sessionRef.current = session
@@ -64,6 +70,12 @@ export function CaptureSurface() {
   useEffect(() => {
     completionRef.current = completion
   }, [completion])
+
+  useEffect(() => {
+    if (askBoxOpen) {
+      askInputRef.current?.focus()
+    }
+  }, [askBoxOpen])
 
   const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
   const isZh = locale === 'zh-CN'
@@ -111,6 +123,8 @@ export function CaptureSurface() {
       setSelectionRect(null)
       setCompletion(null)
       setBusyAction(null)
+      setAskBoxOpen(false)
+      setQuestionText('')
       setOcrPanelMode(null)
       setOcrText('')
       setOcrError(null)
@@ -129,6 +143,8 @@ export function CaptureSurface() {
       completionRef.current = payload
       setCompletion(payload)
       setBusyAction(null)
+      setAskBoxOpen(false)
+      setQuestionText('')
       setOcrPanelMode(null)
       setOcrText('')
       setOcrError(null)
@@ -243,6 +259,7 @@ export function CaptureSurface() {
   const handleExplainInitial = useCallback(async () => {
     const curSession = sessionRef.current
     if (!curSession) return
+    setAskBoxOpen(false)
     const isVision = Boolean(config?.model.activeProfileVision)
     if (!isVision) {
       setOcrPanelMode('confirmExplain')
@@ -260,6 +277,51 @@ export function CaptureSurface() {
     }
   }, [config?.model.activeProfileVision, isZh, showTempStatus])
 
+  const handleOpenAsk = useCallback(async () => {
+    const curSession = sessionRef.current
+    if (!curSession) return
+    const isVision = Boolean(config?.model.activeProfileVision)
+    if (isVision) {
+      setAskBoxOpen((prev) => !prev)
+      return
+    }
+    // 非视觉模型：立刻展示非视觉警告横幅 + 问题输入框 + 触发本地 OCR 确认流程
+    setAskBoxOpen(false)
+    setOcrPanelMode('askExplain')
+    setOcrError(null)
+    setBusyAction('ocr')
+    try {
+      await window.glossae.invoke('capture:ocr', { sessionId: curSession.sessionId })
+    } catch (err) {
+      setBusyAction(null)
+      const appErr = err as AppError
+      setOcrError(appErr)
+    }
+  }, [config?.model.activeProfileVision])
+
+  const handleSubmitVisionAsk = useCallback(async () => {
+    const curSession = sessionRef.current
+    if (!curSession) return
+    const q = questionText.trim()
+    if (!q) {
+      showTempStatus(
+        isZh ? '请输入你想针对图片提出的问题' : 'Please enter a question about the image',
+      )
+      return
+    }
+    setBusyAction('explaining')
+    try {
+      await window.glossae.invoke('capture:explain', {
+        sessionId: curSession.sessionId,
+        instruction: q,
+      })
+    } catch (err) {
+      setBusyAction(null)
+      const appErr = err as AppError
+      showTempStatus(appErr.message || (isZh ? '发送提问失败' : 'Failed to send question'))
+    }
+  }, [questionText, isZh, showTempStatus])
+
   const handleConfirmExplainWithOcr = useCallback(async () => {
     const curSession = sessionRef.current
     if (!curSession) return
@@ -268,22 +330,29 @@ export function CaptureSurface() {
       showTempStatus(isZh ? '识别文本为空，请补充或重新识别' : 'OCR text is empty')
       return
     }
+    const q = questionText.trim()
+    if (ocrPanelMode === 'askExplain' && !q) {
+      showTempStatus(isZh ? '请输入你想基于截图提出的问题' : 'Please enter your question')
+      return
+    }
     setBusyAction('explaining')
     try {
       await window.glossae.invoke('capture:explain', {
         sessionId: curSession.sessionId,
         ocrText: trimmed,
+        ...(q ? { instruction: q } : {}),
       })
     } catch (err) {
       setBusyAction(null)
       const appErr = err as AppError
       showTempStatus(appErr.message || (isZh ? '发起解释失败' : 'Failed to explain'))
     }
-  }, [ocrText, isZh, showTempStatus])
+  }, [ocrText, questionText, ocrPanelMode, isZh, showTempStatus])
 
   const handleExtractText = useCallback(async () => {
     const curSession = sessionRef.current
     if (!curSession) return
+    setAskBoxOpen(false)
     setOcrPanelMode('extract')
     setOcrError(null)
     setBusyAction('ocr')
@@ -325,6 +394,8 @@ export function CaptureSurface() {
     setCompletion(null)
     setSelectionRect(null)
     setDragStart(null)
+    setAskBoxOpen(false)
+    setQuestionText('')
     setOcrPanelMode(null)
     setOcrText('')
     setOcrError(null)
@@ -339,13 +410,17 @@ export function CaptureSurface() {
         return
       }
       const target = event.target as HTMLElement | null
-      const inTextarea = target?.tagName === 'TEXTAREA' || target?.tagName === 'INPUT'
-      if (event.key === 'Enter' && inTextarea && (event.metaKey || event.ctrlKey)) {
+      const inEditable = target?.tagName === 'TEXTAREA' || target?.tagName === 'INPUT'
+      if (event.key === 'Enter' && inEditable && (event.metaKey || event.ctrlKey)) {
         event.preventDefault()
-        void handleConfirmExplainWithOcr()
+        if (ocrPanelMode) {
+          void handleConfirmExplainWithOcr()
+        } else if (askBoxOpen) {
+          void handleSubmitVisionAsk()
+        }
         return
       }
-      if (event.key === 'Enter' && !inTextarea && isActiveOwner && !completion && !busyAction) {
+      if (event.key === 'Enter' && !inEditable && isActiveOwner && !completion && !busyAction) {
         event.preventDefault()
         if (selectionRect && selectionRect.width >= 12 && selectionRect.height >= 12) {
           void submitRegion(selectionRect)
@@ -359,6 +434,9 @@ export function CaptureSurface() {
   }, [
     handleCancel,
     handleConfirmExplainWithOcr,
+    handleSubmitVisionAsk,
+    ocrPanelMode,
+    askBoxOpen,
     isActiveOwner,
     completion,
     busyAction,
@@ -374,6 +452,8 @@ export function CaptureSurface() {
 
     const point = { x: event.clientX, y: event.clientY }
     setCompletion(null)
+    setAskBoxOpen(false)
+    setQuestionText('')
     setOcrPanelMode(null)
     setOcrText('')
     setOcrError(null)
@@ -404,8 +484,8 @@ export function CaptureSurface() {
     }
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
     const vh = typeof window !== 'undefined' ? window.innerHeight : 800
-    const approxWidth = 410
-    const approxHeight = 46
+    const approxWidth = 460
+    const approxHeight = askBoxOpen ? 148 : 44
     const desiredLeft = Math.min(
       Math.max(12, selectionRect.x + selectionRect.width - approxWidth),
       Math.max(12, vw - approxWidth - 12),
@@ -416,11 +496,12 @@ export function CaptureSurface() {
         ? selectionRect.y + selectionRect.height + 10
         : Math.max(68, selectionRect.y - approxHeight - 10)
     return { left: `${Math.round(desiredLeft)}px`, top: `${Math.round(desiredTop)}px` }
-  }, [selectionRect])
+  }, [selectionRect, askBoxOpen])
 
   const showSelectionHole = Boolean(
     selectionRect && selectionRect.width >= 4 && selectionRect.height >= 4,
   )
+  const isNonVisionConfirm = ocrPanelMode === 'confirmExplain' || ocrPanelMode === 'askExplain'
 
   return (
     <div
@@ -464,8 +545,8 @@ export function CaptureSurface() {
               : completion
                 ? config?.model.activeProfileVision === false
                   ? isZh
-                    ? '已截取选区 · 当前为非视觉模型，解释图片将先提取文字'
-                    : 'Captured · Text-only model: Explain Image will extract OCR text first'
+                    ? '已截取选区 · 当前为非视觉模型，解释/提问将先提取文字'
+                    : 'Captured · Text-only model: OCR text will be extracted first'
                   : isZh
                     ? '已截取选区，请选择后续操作'
                     : 'Region captured, choose an action'
@@ -490,57 +571,119 @@ export function CaptureSurface() {
 
       {isActiveOwner && completion && !ocrPanelMode && (
         <div
-          className={styles.actionToolbar}
+          className={styles.actionToolbarStack}
           style={toolbarStyle}
           onPointerDown={(e) => e.stopPropagation()}
-          role="toolbar"
-          aria-label={isZh ? '截图操作工具栏' : 'Capture Action Toolbar'}
         >
-          <button
-            type="button"
-            className={styles.barBtn}
-            disabled={busyAction !== null}
-            onClick={() => void handleExplainInitial()}
+          <div
+            className={styles.actionToolbar}
+            role="toolbar"
+            aria-label={isZh ? '截图操作工具栏' : 'Capture Action Toolbar'}
           >
-            {busyAction === 'explaining'
-              ? isZh
-                ? '启动中…'
-                : 'Starting…'
-              : busyAction === 'ocr'
+            <button
+              type="button"
+              className={styles.barBtn}
+              disabled={busyAction !== null}
+              onClick={() => void handleExplainInitial()}
+            >
+              {busyAction === 'explaining'
                 ? isZh
-                  ? '识别文字中…'
-                  : 'Running OCR…'
-                : isZh
-                  ? '解释图片'
-                  : 'Explain Image'}
-          </button>
-          <button
-            type="button"
-            className={styles.barBtn}
-            disabled={busyAction !== null}
-            onClick={() => void handleExtractText()}
-          >
-            {isZh ? '提取文字' : 'Extract Text'}
-          </button>
-          <button
-            type="button"
-            className={styles.barBtn}
-            disabled={busyAction !== null}
-            onClick={() => void handleCopyImage()}
-          >
-            {isZh ? '复制图片' : 'Copy Image'}
-          </button>
-          <button
-            type="button"
-            className={styles.barBtn}
-            disabled={busyAction !== null}
-            onClick={handleReselect}
-          >
-            {isZh ? '重新框选' : 'Reselect'}
-          </button>
-          <button type="button" className={styles.barBtn} onClick={handleCancel}>
-            {isZh ? '取消' : 'Cancel'}
-          </button>
+                  ? '启动中…'
+                  : 'Starting…'
+                : busyAction === 'ocr'
+                  ? isZh
+                    ? '识别中…'
+                    : 'OCR…'
+                  : isZh
+                    ? '解释图片'
+                    : 'Explain Image'}
+            </button>
+            <button
+              type="button"
+              className={`${styles.barBtn} ${askBoxOpen ? styles.barBtnActive : ''}`}
+              disabled={busyAction !== null}
+              onClick={() => void handleOpenAsk()}
+            >
+              {isZh ? '提问' : 'Ask'}
+            </button>
+            <button
+              type="button"
+              className={styles.barBtn}
+              disabled={busyAction !== null}
+              onClick={() => void handleExtractText()}
+            >
+              {isZh ? '提取文字' : 'Extract Text'}
+            </button>
+            <button
+              type="button"
+              className={styles.barBtn}
+              disabled={busyAction !== null}
+              onClick={() => void handleCopyImage()}
+            >
+              {isZh ? '复制图片' : 'Copy Image'}
+            </button>
+            <span className={styles.divider} />
+            <button
+              type="button"
+              className={styles.barBtn}
+              disabled={busyAction !== null}
+              onClick={handleReselect}
+            >
+              {isZh ? '重选' : 'Reselect'}
+            </button>
+            <button type="button" className={styles.barBtn} onClick={handleCancel}>
+              {isZh ? '取消' : 'Cancel'}
+            </button>
+          </div>
+
+          {askBoxOpen && (
+            <div
+              className={styles.askCard}
+              role="region"
+              aria-label={isZh ? '基于图片提问' : 'Ask about image'}
+            >
+              <div className={styles.askRow}>
+                <input
+                  ref={askInputRef}
+                  type="text"
+                  className={styles.askInput}
+                  aria-label={isZh ? '图片提问输入框' : 'Image question input'}
+                  value={questionText}
+                  onChange={(e) => setQuestionText(e.target.value)}
+                  placeholder={
+                    isZh
+                      ? '输入你想针对这张图片提出的问题（Enter 发送）'
+                      : 'Ask a question about this image (Enter to send)'
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault()
+                      void handleSubmitVisionAsk()
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className={`${styles.cardBtn} ${styles.cardBtnPrimary}`}
+                  disabled={busyAction !== null || !questionText.trim()}
+                  onClick={() => void handleSubmitVisionAsk()}
+                >
+                  {busyAction === 'explaining'
+                    ? isZh
+                      ? '发送中…'
+                      : 'Sending…'
+                    : isZh
+                      ? '发送'
+                      : 'Send'}
+                </button>
+              </div>
+              <div className={styles.askHint}>
+                {isZh
+                  ? '将连同当前截图发往视觉模型回答，可在结果面板继续多轮追问。'
+                  : 'Sends your question with the captured image; continue chatting in the Result panel.'}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -553,17 +696,21 @@ export function CaptureSurface() {
         >
           <div className={styles.ocrHeader}>
             <h2 className={styles.ocrTitle}>
-              {ocrPanelMode === 'confirmExplain'
+              {ocrPanelMode === 'askExplain'
                 ? isZh
-                  ? '确认识别文本后发送解释'
-                  : 'Confirm OCR Text Before Explaining'
-                : isZh
-                  ? '截图文字提取（本地 OCR）'
-                  : 'Extracted Text (Local OCR)'}
+                  ? '基于截图提问（本地 OCR 确认）'
+                  : 'Ask About Capture (Confirm OCR Text)'
+                : ocrPanelMode === 'confirmExplain'
+                  ? isZh
+                    ? '确认识别文本后发送解释'
+                    : 'Confirm OCR Text Before Explaining'
+                  : isZh
+                    ? '截图文字提取（本地 OCR）'
+                    : 'Extracted Text (Local OCR)'}
             </h2>
           </div>
 
-          {ocrPanelMode === 'confirmExplain' && (
+          {isNonVisionConfirm && (
             <div className={styles.ocrWarningBanner} role="alert">
               <span className={styles.ocrWarningIcon} aria-hidden="true">
                 ⚠
@@ -577,14 +724,38 @@ export function CaptureSurface() {
           )}
 
           <p className={styles.ocrSub}>
-            {ocrPanelMode === 'confirmExplain'
+            {isNonVisionConfirm
               ? isZh
                 ? '请检查或修正下方识别出的文字后再发送给模型（Ctrl/Cmd + Enter 快捷发送）。'
                 : 'Review or edit the extracted text below before sending (Ctrl/Cmd + Enter).'
               : isZh
-                ? '以下文本由本地 OCR 提取，可直接编辑、复制或送入模型解释。'
-                : 'Recognized locally via OCR. Edit, copy, or send to explain.'}
+                ? '以下文本由本地 OCR 提取，可直接编辑、复制或输入问题送入模型解释。'
+                : 'Recognized locally via OCR. Edit, copy, or send with an optional question.'}
           </p>
+
+          <label className={styles.questionField}>
+            <span className={styles.questionLabel}>
+              {ocrPanelMode === 'askExplain'
+                ? isZh
+                  ? '你的问题（必填）'
+                  : 'Your Question (Required)'
+                : isZh
+                  ? '基于图片提问（可选）'
+                  : 'Ask About Image (Optional)'}
+            </span>
+            <input
+              type="text"
+              className={styles.askInput}
+              aria-label={isZh ? '图片提问输入框' : 'Image question input'}
+              value={questionText}
+              onChange={(e) => setQuestionText(e.target.value)}
+              placeholder={
+                isZh
+                  ? '例如：总结重点、解释这个报错原因、翻译图中内容…'
+                  : 'e.g. Explain this error, summarize key points...'
+              }
+            />
+          </label>
 
           {busyAction === 'ocr' && (
             <div className={styles.ocrSub}>
@@ -634,16 +805,24 @@ export function CaptureSurface() {
                 <button
                   type="button"
                   className={`${styles.cardBtn} ${styles.cardBtnPrimary}`}
-                  disabled={busyAction !== null || !ocrText.trim()}
+                  disabled={
+                    busyAction !== null ||
+                    !ocrText.trim() ||
+                    (ocrPanelMode === 'askExplain' && !questionText.trim())
+                  }
                   onClick={() => void handleConfirmExplainWithOcr()}
                 >
                   {busyAction === 'explaining'
                     ? isZh
                       ? '发送中…'
                       : 'Sending…'
-                    : isZh
-                      ? '确认并解释'
-                      : 'Confirm & Explain'}
+                    : questionText.trim()
+                      ? isZh
+                        ? '确认并提问'
+                        : 'Confirm & Ask'
+                      : isZh
+                        ? '确认并解释'
+                        : 'Confirm & Explain'}
                 </button>
               </>
             )}

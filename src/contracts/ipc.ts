@@ -265,6 +265,7 @@ export const resultContextViewSchema = z.object({
   estimatedInputTokens: z.number().int().nonnegative().optional(),
   segmentCount: z.number().int().positive().optional(),
   ocrText: z.string().optional(),
+  promptInstruction: z.string().optional(),
 })
 
 export const resultOpenPayloadSchema: z.ZodType<ResultOpenPayload> = z.object({
@@ -418,7 +419,11 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
   'capture:cancel': z.object({ sessionId: nonEmptyString }).strict(),
   'capture:ocr': z.object({ sessionId: nonEmptyString }).strict(),
   'capture:explain': z
-    .object({ sessionId: nonEmptyString, ocrText: z.string().optional() })
+    .object({
+      sessionId: nonEmptyString,
+      ocrText: z.string().optional(),
+      instruction: z.string().optional(),
+    })
     .strict(),
   'capture:copyImage': z.object({ sessionId: nonEmptyString }).strict(),
   'capture:copyText': z.object({ sessionId: nonEmptyString, text: z.string() }).strict(),
@@ -561,7 +566,10 @@ export interface IpcInvokeMap {
   'capture:complete': { req: CaptureSelection; res: null }
   'capture:cancel': { req: { sessionId: string }; res: null }
   'capture:ocr': { req: { sessionId: string }; res: null }
-  'capture:explain': { req: { sessionId: string; ocrText?: string }; res: null }
+  'capture:explain': {
+    req: { sessionId: string; ocrText?: string; instruction?: string }
+    res: null
+  }
   'capture:copyImage': { req: { sessionId: string }; res: null }
   'capture:copyText': { req: { sessionId: string; text: string }; res: null }
   'search:open': {

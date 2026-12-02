@@ -25,6 +25,8 @@ export interface CaptureExplainLaunchPayload {
   imageDataUrl: string
   ocrText: string | null
   includeImage: boolean
+  /** 用户基于图片主动输入的首轮提问（可选） */
+  instruction?: string
   sourceWindowHandle?: unknown
   anchorBounds?: Rect
 }
@@ -401,7 +403,7 @@ export class CaptureService {
    * - 视觉模型（vision: true）：直接关闭覆盖层并启动视觉请求，同时尝试本地 OCR 作为可选证据源（失败不阻断）
    */
   async explainCapture(
-    params: { sessionId: string; ocrText?: string },
+    params: { sessionId: string; ocrText?: string; instruction?: string },
     senderId: number,
   ): Promise<void> {
     const rec = this.requireActiveRecord(params.sessionId)
@@ -417,6 +419,7 @@ export class CaptureService {
     }
 
     const settings = this.settingsService.getSettingsView()
+    const normalizedInstruction = params.instruction?.trim() || undefined
 
     // 1. 文字通道（vision: false）：必须经过用户确认 OCR 文本（AC-04 / AC-32）
     if (!activeProfile.vision) {
@@ -447,6 +450,7 @@ export class CaptureService {
         imageDataUrl: this.prepareVisionImage(rec.latestPngDataUrl),
         ocrText: confirmed,
         includeImage: false,
+        ...(normalizedInstruction ? { instruction: normalizedInstruction } : {}),
         sourceWindowHandle: rec.sourceWindowHandle,
       })
       return
@@ -493,6 +497,7 @@ export class CaptureService {
       imageDataUrl: this.prepareVisionImage(rec.latestPngDataUrl),
       ocrText: resolvedOcr,
       includeImage: true,
+      ...(normalizedInstruction ? { instruction: normalizedInstruction } : {}),
       sourceWindowHandle: rec.sourceWindowHandle,
     })
   }

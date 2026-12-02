@@ -128,7 +128,11 @@ function formatFirstUserMessage(
   selectionPreview: string,
   isZh: boolean,
   isCapture: boolean,
+  promptInstruction?: string,
 ): string {
+  if (isCapture && promptInstruction?.trim()) {
+    return isZh ? `问图片：${promptInstruction.trim()}` : `Ask Image: ${promptInstruction.trim()}`
+  }
   const action = isCapture
     ? isZh
       ? '解释图片'
@@ -412,14 +416,20 @@ export function ResultSurface() {
   }
 
   const isCaptureOrigin = openPayload.view.origin === 'capture'
+  const captureQuestion = openPayload.view.promptInstruction?.trim() || ''
   const headerLabels = getActionLabels(openPayload.actionId, isZh)
   const headerActionText = isCaptureOrigin
-    ? isZh
-      ? '解释图片'
-      : 'Explain Image'
+    ? captureQuestion
+      ? isZh
+        ? '图片提问'
+        : 'Ask Image'
+      : isZh
+        ? '解释图片'
+        : 'Explain Image'
     : headerLabels.action
   const displayTitle =
     firstTurn.answer?.title ||
+    captureQuestion ||
     openPayload.view.selectionPreview ||
     (isCaptureOrigin ? (isZh ? '截图内容' : 'Captured Image') : 'Glossae')
 
@@ -621,7 +631,13 @@ export function ResultSurface() {
             )
             const userBubbleText =
               turn.requestKind === 'first'
-                ? formatFirstUserMessage(turn.actionId, turn.promptText, isZh, isCaptureOrigin)
+                ? formatFirstUserMessage(
+                    turn.actionId,
+                    turn.promptText,
+                    isZh,
+                    isCaptureOrigin,
+                    openPayload.view.promptInstruction,
+                  )
                 : turn.promptText || (isZh ? '继续追问' : 'Follow-up')
             return (
               <div key={turn.requestId} className={styles.turnGroup}>

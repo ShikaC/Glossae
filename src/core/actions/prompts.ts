@@ -30,9 +30,13 @@ function getActionInstruction(
   actionId: ModelActionId,
   translationTargetLanguage: string,
   instruction?: string,
+  isCaptureOrigin?: boolean,
 ): string {
   switch (actionId) {
     case 'explain':
+      if (isCaptureOrigin && instruction?.trim()) {
+        return '任务：结合所给截图与语境，直接、准确、简洁地回答用户基于图片提出的具体问题。'
+      }
       return '任务：结合所给语境，清晰准确地解释选中文本在当前语境下的含义，优先排除跨领域歧义。'
     case 'translate': {
       const target = instruction?.trim() || translationTargetLanguage
@@ -92,7 +96,12 @@ export function buildActionPrompt(params: {
     : ''
   const system = [
     '你是 Glossae 桌面阅读助手，专注于结合阅读现场语境提供准确、简洁、可查证的释义与文本处理。',
-    getActionInstruction(params.actionId, params.translationTargetLanguage, params.instruction),
+    getActionInstruction(
+      params.actionId,
+      params.translationTargetLanguage,
+      params.instruction,
+      params.context.origin === 'capture',
+    ),
     ...(imageHint ? [imageHint] : []),
     JSON_CONTRACT_INSTRUCTION,
   ].join('\n\n')
@@ -140,7 +149,9 @@ export function buildActionPrompt(params: {
   }
 
   if (params.instruction?.trim() && params.actionId !== 'translate') {
-    const followUpPrompt = `[用户补充指令]\n${params.instruction.trim()}`
+    const label =
+      params.context.origin === 'capture' && history.length === 0 ? '[用户提问]' : '[用户补充指令]'
+    const followUpPrompt = `${label}\n${params.instruction.trim()}`
     const last = messages[messages.length - 1]
     if (last && last.role === 'user') {
       last.content = `${last.content}\n\n${followUpPrompt}`

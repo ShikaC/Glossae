@@ -208,8 +208,16 @@ test('M2 截图覆盖层 -> OCR 编辑确认 -> 双通道解释与 415 自动降
 
     const capturePage2 = await waitForSurfacePage(electronApp, 'surface=capture')
     await capturePage2.getByRole('button', { name: /截取当前屏|Capture Screen/ }).click()
-    await capturePage2.getByRole('button', { name: /解释图片|Explain Image/ }).click()
+    // 通过“提问”选项输入针对图片的问题并发送，验证 415 降级仍完整保留提问与结果展示
+    await capturePage2.getByRole('button', { name: /^提问$|^Ask$/ }).click()
+    const askInput = capturePage2.getByLabel(/图片提问输入框|Image question input/)
+    await expect(askInput).toBeVisible()
+    await askInput.fill('这张图的核心概念是什么？')
+    await capturePage2.getByRole('button', { name: /^发送$|^Send$/ }).click()
 
+    await expect(resultPage.getByText('问图片：这张图的核心概念是什么？')).toBeVisible({
+      timeout: 15000,
+    })
     await expect(
       resultPage.getByText('这是视觉接口返回 415 后自动降级为 OCR 文字通道完成的解释。'),
     ).toBeVisible({ timeout: 15000 })

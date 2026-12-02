@@ -683,6 +683,58 @@ describe('M2 截图与 OCR 全链路集成测试（AC-04/05/31/32/41/49/62/67/71
     expect(h.providerPort.requests[1]?.imageDataUrl).toMatch(/^data:image\/png;base64,/)
     expect(h.pipelineEvents.dones[0]?.answer.title).toBe('重试成功')
   })
+
+  it('基于图片提问：capture:explain 携带 instruction 时透传至首轮提示词并在结果视图展示 promptInstruction', async () => {
+    const h = createM2Harness({
+      vision: true,
+      ocrHandler: async () => 'Error: ECONNREFUSED 127.0.0.1:5432',
+      providerScripts: [
+        async function* () {
+          yield {
+            type: 'text',
+            text: JSON.stringify({
+              title: '连接被拒绝',
+              kind: 'sentence',
+              coreMeaning: '本地 PostgreSQL 服务未启动或未监听 5432 端口。',
+              keyPoints: ['检查数据库进程状态'],
+              evidenceSpan: 'Error: ECONNREFUSED 127.0.0.1:5432',
+              confidence: 'high',
+              alternatives: [],
+              domain: 'Backend',
+            }),
+          }
+        },
+      ],
+    })
+
+    const session = await h.captureService.startCapture()
+    await h.captureService.completeCapture(
+      {
+        sessionId: session.sessionId,
+        mode: 'region',
+        displayRects: [
+          { displayId: 1, scaleFactor: 2, rect: { x: 0, y: 0, width: 400, height: 180 } },
+        ],
+      },
+      101,
+    )
+
+    await h.captureService.explainCapture(
+      { sessionId: session.sessionId, instruction: '这个报错怎么修？' },
+      101,
+    )
+
+    expect(h.pipelineEvents.opens).toHaveLength(1)
+    expect(h.pipelineEvents.opens[0]?.view.promptInstruction).toBe('这个报错怎么修？')
+
+    const reqId = h.pipelineEvents.opens[0]!.requestId
+    h.requestPipeline.handleResultReady(reqId)
+    await viWaitFor(() => h.pipelineEvents.dones.length === 1)
+
+    const userMsg = h.providerPort.requests[0]?.messages[0]?.content ?? ''
+    expect(userMsg).toContain('[用户提问]')
+    expect(userMsg).toContain('这个报错怎么修？')
+  })
 })
 
 async function viWaitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {

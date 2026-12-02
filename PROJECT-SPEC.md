@@ -200,7 +200,7 @@ Windows 真机验收环境在 M1b 完成后提供即可。M1-W 使用 CI 产出�
 - 拖拽框选区域，松开鼠标完成选择；跨屏框选由承载工具栏的覆盖层按各显示器物理坐标与 `scaleFactor` 计算每屏矩形，主进程按这些矩形裁剪并合并。
 - `Esc` 取消，`Enter` 确认当前选区。
 - `capture:complete` 在鼠标松开、`Enter` 确认，以及切换选区/整屏或目标显示器后重新发送；每次提交同一 `sessionId` 的最新 `mode` 与 `displayRects`。主进程为每次提交分配递增的 `imageRevision`；同一会话同一时刻只接受一个抓取任务，后续提交替换待处理任务，旧任务完成后丢弃。只有最新 `imageRevision` 可以写入该会话的图片、`mode` 与 `displayRects`；写入图片时清除旧 OCR 副本并递增 `ocrRevision`。截图工具栏只在最新 `capture:completed` 成功后出现。抓取或合成失败时恢复全部覆盖层并返回 `E_CAPTURE_FAILED`，会话保留供重新框选。
-- 框选完成后显示截图工具栏：解释图片、提取文字、复制图片；用户可以在发送前切换“整屏”。
+- 框选完成后显示截图工具栏（视觉规范与划词悬浮工具栏完全一致，自动适配浅/深色主题）：解释图片、提问（基于图片提问）、提取文字、复制图片、重选、取消；用户可以在发送前切换“整屏”。点击“提问”时，视觉模型直接在工具栏下方展开内联提问输入框并随图发送 `capture:explain { sessionId, instruction }`；非视觉模型先展示明确的非视觉警告提示并通过本地 OCR 提取文本，由用户编辑确认文本并输入问题后通过 `capture:explain { sessionId, ocrText, instruction }` 以纯文本方式发送。
 - 截图与 OCR 文本只在内存中保存；主进程按 `sessionId` 持有裁剪图与 OCR 结果，结果面板关闭、截图覆盖层关闭且未进入结果面板、用户明确丢弃、取消截图或应用退出时释放；请求结束不释放，以支持查看 OCR 与切换模型重试。`ContextSnapshot` 只记录 `captureSessionId`，图片与 OCR 副本由主进程按会话取用，`capture:explain` 不重复携带图片数据。`capture:ocr` 与 `capture:explain` 的文字通道共用同一会话 OCR 副本，已有副本时直接复用。主进程为每个 `CaptureSession` 维护一份未冻结的 capture 语境草稿；`capture:ocr` 开始时记录 `imageRevision` 与 `ocrRevision`，结果返回时仅在两个版本仍为最新时写入 OCR 副本与该草稿的 `ContextSnapshot.selection`，迟到结果不写入、不推送。`capture:explain` 在模型请求启动前把该草稿冻结为请求快照，冻结前按最终 `selection` 重新计算预算。
 - `capture:explain` 成功创建模型请求后关闭全部截图覆盖层，`CaptureSession` 保留到结果面板关闭或用户明确丢弃；文字通道等待 OCR 确认期间保持覆盖层打开。截图覆盖层只有在即将进入结果面板时才关闭，因此“覆盖层关闭且未进入结果面板”等同于取消并释放会话。
 - 截图会话或裁剪失败进入 `CaptureFailed` 时保留会话、可用原图与覆盖层，用户可重新框选或取消；OCR 失败进入 `CaptureFailed` 时保留最新 `CaptureComplete` 与图片，用户可重试或返回截图工具栏。取消、关闭覆盖层或明确丢弃时才释放。
@@ -1187,7 +1187,7 @@ core     → 无 Electron、无 Node 内置模块、无网络、无第三方运�
 | `capture:cancel` | capture → main | `{ sessionId }` |
 | `capture:ocr` | capture → main | `{ sessionId }` |
 | `capture:ocrResult` | main → capture | `{ sessionId, imageRevision, ocrRevision, text?, error?: AppError }` |
-| `capture:explain` | capture → main | `{ sessionId, ocrText? }` |
+| `capture:explain` | capture → main | `{ sessionId, ocrText?, instruction? }` |
 | `capture:copyImage` | capture → main | `{ sessionId }` |
 | `capture:copyText` | capture → main | `{ sessionId, text }` |
 | `search:open` | renderer → main | `{ query, engineId?, selectionId? }` |

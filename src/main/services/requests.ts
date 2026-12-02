@@ -79,6 +79,8 @@ interface ActiveConversationState {
   captureImageDataUrl?: string
   /** M2 截图本地 OCR 展示与降级副本（绝不落盘，面板关闭时释放） */
   captureOcrText?: string | null
+  /** M2 截图“基于图片提问”的首轮用户提问 */
+  captureInstruction?: string
   currentRequestId: string
   requests: Map<string, ManagedRequestRecord>
   historyTurns: ConversationTurn[]
@@ -115,8 +117,10 @@ function buildResultContextView(
   snapshot: ContextSnapshot,
   preparation: ResultContextView['preparation'] = 'ready',
   ocrText?: string | null,
+  promptInstruction?: string,
 ): ResultContextView {
   const normalizedOcr = ocrText?.trim() || ''
+  const normalizedInstruction = promptInstruction?.trim() || ''
   return {
     mode: snapshot.mode,
     origin: snapshot.origin,
@@ -127,6 +131,7 @@ function buildResultContextView(
     hasDocumentText: Boolean(snapshot.documentText),
     hasOcrText: normalizedOcr.length > 0,
     ...(normalizedOcr.length > 0 ? { ocrText: normalizedOcr } : {}),
+    ...(normalizedInstruction.length > 0 ? { promptInstruction: normalizedInstruction } : {}),
     selectionPreview: sliceByCodePoints(snapshot.selection, SELECTION_PREVIEW_MAX_LENGTH),
     preparation,
   }
@@ -233,12 +238,14 @@ export class RequestPipelineService {
     const requestId = randomUUID()
     const now = new Date().toISOString()
 
+    const normalizedInstruction = payload.instruction?.trim() || undefined
     const requestRecord: ManagedRequestRecord = {
       requestId,
       baseRequestId: requestId,
       requestKind: 'first',
       actionId: 'explain',
       selectionId: null,
+      ...(normalizedInstruction ? { instruction: normalizedInstruction } : {}),
       includeDocumentText: false,
       includeImage: payload.includeImage,
       status: 'binding',
@@ -263,6 +270,7 @@ export class RequestPipelineService {
       anchorBounds: payload.anchorBounds,
       captureImageDataUrl: payload.imageDataUrl,
       captureOcrText: payload.ocrText,
+      captureInstruction: normalizedInstruction,
       currentRequestId: requestId,
       requests: new Map([[requestId, requestRecord]]),
       historyTurns: [],
@@ -538,6 +546,7 @@ export class RequestPipelineService {
         this.conversation.session.contextSnapshot,
         'ready',
         this.conversation.captureOcrText,
+        this.conversation.captureInstruction,
       ),
     }
 
