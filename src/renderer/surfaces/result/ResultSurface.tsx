@@ -28,9 +28,75 @@ interface ConversationTurnItem {
   startedMeta: AiStartedPayload | null
   rawTextBuffer: string
   reasoningBuffer: string
+  hadStreamDeltas: boolean
+  revealedChars: number
   answer: AnswerPayload | null
   error: AppError | null
   streaming: boolean
+}
+
+function sliceProgressiveAnswer(params: {
+  coreMeaning: string
+  keyPoints: readonly string[]
+  evidenceSpan: string
+  limit: number
+}): {
+  coreMeaning: string
+  keyPoints: string[]
+  evidenceSpan: string
+  activeSection: 'core' | 'keyPoints' | 'evidence' | 'done'
+} {
+  let remaining = Math.max(0, params.limit)
+  const coreLen = params.coreMeaning.length
+  if (remaining < coreLen) {
+    return {
+      coreMeaning: params.coreMeaning.slice(0, remaining),
+      keyPoints: [],
+      evidenceSpan: '',
+      activeSection: 'core',
+    }
+  }
+  remaining -= coreLen
+
+  const visiblePoints: string[] = []
+  for (const point of params.keyPoints) {
+    if (remaining <= 0) {
+      return {
+        coreMeaning: params.coreMeaning,
+        keyPoints: visiblePoints,
+        evidenceSpan: '',
+        activeSection: visiblePoints.length > 0 ? 'keyPoints' : 'core',
+      }
+    }
+    if (remaining < point.length) {
+      visiblePoints.push(point.slice(0, remaining))
+      return {
+        coreMeaning: params.coreMeaning,
+        keyPoints: visiblePoints,
+        evidenceSpan: '',
+        activeSection: 'keyPoints',
+      }
+    }
+    visiblePoints.push(point)
+    remaining -= point.length
+  }
+
+  const evidenceLen = params.evidenceSpan.length
+  if (remaining < evidenceLen) {
+    return {
+      coreMeaning: params.coreMeaning,
+      keyPoints: visiblePoints,
+      evidenceSpan: params.evidenceSpan.slice(0, remaining),
+      activeSection: 'evidence',
+    }
+  }
+
+  return {
+    coreMeaning: params.coreMeaning,
+    keyPoints: visiblePoints,
+    evidenceSpan: params.evidenceSpan,
+    activeSection: 'done',
+  }
 }
 
 function getActionLabels(
@@ -123,6 +189,8 @@ export function ResultSurface() {
             startedMeta: null,
             rawTextBuffer: '',
             reasoningBuffer: '',
+            hadStreamDeltas: false,
+            revealedChars: 0,
             answer: null,
             error: null,
             streaming: true,
@@ -141,6 +209,8 @@ export function ResultSurface() {
                     startedMeta: null,
                     rawTextBuffer: '',
                     reasoningBuffer: '',
+                    hadStreamDeltas: false,
+                    revealedChars: 0,
                     answer: null,
                     error: null,
                     streaming: true,
@@ -158,6 +228,8 @@ export function ResultSurface() {
               startedMeta: null,
               rawTextBuffer: '',
               reasoningBuffer: '',
+              hadStreamDeltas: false,
+              revealedChars: 0,
               answer: null,
               error: null,
               streaming: true,
@@ -184,6 +256,8 @@ export function ResultSurface() {
                 answer: null,
                 rawTextBuffer: '',
                 reasoningBuffer: '',
+                hadStreamDeltas: false,
+                revealedChars: 0,
               }
             : item,
         ),
@@ -196,10 +270,18 @@ export function ResultSurface() {
         prev.map((item) => {
           if (item.requestId !== payload.requestId) return item
           if (payload.type === 'text') {
-            return { ...item, rawTextBuffer: item.rawTextBuffer + payload.text }
+            return {
+              ...item,
+              hadStreamDeltas: true,
+              rawTextBuffer: item.rawTextBuffer + payload.text,
+            }
           }
           if (payload.type === 'reasoning') {
-            return { ...item, reasoningBuffer: item.reasoningBuffer + payload.text }
+            return {
+              ...item,
+              hadStreamDeltas: true,
+              reasoningBuffer: item.reasoningBuffer + payload.text,
+            }
           }
           return item
         }),
@@ -216,6 +298,11 @@ export function ResultSurface() {
                 answer: payload.answer,
                 streaming: false,
                 error: null,
+                // 关闭流式输出或被中断时直接完整呈现，流式模式则交由 rAF 平滑推进至全文
+                revealedChars:
+                  !item.hadStreamDeltas || payload.answer.interrupted
+                    ? Number.MAX_SAFE_INTEGER
+                    : item.revealedChars,
               }
             : item,
         ),
@@ -275,6 +362,44 @@ export function ResultSurface() {
     threadEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
   }, [turns])
 
+  // 平滑流式字符推进器：即使高速模型或代理按批次吐出 chunk，也以 60fps 连续逐字呈现，消除“停顿后整块弹出”的割裂感
+  useEffect(() => {
+    const latest = turns[turns.length - 1]
+    if (!latest || latest.error || latest.answer?.interrupted) return
+    if (latest.answer && !latest.hadStreamDeltas) return
+
+    const preview = latest.answer ? null : extractStreamingAnswerPreview(latest.rawTextBuffer)
+    const targetCore = latest.answer ? latest.answer.coreMeaning : (preview?.coreMeaning ?? '')
+    const targetPoints = latest.answer ? latest.answer.keyPoints : (preview?.keyPoints ?? [])
+    const targetEvidence = latest.answer
+      ? latest.answer.evidenceSpan
+      : (preview?.evidenceSpan ?? '')
+    const totalTarget =
+      targetCore.length +
+      targetPoints.reduce((sum, item) => sum + item.length, 0) +
+      targetEvidence.length
+
+    if (latest.revealedChars >= totalTarget) return
+
+    const rafId = window.requestAnimationFrame(() => {
+      setTurns((prev) =>
+        prev.map((item) => {
+          if (item.requestId !== latest.requestId) return item
+          const backlog = totalTarget - item.revealedChars
+          if (backlog <= 0) return item
+          // 动态追赶步长：少量字符柔和逐字，长文本自动提速确保 0.3–0.5s 内平滑收尾
+          const step = Math.max(2, Math.ceil(backlog / 14))
+          return {
+            ...item,
+            revealedChars: Math.min(totalTarget, item.revealedChars + step),
+          }
+        }),
+      )
+    })
+
+    return () => window.cancelAnimationFrame(rafId)
+  }, [turns])
+
   const activeTurn = turns[turns.length - 1]
   const firstTurn = turns[0]
   if (!openPayload || !activeTurn || !firstTurn) {
@@ -307,6 +432,8 @@ export function ResultSurface() {
               ...item,
               rawTextBuffer: '',
               reasoningBuffer: '',
+              hadStreamDeltas: false,
+              revealedChars: 0,
               answer: null,
               error: null,
               streaming: true,
@@ -415,31 +542,65 @@ export function ResultSurface() {
           {turns.map((turn) => {
             const labels = getActionLabels(turn.actionId, isZh)
             const preview = turn.answer ? null : extractStreamingAnswerPreview(turn.rawTextBuffer)
-            const streamingKeyPoints = preview?.keyPoints ?? []
-            const streamingEvidence = preview?.evidenceSpan ?? null
+            const targetCore = turn.answer ? turn.answer.coreMeaning : (preview?.coreMeaning ?? '')
+            const targetPoints = turn.answer ? turn.answer.keyPoints : (preview?.keyPoints ?? [])
+            const targetEvidence = turn.answer
+              ? turn.answer.evidenceSpan
+              : (preview?.evidenceSpan ?? '')
+            const totalTargetChars =
+              targetCore.length +
+              targetPoints.reduce((sum, item) => sum + item.length, 0) +
+              targetEvidence.length
+
+            const isNonStreamInstant = Boolean(
+              turn.answer && (!turn.hadStreamDeltas || turn.answer.interrupted),
+            )
+            const isRevealing = !isNonStreamInstant && turn.revealedChars < totalTargetChars
+            const isVisuallyActive = turn.streaming || isRevealing
+            const progressive = isNonStreamInstant
+              ? {
+                  coreMeaning: targetCore,
+                  keyPoints: targetPoints,
+                  evidenceSpan: targetEvidence,
+                  activeSection: 'done' as const,
+                }
+              : sliceProgressiveAnswer({
+                  coreMeaning: targetCore,
+                  keyPoints: targetPoints,
+                  evidenceSpan: targetEvidence,
+                  limit: turn.revealedChars,
+                })
+
+            const hasStartedText =
+              turn.answer !== null ||
+              (preview !== null && preview.coreMeaning !== null) ||
+              progressive.coreMeaning.length > 0
+            const showCoreCursor =
+              isVisuallyActive &&
+              (progressive.activeSection === 'core' ||
+                (turn.streaming && !turn.answer && (!preview || !preview.coreMeaningDone)))
+            const showKeyPointCursor =
+              isVisuallyActive &&
+              progressive.keyPoints.length > 0 &&
+              (progressive.activeSection === 'keyPoints' ||
+                (turn.streaming && !turn.answer && !preview?.keyPointsDone))
+            const showEvidenceCursor =
+              isVisuallyActive &&
+              progressive.evidenceSpan.length > 0 &&
+              (progressive.activeSection === 'evidence' ||
+                (turn.streaming && !turn.answer && !preview?.evidenceSpanDone))
+            const showTailProgress =
+              turn.streaming &&
+              !turn.answer &&
+              !isRevealing &&
+              Boolean(preview?.coreMeaningDone) &&
+              !showKeyPointCursor &&
+              !showEvidenceCursor
+            const showCompletedMeta = Boolean(turn.answer) && !isRevealing
             const userBubbleText =
               turn.requestKind === 'first'
                 ? formatFirstUserMessage(turn.actionId, turn.promptText, isZh)
                 : turn.promptText || (isZh ? '继续追问' : 'Follow-up')
-            const showCoreCursor =
-              turn.streaming && !turn.answer && (!preview || !preview.coreMeaningDone)
-            const showKeyPointCursor =
-              turn.streaming &&
-              !turn.answer &&
-              Boolean(preview?.coreMeaningDone) &&
-              streamingKeyPoints.length > 0 &&
-              !preview?.keyPointsDone
-            const showEvidenceCursor =
-              turn.streaming &&
-              !turn.answer &&
-              streamingEvidence !== null &&
-              !preview?.evidenceSpanDone
-            const showTailProgress =
-              turn.streaming &&
-              !turn.answer &&
-              Boolean(preview?.coreMeaningDone) &&
-              !showKeyPointCursor &&
-              !showEvidenceCursor
             return (
               <div key={turn.requestId} className={styles.turnGroup}>
                 <div className={styles.messageRowUser}>
@@ -458,7 +619,15 @@ export function ResultSurface() {
                   >
                     {turn.reasoningBuffer && (
                       <details className={styles.reasoningBox}>
-                        <summary>{isZh ? '模型推理过程' : 'Model Reasoning'}</summary>
+                        <summary>
+                          {turn.streaming && !hasStartedText
+                            ? isZh
+                              ? `模型思考中…（已输出 ${turn.reasoningBuffer.length} 字）`
+                              : `Thinking… (${turn.reasoningBuffer.length} chars)`
+                            : isZh
+                              ? '模型推理过程'
+                              : 'Model Reasoning'}
+                        </summary>
                         <div className={styles.reasoningContent}>{turn.reasoningBuffer}</div>
                       </details>
                     )}
@@ -479,13 +648,24 @@ export function ResultSurface() {
                             : labels.primary}
                         </div>
                         <div className={styles.coreText}>
-                          {turn.answer ? (
-                            turn.answer.coreMeaning ||
-                            (isZh ? '（已中断，暂无内容）' : '(Interrupted, empty)')
-                          ) : preview && preview.coreMeaning !== null ? (
+                          {hasStartedText ? (
                             <>
-                              {preview.coreMeaning}
+                              {progressive.coreMeaning ||
+                                (turn.answer
+                                  ? isZh
+                                    ? '（已中断，暂无内容）'
+                                    : '(Interrupted, empty)'
+                                  : '')}
                               {showCoreCursor && (
+                                <span className={styles.streamingCursor} aria-hidden="true" />
+                              )}
+                            </>
+                          ) : turn.reasoningBuffer ? (
+                            <>
+                              {isZh
+                                ? `思考中（${turn.reasoningBuffer.length} 字）…`
+                                : `Thinking (${turn.reasoningBuffer.length} chars)…`}
+                              {turn.streaming && (
                                 <span className={styles.streamingCursor} aria-hidden="true" />
                               )}
                             </>
@@ -501,52 +681,46 @@ export function ResultSurface() {
                       </div>
                     )}
 
-                    {!turn.error &&
-                      ((turn.answer && turn.answer.keyPoints.length > 0) ||
-                        (!turn.answer && streamingKeyPoints.length > 0)) && (
-                        <div>
-                          <div className={styles.sectionLabel}>{labels.keyPoints}</div>
-                          <ul className={styles.keyPoints}>
-                            {(turn.answer ? turn.answer.keyPoints : streamingKeyPoints).map(
-                              (point, index, list) => (
-                                <li key={`${index}-${point.slice(0, 12)}`}>
-                                  {point}
-                                  {showKeyPointCursor && index === list.length - 1 && (
-                                    <span className={styles.streamingCursor} aria-hidden="true" />
-                                  )}
-                                </li>
-                              ),
-                            )}
-                          </ul>
-                        </div>
-                      )}
+                    {!turn.error && progressive.keyPoints.length > 0 && (
+                      <div>
+                        <div className={styles.sectionLabel}>{labels.keyPoints}</div>
+                        <ul className={styles.keyPoints}>
+                          {progressive.keyPoints.map((point, index, list) => (
+                            <li key={`${index}-${point.slice(0, 12)}`}>
+                              {point}
+                              {showKeyPointCursor && index === list.length - 1 && (
+                                <span className={styles.streamingCursor} aria-hidden="true" />
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
 
-                    {!turn.error &&
-                      ((turn.answer && turn.answer.evidenceSpan) ||
-                        (!turn.answer && streamingEvidence)) && (
-                        <div className={styles.evidenceBox}>
-                          <div className={styles.evidenceHeader}>
-                            <span className={styles.sectionLabel}>
-                              {isZh ? '证据片段' : 'Evidence'}
-                            </span>
-                            {turn.answer && (
-                              <button
-                                type="button"
-                                className={styles.btn}
-                                onClick={() => void handleLocateEvidence(turn.requestId)}
-                              >
-                                {isZh ? '定位原文' : 'Locate Source'}
-                              </button>
-                            )}
-                          </div>
-                          <p className={styles.evidenceQuote}>
-                            {turn.answer ? turn.answer.evidenceSpan : streamingEvidence}
-                            {showEvidenceCursor && (
-                              <span className={styles.streamingCursor} aria-hidden="true" />
-                            )}
-                          </p>
+                    {!turn.error && progressive.evidenceSpan && (
+                      <div className={styles.evidenceBox}>
+                        <div className={styles.evidenceHeader}>
+                          <span className={styles.sectionLabel}>
+                            {isZh ? '证据片段' : 'Evidence'}
+                          </span>
+                          {showCompletedMeta && (
+                            <button
+                              type="button"
+                              className={styles.btn}
+                              onClick={() => void handleLocateEvidence(turn.requestId)}
+                            >
+                              {isZh ? '定位原文' : 'Locate Source'}
+                            </button>
+                          )}
                         </div>
-                      )}
+                        <p className={styles.evidenceQuote}>
+                          {progressive.evidenceSpan}
+                          {showEvidenceCursor && (
+                            <span className={styles.streamingCursor} aria-hidden="true" />
+                          )}
+                        </p>
+                      </div>
+                    )}
 
                     {showTailProgress && (
                       <div className={styles.metaRow}>
@@ -556,7 +730,7 @@ export function ResultSurface() {
                       </div>
                     )}
 
-                    {turn.answer && (
+                    {showCompletedMeta && turn.answer && (
                       <div className={styles.metaRow}>
                         <span className={styles.badge}>
                           {isZh ? '置信度' : 'Confidence'}: {turn.answer.confidence}

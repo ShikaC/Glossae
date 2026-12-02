@@ -525,6 +525,11 @@ export class RequestPipelineService {
       sawProviderUsage: false,
     }
     let reasoningChars = ''
+    let textChunkCount = 0
+    let reasoningChunkCount = 0
+    let firstChunkMs: number | null = null
+    let firstCoreMeaningMs: number | null = null
+    let firstJsonKey: string | null = null
 
     try {
       const streamEnabled = settings.streamOutput ?? true
@@ -545,7 +550,16 @@ export class RequestPipelineService {
           return
         }
         if (delta.type === 'text') {
+          textChunkCount += 1
+          if (firstChunkMs === null) firstChunkMs = Date.now() - startedAt
           record.rawStreamBuffer += delta.text
+          if (firstJsonKey === null) {
+            const keyMatch = /"([a-zA-Z0-9_]+)"\s*:/.exec(record.rawStreamBuffer)
+            if (keyMatch?.[1]) firstJsonKey = keyMatch[1]
+          }
+          if (firstCoreMeaningMs === null && /"coreMeaning"\s*:\s*"/.test(record.rawStreamBuffer)) {
+            firstCoreMeaningMs = Date.now() - startedAt
+          }
           if (streamEnabled) {
             this.callbacks.sendAiDelta({
               requestId: record.requestId,
@@ -554,6 +568,8 @@ export class RequestPipelineService {
             })
           }
         } else if (delta.type === 'reasoning') {
+          reasoningChunkCount += 1
+          if (firstChunkMs === null) firstChunkMs = Date.now() - startedAt
           reasoningChars += delta.text
           if (streamEnabled) {
             this.callbacks.sendAiDelta({
@@ -652,6 +668,7 @@ export class RequestPipelineService {
         promptVersion: actionDef.promptVersion ?? undefined,
         durationMs: Date.now() - startedAt,
         usage: { inputTokens: finalPromptTokens, outputTokens: finalCompletionTokens },
+        message: `stream=${String(streamEnabled)} chunks=${textChunkCount} reasoning=${reasoningChunkCount} firstMs=${String(firstChunkMs)} coreMs=${String(firstCoreMeaningMs)} firstKey=${String(firstJsonKey)}`,
       })
 
       this.callbacks.sendAiDone({ requestId: record.requestId, answer: finalAnswer })
