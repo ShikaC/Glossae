@@ -147,11 +147,15 @@ export const DRAFT_RETENTION_PRESETS: readonly SelectPresetOption<number>[] = [
 ]
 
 export const OBSIDIAN_FILENAME_PRESETS: readonly SelectPresetOption<string>[] = [
-  { value: '{{term}}.md', labelZh: '{{term}}.md（按术语命名）', labelEn: '{{term}}.md' },
+  {
+    value: '{{term}}.md',
+    labelZh: '按词条名称命名（推荐）',
+    labelEn: 'By Term Name (Recommended)',
+  },
   {
     value: '{{domain}}-{{term}}.md',
-    labelZh: '{{domain}}-{{term}}.md（领域 + 术语）',
-    labelEn: '{{domain}}-{{term}}.md',
+    labelZh: '按领域与词条命名',
+    labelEn: 'By Domain & Term',
   },
 ]
 

@@ -1216,81 +1216,131 @@ export function SettingsSurface() {
         )}
 
         {section === 'knowledge' && (
-          <section className={styles.card}>
-            <h2 className={styles.sectionTitle}>{t.nav.knowledge}</h2>
-
-            <div className={styles.actions}>
-              <span className={styles.badge}>
-                {t.knowledge.entriesCount}: {settings.knowledgeStatus.entryCount}
-              </span>
-              <span className={styles.badge}>
-                {t.knowledge.draftsCount}: {settings.knowledgeStatus.draftCount}
-              </span>
-              <span className={styles.badge}>
-                {t.knowledge.sqliteStatus}: {settings.knowledgeStatus.sqliteEnabled ? 'ON' : 'OFF'}
-              </span>
-            </div>
-
-            <div className={styles.field}>
-              <span className={styles.label}>{t.knowledge.jsonlPath}</span>
-              <code className={styles.codePreview}>{settings.knowledgeStatus.jsonlPath}</code>
-            </div>
-
-            <label className={styles.checkboxRow}>
-              <input
-                type="checkbox"
-                checked={settings.knowledge.obsidian.enabled}
-                onChange={(e) => {
-                  const nextKnowledge = {
-                    ...settings.knowledge,
-                    obsidian: { ...settings.knowledge.obsidian, enabled: e.target.checked },
-                  }
-                  setSettings({ ...settings, knowledge: nextKnowledge })
-                  void savePatch({ knowledge: nextKnowledge })
-                }}
-              />
-              <span>{t.knowledge.obsidianEnabled}</span>
-            </label>
-
-            <div className={styles.field}>
-              <span className={styles.label}>{t.knowledge.obsidianVault}</span>
-              <div className={styles.inlineRow}>
-                <input
-                  className={styles.input}
-                  style={{ flex: 1 }}
-                  readOnly
-                  placeholder={isZh ? '点击右侧按钮选择目录' : 'Click Choose Folder'}
-                  value={settings.knowledge.obsidian.vaultPath ?? ''}
-                />
-                <button type="button" className={styles.btn} onClick={() => void handlePickVault()}>
-                  {t.knowledge.pickVault}
+          <>
+            <section className={styles.card}>
+              <div className={styles.profileHeader}>
+                <h2 className={styles.sectionTitle}>{t.nav.knowledge}</h2>
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnSm}`}
+                  disabled
+                  title={isZh ? '将在 M4 知识库里程碑开放应用内浏览与审核' : 'Available in M4'}
+                >
+                  {isZh ? '在应用内查看词条（M4）' : 'Browse Entries (M4)'}
                 </button>
               </div>
-            </div>
+              <span className={styles.hint}>
+                {isZh
+                  ? '每次解释或翻译后会生成待审核词条，审核确认后收录进应用内知识库供随时查看与检索。'
+                  : 'Explanations generate pending drafts; approved entries are stored in the built-in knowledge base for browsing and search.'}
+              </span>
 
-            <div className={styles.fieldRow}>
+              <div className={styles.statGrid}>
+                <div className={styles.statCard}>
+                  <span className={styles.statValue}>{settings.knowledgeStatus.entryCount}</span>
+                  <span className={styles.statLabel}>{t.knowledge.entriesCount}</span>
+                </div>
+                <div className={styles.statCard}>
+                  <span className={styles.statValue}>{settings.knowledgeStatus.draftCount}</span>
+                  <span className={styles.statLabel}>{t.knowledge.draftsCount}</span>
+                </div>
+              </div>
+
               <label className={styles.field}>
-                <span className={styles.label}>{t.knowledge.obsidianFolder}</span>
+                <span className={styles.label}>
+                  {isZh ? '待审核词条保留时长' : t.knowledge.draftRetentionDays}
+                </span>
+                <select
+                  className={styles.select}
+                  aria-label={isZh ? '待审核词条保留时长' : t.knowledge.draftRetentionDays}
+                  value={String(settings.knowledge.draftRetentionDays)}
+                  onChange={(e) => {
+                    const nextKnowledge = {
+                      ...settings.knowledge,
+                      draftRetentionDays: Number(e.target.value),
+                    }
+                    setSettings({ ...settings, knowledge: nextKnowledge })
+                    void savePatch({ knowledge: nextKnowledge })
+                  }}
+                >
+                  {DRAFT_RETENTION_PRESETS.map((opt) => (
+                    <option key={opt.value} value={String(opt.value)}>
+                      {isZh ? opt.labelZh : opt.labelEn}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </section>
+
+            <section className={styles.card}>
+              <div className={styles.profileHeader}>
+                <h2 className={styles.sectionTitle}>
+                  {isZh ? '导出到 Obsidian' : 'Export to Obsidian'}
+                </h2>
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnSm}`}
+                  disabled
+                  title={isZh ? '将在 M4 知识库里程碑支持按需一键导出' : 'Available in M4'}
+                >
+                  {isZh ? '立即导出（M4）' : 'Export Now (M4)'}
+                </button>
+              </div>
+              <span className={styles.hint}>
+                {isZh
+                  ? '日常查看与检索完全在应用内完成；如需同步到 Obsidian 笔记库，可选择仓库目录并按需开启自动同步。'
+                  : 'Browse and search directly inside Glossae; optionally export or auto-sync approved entries to an Obsidian vault.'}
+              </span>
+
+              <label className={styles.checkboxRow}>
                 <input
-                  className={styles.input}
-                  value={settings.knowledge.obsidian.folder}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      knowledge: {
-                        ...settings.knowledge,
-                        obsidian: { ...settings.knowledge.obsidian, folder: e.target.value },
-                      },
-                    })
-                  }
+                  type="checkbox"
+                  checked={settings.knowledge.obsidian.enabled}
+                  onChange={(e) => {
+                    const nextKnowledge = {
+                      ...settings.knowledge,
+                      obsidian: { ...settings.knowledge.obsidian, enabled: e.target.checked },
+                    }
+                    setSettings({ ...settings, knowledge: nextKnowledge })
+                    void savePatch({ knowledge: nextKnowledge })
+                  }}
                 />
+                <span>
+                  {isZh
+                    ? '确认收录词条时自动同步到 Obsidian'
+                    : 'Auto-sync approved entries to Obsidian'}
+                </span>
               </label>
 
               <div className={styles.field}>
-                <span className={styles.label}>{t.knowledge.obsidianTemplate}</span>
+                <span className={styles.label}>
+                  {isZh ? 'Obsidian 仓库目录' : t.knowledge.obsidianVault}
+                </span>
+                <div className={styles.inlineRow}>
+                  <input
+                    className={styles.input}
+                    style={{ flex: 1 }}
+                    readOnly
+                    placeholder={isZh ? '点击右侧按钮选择 Obsidian 目录' : 'Click Choose Folder'}
+                    value={settings.knowledge.obsidian.vaultPath ?? ''}
+                  />
+                  <button
+                    type="button"
+                    className={styles.btn}
+                    onClick={() => void handlePickVault()}
+                  >
+                    {t.knowledge.pickVault}
+                  </button>
+                </div>
+              </div>
+
+              <div className={styles.field}>
+                <span className={styles.label}>
+                  {isZh ? '导出笔记命名方式' : 'Export Note Naming'}
+                </span>
                 <select
                   className={styles.select}
-                  aria-label={t.knowledge.obsidianTemplate}
+                  aria-label={isZh ? '导出笔记命名方式' : 'Export Note Naming'}
                   value={
                     customFilenameMode ? 'custom' : settings.knowledge.obsidian.fileNameTemplate
                   }
@@ -1316,77 +1366,96 @@ export function SettingsSurface() {
                       {isZh ? opt.labelZh : opt.labelEn}
                     </option>
                   ))}
-                  <option value="custom">{isZh ? '自定义模板…' : 'Custom template…'}</option>
+                  <option value="custom">{isZh ? '自定义命名规则…' : 'Custom naming rule…'}</option>
                 </select>
-                {customFilenameMode && (
-                  <input
-                    className={styles.input}
-                    value={settings.knowledge.obsidian.fileNameTemplate}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        knowledge: {
-                          ...settings.knowledge,
-                          obsidian: {
-                            ...settings.knowledge.obsidian,
-                            fileNameTemplate: e.target.value,
+              </div>
+
+              <details className={styles.detailsBox}>
+                <summary className={styles.detailsSummary}>
+                  {isZh ? '高级导出与存储选项' : 'Advanced Export & Storage Options'}
+                </summary>
+                <div className={styles.detailsBody}>
+                  <label className={styles.field}>
+                    <span className={styles.label}>
+                      {isZh ? '导出子目录名称' : 'Export Subfolder Name'}
+                    </span>
+                    <input
+                      className={styles.input}
+                      aria-label={isZh ? '导出子目录名称' : 'Export Subfolder Name'}
+                      value={settings.knowledge.obsidian.folder}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          knowledge: {
+                            ...settings.knowledge,
+                            obsidian: { ...settings.knowledge.obsidian, folder: e.target.value },
                           },
-                        },
-                      })
-                    }
-                  />
-                )}
-              </div>
-            </div>
+                        })
+                      }
+                    />
+                  </label>
 
-            <label className={styles.field}>
-              <span className={styles.label}>{t.knowledge.draftRetentionDays}</span>
-              <select
-                className={styles.select}
-                aria-label={t.knowledge.draftRetentionDays}
-                value={String(settings.knowledge.draftRetentionDays)}
-                onChange={(e) => {
-                  const nextKnowledge = {
-                    ...settings.knowledge,
-                    draftRetentionDays: Number(e.target.value),
-                  }
-                  setSettings({ ...settings, knowledge: nextKnowledge })
-                  void savePatch({ knowledge: nextKnowledge })
-                }}
-              >
-                {DRAFT_RETENTION_PRESETS.map((opt) => (
-                  <option key={opt.value} value={String(opt.value)}>
-                    {isZh ? opt.labelZh : opt.labelEn}
-                  </option>
-                ))}
-              </select>
-            </label>
+                  {customFilenameMode && (
+                    <label className={styles.field}>
+                      <span className={styles.label}>{t.knowledge.obsidianTemplate}</span>
+                      <input
+                        className={styles.input}
+                        value={settings.knowledge.obsidian.fileNameTemplate}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            knowledge: {
+                              ...settings.knowledge,
+                              obsidian: {
+                                ...settings.knowledge.obsidian,
+                                fileNameTemplate: e.target.value,
+                              },
+                            },
+                          })
+                        }
+                      />
+                    </label>
+                  )}
 
-            <div className={styles.field}>
-              <div className={styles.profileHeader}>
-                <span className={styles.label}>{t.knowledge.templatePreview}</span>
-                <button
-                  type="button"
-                  className={`${styles.btn} ${styles.btnSm}`}
-                  onClick={() => void handleCopyObsidianTemplate()}
-                >
-                  {t.knowledge.copyTemplate}
-                </button>
-              </div>
-              <pre className={styles.codePreview}>{OBSIDIAN_TEMPLATE_PREVIEW}</pre>
-            </div>
+                  <div className={styles.actions}>
+                    <button
+                      type="button"
+                      className={`${styles.btn} ${styles.btnPrimary}`}
+                      disabled={saving}
+                      onClick={() => void savePatch({ knowledge: settings.knowledge })}
+                    >
+                      {t.app.save}
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.btn}
+                      onClick={() => void handleCopyObsidianTemplate()}
+                    >
+                      {t.knowledge.copyTemplate}
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.btn}
+                      onClick={() =>
+                        void window.glossae.invoke('system:openPath', { kind: 'userData' })
+                      }
+                    >
+                      {t.about.openUserData}
+                    </button>
+                  </div>
 
-            <div className={styles.actions}>
-              <button
-                type="button"
-                className={`${styles.btn} ${styles.btnPrimary}`}
-                disabled={saving}
-                onClick={() => void savePatch({ knowledge: settings.knowledge })}
-              >
-                {t.app.save}
-              </button>
-            </div>
-          </section>
+                  <details className={styles.detailsBox}>
+                    <summary className={styles.detailsSummary}>
+                      {isZh ? '查看导出笔记格式示例' : 'Preview Export Format'}
+                    </summary>
+                    <pre className={styles.codePreview} style={{ marginTop: 10 }}>
+                      {OBSIDIAN_TEMPLATE_PREVIEW}
+                    </pre>
+                  </details>
+                </div>
+              </details>
+            </section>
+          </>
         )}
 
         {section === 'shortcuts' && (

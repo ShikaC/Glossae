@@ -151,8 +151,9 @@ test('M0 完整端到端真机验收', async () => {
       })
       .toEqual({ activeProfileId: null, secretCount: 0 })
 
-    // 5. 知识库分组：长页面滚到底部验证悬浮 Toast 位于视口内、剪贴板复制模板、路径穿越拦截
+    // 5. 知识库分组：去代码化展示、展开高级导出选项验证悬浮 Toast、剪贴板复制模板与路径穿越拦截
     await page.getByRole('button', { name: /知识库|Knowledge/ }).click()
+    await page.getByText(/高级导出与存储选项|Advanced Export & Storage Options/).click()
 
     // 滚动主内容区到底部
     await page.evaluate(
@@ -180,7 +181,7 @@ test('M0 完整端到端真机验收', async () => {
     expect(copied).toContain('<!-- glossae:begin -->')
 
     // 输入路径穿越 ../escape 校验拒绝
-    const folderInput = page.locator('input:not([readonly]):not([type="checkbox"])').nth(0)
+    const folderInput = page.getByLabel(/导出子目录名称|Export Subfolder Name/)
     await folderInput.fill('../escape')
     await page.getByRole('button', { name: /保存更改|Save Changes/ }).click()
     await expect(page.getByRole('status')).toContainText('E_CONTRACT_INVALID')
