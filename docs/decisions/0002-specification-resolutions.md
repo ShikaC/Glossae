@@ -29,6 +29,7 @@
 17. 非设置窗口（`toolbar`、`result`、`search`、`knowledge`、`review`、`capture`）通过 `app:getRuntimeConfig` 获取只读 `RuntimeConfigView`，并监听 `app:runtimeConfigChanged` 同步语言、主题、快捷键、模型就绪状态、搜索引擎列表与知识库模板预览配置；`settings:get` 仍限定给 `settings` 窗口，`secrets`、`apiKeyRef` 与 `apiKeyLastFour` 保持与非设置窗口隔离。
 18. `ai:cancel` 与结果面板重载中断统一设置 `AnswerPayload.interrupted = true` 并通过 `ai:done` 下发，跳过自动草稿创建（`draft:create`），且允许通过 `result:retry` 重新发起请求并清除 `interrupted`；`ResultContextView.preparationReason` 增加 `'contextL2'` 表示 L2 采集等待状态。
 19. 实现前第四轮审计收口：`settings` 发送方白名单补齐 `clipboard:writeText` 以支持设置页“复制模板”；`ContextBuilding` 或 `Requesting` 阶段尚无文本时取消所下发的 `interrupted = true` 占位 `AnswerPayload` 使用选区/页面标题、动作默认 `kind`、空 `coreMeaning` 与 `confidence = 'low'`，且 `coreMeaning` 为空时禁用“更新术语”；链接抓取文档模式（`origin = 'link'`）跳过 L2 条带采集以保持准备态唯一；仓库从首个提交起按公开开源项目维护。
+20. 悬浮工具栏触发增强：`AppSettings` 新增 `selectionTriggerMode`（`'both' | 'hotkey' | 'auto'`，默认 `'both'`）与 `shortcuts.triggerToolbar`（默认 `'CommandOrControl+Shift+E'`），支持自动划词与快捷键主动呼出并存；快捷键呼出优先读取当前选区，读取为空时尝试模拟复制并恢复原剪贴板，既有设置文件通过幂等迁移无损补齐默认值。
 
 ## 结果
 

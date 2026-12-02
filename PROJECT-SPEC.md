@@ -152,7 +152,8 @@ Windows 真机验收环境在 M1b 完成后提供即可。M1-W 使用 CI 产出�
 
 **触发**
 
-- `selection-hook` 在任意应用中监听文本选区。
+- 支持三种触发模式（`selectionTriggerMode`）：`both`（默认，自动划词与快捷键同时可用）、`hotkey`（仅快捷键呼出）、`auto`（仅自动划词弹出）。
+- 自动划词启用时，`selection-hook` 在任意应用中监听文本选区；快捷键启用时，用户按下全局快捷键（默认 `CommandOrControl+Shift+E`，可在设置中修改）读取当前选区（读取为空时尝试剪贴板兜底并恢复原剪贴板），在当前选区或光标位置旁唤起工具栏。
 - 监听到选区后，主进程生成 `SelectionSnapshot`，向工具栏窗口发送 `selection:changed`。
 - 工具栏在选区附近出现，默认位于选区右下方；靠近屏幕边缘时自动翻转。
 - 工具栏以 `showInactive()` 显示，出现时保持当前应用焦点。
@@ -846,7 +847,7 @@ END;
 | 语境 | L1/L2/L3/L4 开关（L2 默认开启，设置中可关闭）、token 预算、OCR 语言 |
 | 搜索 | 引擎列表、启用状态、排序、默认引擎、自定义模板、测试打开、搜索数据清除 |
 | 知识库 | JSONL 状态与路径（只读）、Obsidian vault 路径、子目录、文件名模板、SQLite 索引状态（只读）、重建索引、草稿保留天数 |
-| 快捷键 | 截图快捷键、面板关闭键 |
+| 快捷键 | 工具栏触发方式（自动+快捷键 / 仅快捷键 / 仅自动）、呼出工具栏快捷键、截图快捷键、面板关闭键 |
 | 关于 | 版本、许可证、数据目录、日志目录 |
 
 首次启动时 `onboardingCompleted = false`，显示权限授权与模型配置引导；用户可以跳过，跳过后仍可在设置页继续配置。
@@ -1996,6 +1997,7 @@ export interface AppSettings {
   theme: 'light' | 'dark' | 'system'
   launchAtLogin: boolean
   onboardingCompleted: boolean
+  selectionTriggerMode: 'both' | 'hotkey' | 'auto'
   profiles: ModelProfile[]
   activeProfileId: string | null
   context: {
@@ -2017,6 +2019,7 @@ export interface AppSettings {
     sqlite: { enabled: boolean }
   }
   shortcuts: {
+    triggerToolbar: string
     capture: string
     closePanel: string
   }
@@ -2509,6 +2512,8 @@ export interface SearchState {
 
 | 项 | 默认值 |
 |---|---|
+| 工具栏触发方式 | `both`（自动划词 + 快捷键同时启用） |
+| 呼出工具栏快捷键 | `CommandOrControl+Shift+E` |
 | 截图快捷键 | `CommandOrControl+Shift+G` |
 | 面板关闭键 | `Esc` |
 | 语境预算 | 1,200 token |
