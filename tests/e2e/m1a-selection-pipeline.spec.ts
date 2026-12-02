@@ -154,9 +154,10 @@ test('M1a 划词 -> 工具栏 -> 流式结果面板 -> 追问真机端到端验�
     const resultPage = await resultWindowPromise
     await resultPage.waitForLoadState('domcontentloaded')
 
+    await expect(resultPage.getByText(/解释：最近大家都在讨论用 muse 写代码/)).toBeVisible()
     await expect(resultPage.getByText(/指代某款编程大模型代号/)).toBeVisible()
     await expect(resultPage.getByText(/常见于开发者技术社区讨论/)).toBeVisible()
-    await expect(resultPage.getByText(/最近大家都在讨论用 muse 写代码/)).toBeVisible()
+    await expect(resultPage.getByText(/最近大家都在讨论用 muse 写代码/).first()).toBeVisible()
     await expect(resultPage.getByText(/high/)).toBeVisible()
 
     // 4. 验证“复制”与“定位原文”写入系统剪贴板
@@ -176,7 +177,10 @@ test('M1a 划词 -> 工具栏 -> 流式结果面板 -> 追问真机端到端验�
     await followUpInput.fill('它擅长什么任务？')
     await resultPage.getByRole('button', { name: /发送|Send/ }).click()
 
+    await expect(resultPage.getByText('它擅长什么任务？')).toBeVisible()
     await expect(resultPage.getByText(/长上下文代码重构与调试/)).toBeVisible()
+    // 验证首轮对话在聊天会话中完整保留
+    await expect(resultPage.getByText(/指代某款编程大模型代号/)).toBeVisible()
   } finally {
     await electronApp.close()
     await new Promise<void>((resolve) => mockServer.close(() => resolve()))

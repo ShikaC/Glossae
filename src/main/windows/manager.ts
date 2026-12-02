@@ -53,7 +53,7 @@ const SURFACE_SPECS: Readonly<Record<WindowSurface, WindowSizeSpec>> = {
     resizable: true,
   },
   toolbar: {
-    width: 480,
+    width: 416,
     height: 260,
     frame: false,
     transparent: true,
@@ -218,8 +218,9 @@ export class WindowManager {
    * 在选区附近以 showInactive() 显示悬浮工具栏（不抢焦点），并推送选区与语境快照。
    */
   showToolbarAt(selection: SelectionSnapshot, context: ContextSnapshot): BrowserWindow {
+    this.hideUnfocusedSettingsOnMac()
     const entry = this.ensureSingleWindow('toolbar', { show: false })
-    this.positionNearAnchor(entry.window, selection.bounds)
+    this.positionNearAnchor(entry.window, selection.bounds, 'belowCenter')
     if (process.platform === 'darwin') {
       entry.window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
       entry.window.setAlwaysOnTop(true, 'pop-up-menu')
@@ -242,13 +243,31 @@ export class WindowManager {
     entry.window.hide()
   }
 
+  isToolbarVisible(): boolean {
+    const entry = this.singleWindows.get('toolbar')
+    return Boolean(entry && !entry.window.isDestroyed() && entry.window.isVisible())
+  }
+
+  isToolbarFocused(): boolean {
+    const entry = this.singleWindows.get('toolbar')
+    return Boolean(entry && !entry.window.isDestroyed() && entry.window.isFocused())
+  }
+
+  isPointInsideToolbar(pt: { x: number; y: number }): boolean {
+    const entry = this.singleWindows.get('toolbar')
+    if (!entry || entry.window.isDestroyed() || !entry.window.isVisible()) return false
+    const b = entry.window.getBounds()
+    return pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y && pt.y <= b.y + b.height
+  }
+
   /**
    * 以 showInactive() 打开结果面板（首次出现不抢焦点，AC-11），贴近选区定位并推送 result:open。
    */
   openResultPanel(payload: ResultOpenPayload, anchorBounds?: Rect): BrowserWindow {
+    this.hideUnfocusedSettingsOnMac()
     const entry = this.ensureSingleWindow('result', { show: false })
     if (!entry.window.isVisible() || payload.requestKind === 'first') {
-      this.positionNearAnchor(entry.window, anchorBounds)
+      this.positionNearAnchor(entry.window, anchorBounds, 'bottomRight')
     }
     if (process.platform === 'darwin') {
       entry.window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
@@ -267,15 +286,37 @@ export class WindowManager {
     entry.window.hide()
   }
 
-  private positionNearAnchor(win: BrowserWindow, anchorBounds?: Rect): void {
+  /**
+   * macOS 上当用户已在其他应用中工作、设置窗口仅停留在后台（未聚焦）时，
+   * 呼出浮层或点击结果面板前先静默隐藏该后台设置窗口，防止系统激活进程时把设置窗口拉到前台。
+   */
+  private hideUnfocusedSettingsOnMac(): void {
+    if (process.platform !== 'darwin' || process.env.GLOSSAE_E2E_HOOKS === '1') return
+    const settingsEntry = this.singleWindows.get('settings')
+    if (
+      settingsEntry &&
+      !settingsEntry.window.isDestroyed() &&
+      settingsEntry.window.isVisible() &&
+      !settingsEntry.window.isFocused()
+    ) {
+      settingsEntry.window.hide()
+    }
+  }
+
+  private positionNearAnchor(
+    win: BrowserWindow,
+    anchorBounds?: Rect,
+    align: 'bottomRight' | 'belowCenter' = 'bottomRight',
+  ): void {
     const cursor = screen.getCursorScreenPoint()
     const anchor: Rect = anchorBounds ?? { x: cursor.x, y: cursor.y, width: 12, height: 18 }
     const display = screen.getDisplayNearestPoint({ x: anchor.x, y: anchor.y })
     const [width, height] = win.getSize()
     const pos = computeFloatingWindowPosition({
       anchorBounds: anchor,
-      windowSize: { width: width ?? 480, height: height ?? 320 },
+      windowSize: { width: width ?? 416, height: height ?? 320 },
       workArea: display.workArea,
+      align,
     })
     win.setPosition(pos.x, pos.y, false)
   }
@@ -332,6 +373,8 @@ export class WindowManager {
       minHeight: spec.minHeight,
       frame: spec.frame,
       transparent: spec.transparent ?? false,
+      // 透明无边框浮层关闭系统原生窗口阴影，避免 macOS 窗口服务器绘制偏移的椭圆灰线残影
+      hasShadow: !(spec.transparent ?? false),
       ...(spec.transparent
         ? {}
         : { backgroundColor: nativeTheme.shouldUseDarkColors ? '#11141a' : '#f7f8fa' }),

@@ -156,6 +156,16 @@ describe('M1a: 提示词构造与悬浮窗口多边缘定位', () => {
     expect(nearBottomRight.y).toBeLessThanOrEqual(workArea.height - 200)
     expect(nearBottomRight.x).toBeGreaterThanOrEqual(0)
     expect(nearBottomRight.y).toBeGreaterThanOrEqual(0)
+
+    // 工具栏 belowCenter 居中贴近选区：靠近右侧边缘时仅向内夹紧，不甩到左侧远处
+    const toolbarNearRight = computeFloatingWindowPosition({
+      anchorBounds: { x: 1080, y: 240, width: 80, height: 26 },
+      windowSize: { width: 416, height: 260 },
+      workArea,
+      align: 'belowCenter',
+    })
+    // 选区中心 1120 -> 1120 - 208 = 912（紧贴选区下方正中，未被甩到 656）
+    expect(toolbarNearRight).toEqual({ x: 912, y: 274 })
   })
 
   it('按 posLevel 解析原生划词坐标，忽略未填充的 (0, 0) startTop/endBottom 避免偏移到左上角', () => {

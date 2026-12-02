@@ -30,13 +30,28 @@ export interface ElectronSelectionAdapterOptions {
   windowPort: WindowPort
   logger?: StructuredLogger
   onExternalScroll?: () => void
+  onExternalMouseDown?: (point: Point2D) => void
+  onExternalKeyDown?: (info: { key: string; isModifier: boolean }) => void
   enableClipboardFallback?: boolean
 }
+
+const MODIFIER_UNI_KEYS = new Set([
+  'Shift',
+  'Control',
+  'Alt',
+  'Meta',
+  'CapsLock',
+  'Fn',
+  'Super',
+  'OS',
+])
 
 export class ElectronSelectionAdapter implements SelectionPort {
   private readonly windowPort: WindowPort
   private readonly logger?: StructuredLogger
   private readonly onExternalScroll?: () => void
+  private readonly onExternalMouseDown?: (point: Point2D) => void
+  private readonly onExternalKeyDown?: (info: { key: string; isModifier: boolean }) => void
   private readonly enableClipboardFallback: boolean
   private hook: SelectionHookInstance | null = null
   private lastCallback: ((snapshot: SelectionSnapshot, handle?: unknown) => void) | null = null
@@ -47,6 +62,8 @@ export class ElectronSelectionAdapter implements SelectionPort {
     this.windowPort = options.windowPort
     this.logger = options.logger
     this.onExternalScroll = options.onExternalScroll
+    this.onExternalMouseDown = options.onExternalMouseDown
+    this.onExternalKeyDown = options.onExternalKeyDown
     this.enableClipboardFallback = options.enableClipboardFallback ?? true
   }
 
@@ -78,6 +95,21 @@ export class ElectronSelectionAdapter implements SelectionPort {
 
       instance.on('mouse-wheel', () => {
         this.onExternalScroll?.()
+      })
+
+      instance.on('mouse-down', (data) => {
+        const pt = toDipPoint({ x: data.x, y: data.y })
+        if (pt) {
+          this.onExternalMouseDown?.(pt)
+        }
+      })
+
+      instance.on('key-down', (data) => {
+        const key = data.uniKey ?? ''
+        this.onExternalKeyDown?.({
+          key,
+          isModifier: MODIFIER_UNI_KEYS.has(key),
+        })
       })
 
       instance.on('error', (err: Error) => {

@@ -4,7 +4,7 @@
   padding: 6px;
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: center;
   gap: 6px;
   background: transparent;
 }
@@ -74,7 +74,7 @@
 
 .contextCard {
   width: 100%;
-  max-width: 456px;
+  max-width: 396px;
   padding: 12px 14px;
   border-radius: var(--radius-md);
   background: var(--bg-surface);

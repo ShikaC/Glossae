@@ -54,6 +54,16 @@
   white-space: nowrap;
 }
 
+.sourceBadge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  white-space: nowrap;
+}
+
 .closeBtn {
   border: 0;
   background: transparent;
@@ -77,7 +87,48 @@
   padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
+  background: var(--bg-app);
+}
+
+.turnGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.messageRowUser {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.userBubble {
+  max-width: 82%;
+  padding: 8px 12px;
+  border-radius: 14px 14px 4px 14px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.2);
+}
+
+.messageRowAssistant {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.assistantBubble {
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: 4px 14px 14px 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .sectionLabel {

@@ -142,7 +142,7 @@ export interface Messages {
 const ZH_CN: Messages = {
   app: {
     name: 'Glossae',
-    tagline: '桌面阅读助手 · M0 骨架',
+    tagline: '桌面阅读助手',
     loading: '正在加载配置…',
     save: '保存更改',
     saved: '已保存',
@@ -276,7 +276,7 @@ const ZH_CN: Messages = {
 const EN_US: Messages = {
   app: {
     name: 'Glossae',
-    tagline: 'Desktop Reading Assistant · M0 Skeleton',
+    tagline: 'Desktop Reading Assistant',
     loading: 'Loading configuration…',
     save: 'Save Changes',
     saved: 'Saved',

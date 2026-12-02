@@ -29,6 +29,7 @@ let tray: Tray | null = null
 let windowManager: WindowManager | null = null
 let selectionAdapter: ElectronSelectionAdapter | null = null
 let hotkeyAdapter: ElectronHotkeyAdapter | null = null
+let toolbarAppWatchTimer: ReturnType<typeof setInterval> | null = null
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 
@@ -44,6 +45,10 @@ if (!hasSingleInstanceLock) {
   })
 
   app.on('before-quit', () => {
+    if (toolbarAppWatchTimer) {
+      clearInterval(toolbarAppWatchTimer)
+      toolbarAppWatchTimer = null
+    }
     hotkeyAdapter?.unregisterAll()
     selectionAdapter?.stop()
     windowManager?.markQuitting()
@@ -146,15 +151,64 @@ function bootstrapMainProcess(): void {
     getApiKey: (profileId) => settingsService.getDecryptedApiKey(profileId),
   })
 
+  const stopToolbarAppWatch = () => {
+    if (toolbarAppWatchTimer) {
+      clearInterval(toolbarAppWatchTimer)
+      toolbarAppWatchTimer = null
+    }
+  }
+
+  const startToolbarAppWatch = (selection: SelectionSnapshot) => {
+    stopToolbarAppWatch()
+    if (process.env.GLOSSAE_E2E_HOOKS === '1') return
+
+    const expectedApp = selection.sourceApp.trim().toLowerCase()
+    const expectedAppId = (selection.sourceAppId ?? '').trim().toLowerCase()
+    let checking = false
+
+    toolbarAppWatchTimer = setInterval(() => {
+      if (checking) return
+      if (!windowManager?.isToolbarVisible()) {
+        stopToolbarAppWatch()
+        return
+      }
+      checking = true
+      void windowPort
+        .getActiveWindow()
+        .then((activeWin) => {
+          if (!activeWin) return
+          const activePid =
+            typeof activeWin.handle === 'object' && activeWin.handle !== null
+              ? (activeWin.handle as { pid?: number }).pid
+              : undefined
+          if (activePid === process.pid) return
+
+          const currentApp = activeWin.appName.trim().toLowerCase()
+          const currentAppId = (activeWin.appId ?? '').trim().toLowerCase()
+          const sameByName = Boolean(expectedApp && currentApp && expectedApp === currentApp)
+          const sameById = Boolean(expectedAppId && currentAppId && expectedAppId === currentAppId)
+          if (!sameByName && !sameById) {
+            selectionService.hideActiveToolbar({ force: true })
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          checking = false
+        })
+    }, 350)
+  }
+
   const selectionService = new SelectionContextService({
     settingsService,
     onSelectionShow: (selection, context) => {
       windowManager?.showToolbarAt(selection, context)
+      startToolbarAppWatch(selection)
     },
     onContextChanged: (context) => {
       windowManager?.sendToSurface('toolbar', 'context:changed', context)
     },
     onToolbarHide: (selectionId) => {
+      stopToolbarAppWatch()
       windowManager?.hideToolbar(selectionId)
     },
   })
@@ -233,6 +287,21 @@ function bootstrapMainProcess(): void {
     logger,
     onExternalScroll: () => {
       selectionService.hideActiveToolbar()
+    },
+    onExternalMouseDown: (point) => {
+      if (windowManager?.isToolbarVisible() && !windowManager.isPointInsideToolbar(point)) {
+        selectionService.hideActiveToolbar({ force: true })
+      }
+    },
+    onExternalKeyDown: ({ key, isModifier }) => {
+      if (!windowManager?.isToolbarVisible()) return
+      if (key === 'Escape') {
+        selectionService.hideActiveToolbar({ force: true })
+        return
+      }
+      if (!isModifier && !windowManager.isToolbarFocused()) {
+        selectionService.hideActiveToolbar({ force: true })
+      }
     },
   })
   selectionAdapter.start((snapshot, handle) => {

@@ -209,11 +209,13 @@ export class SelectionContextService {
   }
 
   /**
-   * 主进程检测到选区消失或页面滚动时隐藏工具栏（选区刚弹出 300ms 内忽略触控板惯性滚轮）。
+   * 主进程检测到选区消失、页面滚动、点击外部、按键或切换应用时隐藏工具栏。
+   * - 滚轮事件（force 未置位）保留 300ms 惯性防抖
+   * - 点击外部、按 Esc 或切换应用（force: true）立即隐藏
    */
-  hideActiveToolbar(): void {
+  hideActiveToolbar(options?: { force?: boolean }): void {
     if (!this.current) return
-    if (Date.now() - this.lastShownAt < SCROLL_HIDE_GRACE_MS) return
+    if (!options?.force && Date.now() - this.lastShownAt < SCROLL_HIDE_GRACE_MS) return
     const id = this.current.selection.id
     this.current = null
     this.onToolbarHide(id)

@@ -12,12 +12,26 @@ import { getMessages } from '@renderer/i18n/index'
 import styles from './ResultSurface.module.css'
 
 /**
- * 结果面板表面（M1a）：
- * - 收到 result:open 清空旧内容并发送 result:ready 握手
- * - 流式阶段用 extractStreamingCoreMeaning 增量展示主结论，推理片段折叠显示（AC-29）
+ * 结果面板表面（M1a · 多轮对话会话形式）：
+ * - 以聊天会话形式呈现：用户气泡展示“解释：voxi”或追问内容，助手气泡流式展示结构化回答与证据卡片
+ * - 收到 result:open 发送 result:ready 握手；首轮重置会话，追问在同一会话内追加新轮次
  * - 支持取消（AC-12）、重试（AC-70）、追问（AC-11 / AC-58）、复制、定位原文（AC-39）与回到原文（AC-55）
  * - M4 知识库操作（更新术语/审核并保存/查术语库）在 M1a 阶段不展示
  */
+
+interface ConversationTurnItem {
+  requestId: string
+  requestKind: 'first' | 'followUp'
+  actionId: ModelActionId
+  /** 首轮为选区预览文本，追问为用户输入的追问文本 */
+  promptText: string
+  startedMeta: AiStartedPayload | null
+  rawTextBuffer: string
+  reasoningBuffer: string
+  answer: AnswerPayload | null
+  error: AppError | null
+  streaming: boolean
+}
 
 function getActionLabels(
   actionId: ModelActionId,
@@ -43,22 +57,33 @@ function getActionLabels(
   }
 }
 
+function formatFirstUserMessage(
+  actionId: ModelActionId,
+  selectionPreview: string,
+  isZh: boolean,
+): string {
+  const { action } = getActionLabels(actionId, isZh)
+  const text = selectionPreview.trim()
+  if (!text) return action
+  return isZh ? `${action}：${text}` : `${action}: ${text}`
+}
+
 export function ResultSurface() {
   const [config, setConfig] = useState<RuntimeConfigView | null>(null)
   const [openPayload, setOpenPayload] = useState<ResultOpenPayload | null>(null)
   const [baseRequestId, setBaseRequestId] = useState<string | null>(null)
-  const [startedMeta, setStartedMeta] = useState<AiStartedPayload | null>(null)
-  const [rawTextBuffer, setRawTextBuffer] = useState('')
-  const [reasoningBuffer, setReasoningBuffer] = useState('')
-  const [answer, setAnswer] = useState<AnswerPayload | null>(null)
-  const [error, setError] = useState<AppError | null>(null)
-  const [streaming, setStreaming] = useState(false)
+  const [turns, setTurns] = useState<ConversationTurnItem[]>([])
   const [followUpOpen, setFollowUpOpen] = useState(false)
   const [followUpText, setFollowUpText] = useState('')
   const [toast, setToast] = useState<string | null>(null)
 
   const currentRequestIdRef = useRef<string | null>(null)
+  const pendingFollowUpTextRef = useRef<string | null>(null)
   const followUpInputRef = useRef<HTMLInputElement | null>(null)
+  const threadEndRef = useRef<HTMLDivElement | null>(null)
+
+  const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
+  const isZh = locale === 'zh-CN'
 
   function showToast(text: string): void {
     setToast(text)
@@ -85,17 +110,63 @@ export function ResultSurface() {
     const unsubOpen = window.glossae.on('result:open', (payload) => {
       currentRequestIdRef.current = payload.requestId
       setOpenPayload(payload)
+
       if (payload.requestKind === 'first') {
         setBaseRequestId(payload.requestId)
         setFollowUpOpen(false)
         setFollowUpText('')
+        pendingFollowUpTextRef.current = null
+        setTurns([
+          {
+            requestId: payload.requestId,
+            requestKind: 'first',
+            actionId: payload.actionId,
+            promptText: payload.view.selectionPreview,
+            startedMeta: null,
+            rawTextBuffer: '',
+            reasoningBuffer: '',
+            answer: null,
+            error: null,
+            streaming: true,
+          },
+        ])
+      } else {
+        const promptText = pendingFollowUpTextRef.current?.trim() || ''
+        pendingFollowUpTextRef.current = null
+        setTurns((prev) => {
+          const existingIndex = prev.findIndex((item) => item.requestId === payload.requestId)
+          if (existingIndex >= 0) {
+            return prev.map((item, idx) =>
+              idx === existingIndex
+                ? {
+                    ...item,
+                    startedMeta: null,
+                    rawTextBuffer: '',
+                    reasoningBuffer: '',
+                    answer: null,
+                    error: null,
+                    streaming: true,
+                  }
+                : item,
+            )
+          }
+          return [
+            ...prev,
+            {
+              requestId: payload.requestId,
+              requestKind: 'followUp',
+              actionId: payload.actionId,
+              promptText,
+              startedMeta: null,
+              rawTextBuffer: '',
+              reasoningBuffer: '',
+              answer: null,
+              error: null,
+              streaming: true,
+            },
+          ]
+        })
       }
-      setStartedMeta(null)
-      setRawTextBuffer('')
-      setReasoningBuffer('')
-      setAnswer(null)
-      setError(null)
-      setStreaming(true)
 
       void window.glossae.invoke('result:ready', { requestId: payload.requestId }).catch(() => {
         // 握手阶段若请求已切换则忽略旧事件
@@ -104,34 +175,68 @@ export function ResultSurface() {
 
     const unsubStarted = window.glossae.on('ai:started', (payload) => {
       if (payload.requestId !== currentRequestIdRef.current) return
-      setStartedMeta(payload)
-      setStreaming(true)
-      setError(null)
-      setAnswer(null)
-      setRawTextBuffer('')
-      setReasoningBuffer('')
+      setTurns((prev) =>
+        prev.map((item) =>
+          item.requestId === payload.requestId
+            ? {
+                ...item,
+                startedMeta: payload,
+                streaming: true,
+                error: null,
+                answer: null,
+                rawTextBuffer: '',
+                reasoningBuffer: '',
+              }
+            : item,
+        ),
+      )
     })
 
     const unsubDelta = window.glossae.on('ai:delta', (payload) => {
       if (payload.requestId !== currentRequestIdRef.current) return
-      if (payload.type === 'text') {
-        setRawTextBuffer((prev) => prev + payload.text)
-      } else if (payload.type === 'reasoning') {
-        setReasoningBuffer((prev) => prev + payload.text)
-      }
+      setTurns((prev) =>
+        prev.map((item) => {
+          if (item.requestId !== payload.requestId) return item
+          if (payload.type === 'text') {
+            return { ...item, rawTextBuffer: item.rawTextBuffer + payload.text }
+          }
+          if (payload.type === 'reasoning') {
+            return { ...item, reasoningBuffer: item.reasoningBuffer + payload.text }
+          }
+          return item
+        }),
+      )
     })
 
     const unsubDone = window.glossae.on('ai:done', (payload) => {
       if (payload.requestId !== currentRequestIdRef.current) return
-      setAnswer(payload.answer)
-      setStreaming(false)
-      setError(null)
+      setTurns((prev) =>
+        prev.map((item) =>
+          item.requestId === payload.requestId
+            ? {
+                ...item,
+                answer: payload.answer,
+                streaming: false,
+                error: null,
+              }
+            : item,
+        ),
+      )
     })
 
     const unsubError = window.glossae.on('ai:error', (payload) => {
       if (payload.requestId !== currentRequestIdRef.current) return
-      setError(payload.error)
-      setStreaming(false)
+      setTurns((prev) =>
+        prev.map((item) =>
+          item.requestId === payload.requestId
+            ? {
+                ...item,
+                error: payload.error,
+                streaming: false,
+              }
+            : item,
+        ),
+      )
     })
 
     return () => {
@@ -145,9 +250,6 @@ export function ResultSurface() {
       unsubError()
     }
   }, [])
-
-  const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
-  const isZh = locale === 'zh-CN'
 
   useEffect(() => {
     document.documentElement.lang = locale
@@ -177,20 +279,26 @@ export function ResultSurface() {
     }
   }, [followUpOpen])
 
-  const streamingCoreMeaning = useMemo(
-    () => extractStreamingCoreMeaning(rawTextBuffer),
-    [rawTextBuffer],
-  )
+  useEffect(() => {
+    threadEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
+  }, [turns])
 
-  if (!openPayload) {
+  const activeTurn = turns[turns.length - 1]
+  const firstTurn = turns[0]
+  if (!openPayload || !activeTurn || !firstTurn) {
     return null
   }
 
-  const labels = getActionLabels(openPayload.actionId, isZh)
-  const displayTitle = answer?.title || openPayload.view.selectionPreview || 'Glossae'
+  const headerLabels = getActionLabels(openPayload.actionId, isZh)
+  const displayTitle = firstTurn.answer?.title || openPayload.view.selectionPreview || 'Glossae'
+
+  const streaming = activeTurn.streaming
+  const activeAnswer = activeTurn.answer
+  const activeError = activeTurn.error
   const canRetry =
-    (!streaming && Boolean(error?.retryable)) || (!streaming && Boolean(answer?.interrupted))
-  const canFollowUp = !streaming && Boolean(answer) && Boolean(baseRequestId)
+    (!streaming && Boolean(activeError?.retryable)) ||
+    (!streaming && Boolean(activeAnswer?.interrupted))
+  const canFollowUp = !streaming && Boolean(firstTurn?.answer) && Boolean(baseRequestId)
 
   async function handleCancel(): Promise<void> {
     if (!openPayload) return
@@ -199,17 +307,30 @@ export function ResultSurface() {
 
   async function handleRetry(): Promise<void> {
     if (!openPayload) return
-    setRawTextBuffer('')
-    setReasoningBuffer('')
-    setAnswer(null)
-    setError(null)
-    setStreaming(true)
+    const targetId = openPayload.requestId
+    setTurns((prev) =>
+      prev.map((item) =>
+        item.requestId === targetId
+          ? {
+              ...item,
+              rawTextBuffer: '',
+              reasoningBuffer: '',
+              answer: null,
+              error: null,
+              streaming: true,
+            }
+          : item,
+      ),
+    )
     try {
-      await window.glossae.invoke('result:retry', { requestId: openPayload.requestId })
+      await window.glossae.invoke('result:retry', { requestId: targetId })
     } catch (err) {
       const appErr = err as AppError
-      setError(appErr)
-      setStreaming(false)
+      setTurns((prev) =>
+        prev.map((item) =>
+          item.requestId === targetId ? { ...item, error: appErr, streaming: false } : item,
+        ),
+      )
     }
   }
 
@@ -217,6 +338,7 @@ export function ResultSurface() {
     if (!baseRequestId) return
     const instruction = followUpText.trim()
     if (!instruction) return
+    pendingFollowUpTextRef.current = instruction
     try {
       await window.glossae.invoke('result:followUp', {
         baseRequestId,
@@ -224,6 +346,7 @@ export function ResultSurface() {
       })
       setFollowUpText('')
     } catch (err) {
+      pendingFollowUpTextRef.current = null
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '追问失败' : 'Follow-up failed'))
     }
@@ -240,16 +363,15 @@ export function ResultSurface() {
     }
   }
 
-  async function handleLocateEvidence(): Promise<void> {
-    if (!openPayload) return
+  async function handleLocateEvidence(requestId: string): Promise<void> {
     try {
       await window.glossae.invoke('result:revealSource', {
-        requestId: openPayload.requestId,
+        requestId,
         mode: 'copyEvidence',
       })
       try {
         await window.glossae.invoke('result:revealSource', {
-          requestId: openPayload.requestId,
+          requestId,
           mode: 'activate',
         })
         showToast(isZh ? '证据已复制并激活来源窗口' : 'Evidence copied & source activated')
@@ -279,8 +401,11 @@ export function ResultSurface() {
       <div className={styles.panel} role="dialog" aria-label="Glossae Result">
         <header className={styles.header}>
           <div className={styles.headerLeft}>
-            <span className={styles.actionPill}>{labels.action}</span>
+            <span className={styles.actionPill}>{headerLabels.action}</span>
             <span className={styles.title}>{displayTitle}</span>
+            {openPayload.view.sourceApp && (
+              <span className={styles.sourceBadge}>{openPayload.view.sourceApp}</span>
+            )}
           </div>
           <button
             type="button"
@@ -295,94 +420,131 @@ export function ResultSurface() {
         </header>
 
         <div className={styles.body} aria-live="polite">
-          {reasoningBuffer && (
-            <details className={styles.reasoningBox}>
-              <summary>{isZh ? '模型推理过程' : 'Model Reasoning'}</summary>
-              <div className={styles.reasoningContent}>{reasoningBuffer}</div>
-            </details>
-          )}
+          {turns.map((turn) => {
+            const labels = getActionLabels(turn.actionId, isZh)
+            const streamingCoreMeaning = extractStreamingCoreMeaning(turn.rawTextBuffer)
+            const userBubbleText =
+              turn.requestKind === 'first'
+                ? formatFirstUserMessage(turn.actionId, turn.promptText, isZh)
+                : turn.promptText || (isZh ? '继续追问' : 'Follow-up')
+            return (
+              <div key={turn.requestId} className={styles.turnGroup}>
+                <div className={styles.messageRowUser}>
+                  <div
+                    className={styles.userBubble}
+                    aria-label={isZh ? '用户消息' : 'User message'}
+                  >
+                    {userBubbleText}
+                  </div>
+                </div>
 
-          {error && (
-            <div className={styles.errorBox} role="alert">
-              <strong>{error.code}</strong>: {error.message}
-            </div>
-          )}
+                <div className={styles.messageRowAssistant}>
+                  <div
+                    className={styles.assistantBubble}
+                    aria-label={isZh ? '助手回答' : 'Assistant reply'}
+                  >
+                    {turn.reasoningBuffer && (
+                      <details className={styles.reasoningBox}>
+                        <summary>{isZh ? '模型推理过程' : 'Model Reasoning'}</summary>
+                        <div className={styles.reasoningContent}>{turn.reasoningBuffer}</div>
+                      </details>
+                    )}
 
-          {!error && (
-            <div>
-              <div className={styles.sectionLabel}>{labels.primary}</div>
-              <div className={styles.coreText}>
-                {answer
-                  ? answer.coreMeaning || (isZh ? '（已中断，暂无内容）' : '(Interrupted, empty)')
-                  : streamingCoreMeaning !== null
-                    ? streamingCoreMeaning
-                    : isZh
-                      ? '生成中…'
-                      : 'Generating…'}
+                    {turn.error && (
+                      <div className={styles.errorBox} role="alert">
+                        <strong>{turn.error.code}</strong>: {turn.error.message}
+                      </div>
+                    )}
+
+                    {!turn.error && (
+                      <div>
+                        <div className={styles.sectionLabel}>
+                          {turn.requestKind === 'followUp'
+                            ? isZh
+                              ? '回复'
+                              : 'Answer'
+                            : labels.primary}
+                        </div>
+                        <div className={styles.coreText}>
+                          {turn.answer
+                            ? turn.answer.coreMeaning ||
+                              (isZh ? '（已中断，暂无内容）' : '(Interrupted, empty)')
+                            : streamingCoreMeaning !== null
+                              ? streamingCoreMeaning
+                              : isZh
+                                ? '思考中…'
+                                : 'Thinking…'}
+                        </div>
+                      </div>
+                    )}
+
+                    {turn.answer && turn.answer.keyPoints.length > 0 && (
+                      <div>
+                        <div className={styles.sectionLabel}>{labels.keyPoints}</div>
+                        <ul className={styles.keyPoints}>
+                          {turn.answer.keyPoints.map((point, index) => (
+                            <li key={`${index}-${point.slice(0, 12)}`}>{point}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {turn.answer && turn.answer.evidenceSpan && (
+                      <div className={styles.evidenceBox}>
+                        <div className={styles.evidenceHeader}>
+                          <span className={styles.sectionLabel}>
+                            {isZh ? '证据片段' : 'Evidence'}
+                          </span>
+                          <button
+                            type="button"
+                            className={styles.btn}
+                            onClick={() => void handleLocateEvidence(turn.requestId)}
+                          >
+                            {isZh ? '定位原文' : 'Locate Source'}
+                          </button>
+                        </div>
+                        <p className={styles.evidenceQuote}>{turn.answer.evidenceSpan}</p>
+                      </div>
+                    )}
+
+                    {turn.answer && (
+                      <div className={styles.metaRow}>
+                        <span className={styles.badge}>
+                          {isZh ? '置信度' : 'Confidence'}: {turn.answer.confidence}
+                        </span>
+                        {turn.answer.domain && (
+                          <span className={styles.badge}>
+                            {isZh ? '领域' : 'Domain'}: {turn.answer.domain}
+                          </span>
+                        )}
+                        {turn.answer.interrupted && (
+                          <span className={`${styles.badge} ${styles.badgeWarn}`}>
+                            {isZh ? '已中断' : 'Interrupted'}
+                          </span>
+                        )}
+                        {turn.answer.evidenceUnverified && (
+                          <span className={`${styles.badge} ${styles.badgeWarn}`}>
+                            {isZh ? '证据未匹配' : 'Evidence Unverified'}
+                          </span>
+                        )}
+                        {turn.answer.alternatives.length > 0 && (
+                          <span className={styles.badge}>
+                            {isZh ? '备选' : 'Alt'}: {turn.answer.alternatives.join(' / ')}
+                          </span>
+                        )}
+                        {turn.startedMeta && (
+                          <span className={styles.badge}>
+                            ~{turn.startedMeta.estimatedInputTokens} tok
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
-            </div>
-          )}
-
-          {answer && answer.keyPoints.length > 0 && (
-            <div>
-              <div className={styles.sectionLabel}>{labels.keyPoints}</div>
-              <ul className={styles.keyPoints}>
-                {answer.keyPoints.map((point, index) => (
-                  <li key={`${index}-${point.slice(0, 12)}`}>{point}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {answer && answer.evidenceSpan && (
-            <div className={styles.evidenceBox}>
-              <div className={styles.evidenceHeader}>
-                <span className={styles.sectionLabel}>{isZh ? '证据片段' : 'Evidence'}</span>
-                <button
-                  type="button"
-                  className={styles.btn}
-                  onClick={() => void handleLocateEvidence()}
-                >
-                  {isZh ? '定位原文' : 'Locate Source'}
-                </button>
-              </div>
-              <p className={styles.evidenceQuote}>{answer.evidenceSpan}</p>
-            </div>
-          )}
-
-          {answer && (
-            <div className={styles.metaRow}>
-              <span className={styles.badge}>
-                {isZh ? '置信度' : 'Confidence'}: {answer.confidence}
-              </span>
-              {answer.domain && (
-                <span className={styles.badge}>
-                  {isZh ? '领域' : 'Domain'}: {answer.domain}
-                </span>
-              )}
-              {openPayload.view.sourceApp && (
-                <span className={styles.badge}>{openPayload.view.sourceApp}</span>
-              )}
-              {answer.interrupted && (
-                <span className={`${styles.badge} ${styles.badgeWarn}`}>
-                  {isZh ? '已中断' : 'Interrupted'}
-                </span>
-              )}
-              {answer.evidenceUnverified && (
-                <span className={`${styles.badge} ${styles.badgeWarn}`}>
-                  {isZh ? '证据未匹配' : 'Evidence Unverified'}
-                </span>
-              )}
-              {answer.alternatives.length > 0 && (
-                <span className={styles.badge}>
-                  {isZh ? '备选' : 'Alt'}: {answer.alternatives.join(' / ')}
-                </span>
-              )}
-              {startedMeta && (
-                <span className={styles.badge}>~{startedMeta.estimatedInputTokens} tok</span>
-              )}
-            </div>
-          )}
+            )
+          })}
+          <div ref={threadEndRef} />
         </div>
 
         {followUpOpen && (
@@ -392,12 +554,14 @@ export function ResultSurface() {
               className={styles.followUpInput}
               aria-label={isZh ? '追问输入框' : 'Follow-up input'}
               placeholder={
-                isZh ? '输入追问内容（⌘/Ctrl + Enter 发送）' : 'Ask a follow-up (Cmd/Ctrl + Enter)'
+                isZh
+                  ? '继续提问（Enter 或 ⌘/Ctrl + Enter 发送）'
+                  : 'Ask a follow-up (Enter or Cmd/Ctrl + Enter)'
               }
               value={followUpText}
               onChange={(e) => setFollowUpText(e.target.value)}
               onKeyDown={(e) => {
-                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault()
                   void handleSendFollowUp()
                 }
@@ -451,7 +615,7 @@ export function ResultSurface() {
             <button
               type="button"
               className={styles.btn}
-              disabled={!answer || streaming}
+              disabled={!activeAnswer || streaming}
               onClick={() => void handleCopy()}
             >
               {isZh ? '复制' : 'Copy'}
@@ -459,7 +623,7 @@ export function ResultSurface() {
             <button
               type="button"
               className={styles.btn}
-              disabled={!answer || streaming}
+              disabled={!activeAnswer || streaming}
               onClick={() => void handleBackToOriginal()}
             >
               {isZh ? '回到原文' : 'Source'}

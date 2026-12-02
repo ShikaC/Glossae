@@ -115,22 +115,29 @@ export function computeFloatingWindowPosition(params: {
   windowSize: WindowSize
   workArea: Rect
   margin?: number
+  align?: 'bottomRight' | 'belowCenter'
 }): Point2D {
-  const { anchorBounds, windowSize, workArea, margin = 8 } = params
+  const { anchorBounds, windowSize, workArea, margin = 8, align = 'bottomRight' } = params
+  const maxRight = workArea.x + workArea.width
+  const maxBottom = workArea.y + workArea.height
 
-  // 默认放在选区右下方
-  let x = anchorBounds.x + anchorBounds.width + margin
+  let x: number
   let y = anchorBounds.y + anchorBounds.height + margin
 
-  // 右侧超出工作区时尝试对齐到选区右侧偏左或翻转至选区左侧
-  const maxRight = workArea.x + workArea.width
-  if (x + windowSize.width > maxRight) {
-    const flippedLeft = anchorBounds.x - windowSize.width - margin
-    x = flippedLeft >= workArea.x ? flippedLeft : maxRight - windowSize.width - margin
+  if (align === 'belowCenter') {
+    // 悬浮工具栏水平居中对齐选区中心，仅在触碰左右边缘时向内夹紧，避免整体甩到左侧远处
+    const anchorCenterX = anchorBounds.x + anchorBounds.width / 2
+    x = anchorCenterX - windowSize.width / 2
+  } else {
+    // 结果面板等较大浮窗默认置于选区右下方，右侧不足时尝试翻转至选区左侧
+    x = anchorBounds.x + anchorBounds.width + margin
+    if (x + windowSize.width > maxRight) {
+      const flippedLeft = anchorBounds.x - windowSize.width - margin
+      x = flippedLeft >= workArea.x ? flippedLeft : maxRight - windowSize.width - margin
+    }
   }
 
   // 下方超出工作区时翻转至选区上方
-  const maxBottom = workArea.y + workArea.height
   if (y + windowSize.height > maxBottom) {
     const flippedTop = anchorBounds.y - windowSize.height - margin
     y = flippedTop >= workArea.y ? flippedTop : maxBottom - windowSize.height - margin
