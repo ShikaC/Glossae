@@ -93,19 +93,19 @@ test('M1a 划词 -> 工具栏 -> 流式结果面板 -> 追问真机端到端验�
     const settingsPage = await electronApp.firstWindow()
     await settingsPage.waitForLoadState('domcontentloaded')
 
-    // 1. 完成引导并配置指向本地模拟服务器的模型档案
+    // 1. 完成引导并在独立弹窗中配置指向本地模拟服务器的模型
     await settingsPage.getByRole('button', { name: /完成引导|Finish Setup/ }).click()
     await settingsPage.getByRole('button', { name: /模型|Models/ }).click()
-    await settingsPage.getByRole('button', { name: /新增档案|Add Profile/ }).click()
+    await settingsPage.getByRole('button', { name: /新增模型|Add Model/ }).click()
 
-    const textInputs = settingsPage.locator(
-      'input:not([type="number"]):not([type="password"]):not([type="checkbox"])',
-    )
-    await textInputs.nth(0).fill('Local Mock OpenAI')
-    await textInputs.nth(1).fill(mockBaseUrl)
-    await textInputs.nth(2).fill('mock-gpt')
-    await settingsPage.locator('input[type="password"]').fill('sk-e2e-mock-1111')
-    await settingsPage.getByRole('button', { name: /保存更改|Save Changes/ }).click()
+    const modal = settingsPage.getByRole('dialog')
+    await expect(modal).toBeVisible()
+    await modal.getByLabel(/模型名称|Model Name/).fill('Local Mock OpenAI')
+    await modal.getByLabel(/服务地址|Base URL/).fill(mockBaseUrl)
+    await modal.getByLabel(/模型 ID|Model ID/).fill('mock-gpt')
+    await modal.locator('input[type="password"]').fill('sk-e2e-mock-1111')
+    await modal.getByRole('button', { name: /保存更改|Save Changes/ }).click()
+    await expect(modal).toHaveCount(0)
     await expect(settingsPage.getByText(/••••1111/)).toBeVisible()
 
     // 验证“测试连接”按钮真实调通本地 /v1/models

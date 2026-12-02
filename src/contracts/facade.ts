@@ -44,6 +44,7 @@ export {
 } from '../core/search/index'
 export {
   CURRENT_CONFIG_VERSION,
+  DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
   extractApiKeyLastFour,
   isValidObsidianFileNameTemplate,
   isValidObsidianRelativeFolder,

@@ -83,50 +83,59 @@ test('M0 完整端到端真机验收', async () => {
     expect(nativeThemeState.themeSource).toBe('dark')
     expect(nativeThemeState.shouldUseDarkColors).toBe(true)
 
-    // 3. AC-35：语言切换为 English 再切回 system
+    // 3. AC-35：语言切换为 English 再切回 system（下拉选中即自动保存）
     const langSelect = page.locator('select').nth(0)
     await langSelect.selectOption('en-US')
-    await page.getByRole('button', { name: /保存更改|Save Changes/ }).click()
     await expect(page.getByRole('button', { name: 'Models' })).toBeVisible()
 
     await langSelect.selectOption('system')
-    await page.getByRole('button', { name: /保存更改|Save Changes/ }).click()
-    const settingsAfterLang = JSON.parse(
-      fs.readFileSync(path.join(userDataDir, 'settings.json'), 'utf8'),
-    ) as { language: string }
-    expect(settingsAfterLang.language).toBe('system')
+    await expect
+      .poll(() => {
+        const current = JSON.parse(
+          fs.readFileSync(path.join(userDataDir, 'settings.json'), 'utf8'),
+        ) as { language: string }
+        return current.language
+      })
+      .toBe('system')
 
-    // 4. AC-34：模型档案校验、密钥加密落盘、末四位回显、清除与删除联动
+    // 4. AC-34：紧凑模型列表 + 独立新增/修改弹窗校验、密钥加密落盘、末四位回显、清除与删除联动
     await page.getByRole('button', { name: /模型|Models/ }).click()
-    await page.getByRole('button', { name: /新增档案|Add Profile/ }).click()
+    await page.getByRole('button', { name: /新增模型|Add Model/ }).click()
 
-    // 故意填入非法上下文窗口 2048（与 maxOutputTokens 相等），验证拦截
-    const numberInputs = page.locator('input[type="number"]')
-    await numberInputs.nth(0).fill('2048')
-    await page.getByRole('button', { name: /保存更改|Save Changes/ }).click()
+    const dialog = page.getByRole('dialog')
+    await expect(dialog).toBeVisible()
+
+    // 切换上下文窗口为自定义并故意填入非法值 2048（与默认 maxOutputTokens 2048 相等），验证拦截
+    await dialog.getByLabel(/上下文窗口|Context Window/).selectOption('custom')
+    await dialog.getByLabel(/自定义上下文窗口|Custom Context Window/).fill('2048')
+    await dialog.getByRole('button', { name: /保存更改|Save Changes/ }).click()
     await expect(page.getByRole('status')).toContainText('E_MODEL_PROFILE_INVALID')
 
-    // 修正窗口为 8192 并写入测试密钥
-    await numberInputs.nth(0).fill('8192')
+    // 修正窗口为 8K 并写入测试密钥
+    await dialog.getByLabel(/^上下文窗口$|^Context Window$/).selectOption('8192')
     const testSecret = 'sk-e2e-demo-9876'
-    await page.locator('input[type="password"]').fill(testSecret)
-    await page.getByRole('button', { name: /保存更改|Save Changes/ }).click()
+    await dialog.locator('input[type="password"]').fill(testSecret)
+    await dialog.getByRole('button', { name: /保存更改|Save Changes/ }).click()
 
+    await expect(dialog).toHaveCount(0)
     await expect(page.getByText(/••••9876/)).toBeVisible()
-    await expect(page.locator('input[type="password"]')).toHaveValue('')
 
     // 验证真实磁盘 settings.json 绝不含明文密钥，但包含 lastFour=9876
     const diskRaw = fs.readFileSync(path.join(userDataDir, 'settings.json'), 'utf8')
     expect(diskRaw).not.toContain(testSecret)
     expect(diskRaw).toContain('"lastFour": "9876"')
 
-    // 清除密钥后末四位消失
-    await page.getByRole('button', { name: /清除密钥|Clear Key/ }).click()
-    await expect(page.getByText(/未设置密钥|No API key set/)).toBeVisible()
+    // 点击“修改”进入弹窗清除密钥，保存后列表显示未配置密钥
+    await page.getByRole('button', { name: /^修改$|^Edit$/ }).click()
+    await expect(dialog).toBeVisible()
+    await dialog.getByRole('button', { name: /清除密钥|Clear Key/ }).click()
+    await dialog.getByRole('button', { name: /保存更改|Save Changes/ }).click()
+    await expect(page.getByText(/未配置密钥|No API key set/)).toBeVisible()
 
-    // 重新写密钥后删除档案，确认 activeProfileId 与 secrets 均被清空
-    await page.locator('input[type="password"]').fill('sk-e2e-again-4321')
-    await page.getByRole('button', { name: /保存更改|Save Changes/ }).click()
+    // 再次修改写入密钥后删除模型，确认 activeProfileId 与 secrets 均被清空
+    await page.getByRole('button', { name: /^修改$|^Edit$/ }).click()
+    await dialog.locator('input[type="password"]').fill('sk-e2e-again-4321')
+    await dialog.getByRole('button', { name: /保存更改|Save Changes/ }).click()
     await expect(page.getByText(/••••4321/)).toBeVisible()
     await page.getByRole('button', { name: /删除|Delete/ }).click()
 
@@ -177,8 +186,9 @@ test('M0 完整端到端真机验收', async () => {
     await expect(page.getByRole('status')).toContainText('E_CONTRACT_INVALID')
     await folderInput.fill('Glossae')
 
-    // 6. 搜索分组：校验模板拦截与成功
+    // 6. 搜索分组：点击“添加自定义引擎”展开表单，校验模板拦截与成功
     await page.getByRole('button', { name: /搜索|Search/ }).click()
+    await page.getByRole('button', { name: /添加自定义引擎|Add Custom Engine/ }).click()
     const customTemplateInput = page.locator('input[placeholder*="query"]')
     await customTemplateInput.fill('https://example.com/no-placeholder')
     await page.getByRole('button', { name: /校验模板|Validate Template/ }).click()
@@ -208,11 +218,17 @@ test('M0 完整端到端真机验收', async () => {
     env: {
       ...process.env,
       GLOSSAE_USER_DATA_DIR: userDataDir,
+      GLOSSAE_DISABLE_SELECTION_HOOK: '1',
     },
   })
 
   try {
-    const secondPage = await secondApp.firstWindow()
+    let secondPage = secondApp.windows().find((w) => w.url().includes('surface=settings'))
+    if (!secondPage) {
+      secondPage = await secondApp.waitForEvent('window', (w) =>
+        w.url().includes('surface=settings'),
+      )
+    }
     await secondPage.waitForLoadState('domcontentloaded')
     await expect(secondPage.getByRole('button', { name: /通用|General/ })).toBeVisible()
     await expect(secondPage.getByRole('region', { name: 'Onboarding' })).toHaveCount(0)

@@ -1,46 +1,35 @@
-import { useEffect, useMemo, useState } from 'react'
-import { MODEL_PROFILE_DEFAULTS, validateModelProfileInput } from '@contracts/facade'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { DEFAULT_TRIGGER_TOOLBAR_SHORTCUT, MODEL_PROFILE_DEFAULTS } from '@contracts/facade'
 import type {
   AppError,
   AppSettingsView,
   ModelProfileInput,
   ModelProfileView,
+  PermissionState,
   PermissionStatus,
   SettingsPatch,
   SettingsSection,
 } from '@contracts/types'
 import { getMessages } from '@renderer/i18n/index'
+import { ModelEditorModal } from './ModelEditorModal'
+import {
+  COMMON_EXCLUDED_APPS,
+  CONTEXT_BUDGET_PRESETS,
+  DRAFT_RETENTION_PRESETS,
+  formatAcceleratorForDisplay,
+  formatKeyboardEventToAccelerator,
+  OBSIDIAN_FILENAME_PRESETS,
+  OCR_LANGUAGE_OPTIONS,
+  TRANSLATION_LANGUAGE_PRESETS,
+} from './presets'
 import styles from './SettingsSurface.module.css'
 
-const OBSIDIAN_TEMPLATE_PREVIEW = `---
-glossae_id: 00000000-0000-0000-0000-000000000000
-term: muse
-domain: linux.do
-kind: term
-confidence: high
-source_url: https://example.com/t/123
-created: 2026-11-29T10:00:00Z
-updated: 2026-11-30T09:30:00Z
----
-
-# muse
-
-<!-- glossae:begin -->
-
-## 核心含义
-
-当前语境下指某个模型或工具代号。
-
-## 要点
-
-- 常见于模型与工具讨论
-- 具体含义随版块与上下文变化
-
-## 出现记录
-
-- 2026-11-29 · linux.do · 「最近在用 muse 写代码……」
-
-<!-- glossae:end -->`
+/**
+ * 7 分区双语设置窗口（通用 / 模型 / 语境 / 搜索 / 知识库 / 快捷键 / 关于）。
+ * - 统一采用低手打交互：语言、模型服务商、token 档位、OCR 语言、保留天数、快捷键均以选择/勾选/录制为主
+ * - 模型列表采用紧凑摘要行，新增与修改在独立弹窗内完成并统一校验与落盘
+ * - 严格隔离 secrets：只读写 AppSettingsView 与 apiKeyWrites，不持有明文密钥副本
+ */
 
 const SECTIONS: readonly SettingsSection[] = [
   'general',
@@ -52,6 +41,30 @@ const SECTIONS: readonly SettingsSection[] = [
   'about',
 ]
 
+const OBSIDIAN_TEMPLATE_PREVIEW = `---
+term: "{{term}}"
+domain: "{{domain}}"
+confidence: "high"
+updated: "2026-12-01T00:00:00.000Z"
+source_url: "https://example.com"
+---
+
+<!-- glossae:begin -->
+# {{term}}
+
+## 核心含义
+...
+
+## 证据来源
+- ...
+<!-- glossae:end -->`
+
+function toProfileInput(profile: ModelProfileView): ModelProfileInput {
+  const { apiKeyLastFour: _lastFour, ...input } = profile
+  void _lastFour
+  return input
+}
+
 function applyDocumentTheme(theme: AppSettingsView['theme']): void {
   const prefersDark =
     typeof window !== 'undefined' &&
@@ -61,11 +74,39 @@ function applyDocumentTheme(theme: AppSettingsView['theme']): void {
   document.documentElement.dataset.theme = resolved
 }
 
-function toProfileInput(profile: ModelProfileView): ModelProfileInput {
-  const { apiKeyLastFour: _lastFour, ...input } = profile
-  void _lastFour
-  return input
+function formatPermissionBadge(
+  state: PermissionState,
+  isZh: boolean,
+): { label: string; dotClass: string; badgeClass: string } {
+  switch (state) {
+    case 'granted':
+      return {
+        label: isZh ? '已授权' : 'Granted',
+        dotClass: styles.dotOk ?? '',
+        badgeClass: styles.badgeOk ?? '',
+      }
+    case 'denied':
+      return {
+        label: isZh ? '未授权' : 'Not Granted',
+        dotClass: styles.dotWarn ?? '',
+        badgeClass: styles.badgeWarn ?? '',
+      }
+    case 'notRequired':
+      return {
+        label: isZh ? '无需授权' : 'Not Required',
+        dotClass: styles.dotOk ?? '',
+        badgeClass: '',
+      }
+    default:
+      return {
+        label: isZh ? '未知' : 'Unknown',
+        dotClass: styles.dotNeutral ?? '',
+        badgeClass: '',
+      }
+  }
 }
+
+type ShortcutField = 'triggerToolbar' | 'capture' | 'closePanel'
 
 export function SettingsSurface() {
   const [settings, setSettings] = useState<AppSettingsView | null>(null)
@@ -78,9 +119,28 @@ export function SettingsSurface() {
   } | null>(null)
   const [saving, setSaving] = useState(false)
 
-  function showToast(kind: 'success' | 'error', text: string): void {
+  // 模型编辑弹窗与测试拉取到的可用模型 ID 缓存
+  const [editingModal, setEditingModal] = useState<{
+    mode: 'create' | 'edit'
+    profile: ModelProfileView
+  } | null>(null)
+  const [fetchedModels, setFetchedModels] = useState<Record<string, string[]>>({})
+
+  // 低频自定义输入辅助状态
+  const [customTargetLangMode, setCustomTargetLangMode] = useState(false)
+  const [customExcludedApp, setCustomExcludedApp] = useState('')
+  const [customBudgetMode, setCustomBudgetMode] = useState(false)
+  const [customFilenameMode, setCustomFilenameMode] = useState(false)
+  const [showAddEngineForm, setShowAddEngineForm] = useState(false)
+  const [customEngineName, setCustomEngineName] = useState('')
+  const [customEngineTemplate, setCustomEngineTemplate] = useState('')
+  const [recordingShortcut, setRecordingShortcut] = useState<ShortcutField | null>(null)
+
+  const isMac = window.glossae.getMeta().platform === 'darwin'
+
+  const showToast = useCallback((kind: 'success' | 'error', text: string): void => {
     setStatusMessage({ id: Date.now(), kind, text })
-  }
+  }, [])
 
   useEffect(() => {
     if (!statusMessage) return
@@ -89,14 +149,6 @@ export function SettingsSurface() {
     }, 4500)
     return () => window.clearTimeout(timer)
   }, [statusMessage])
-
-  // 模型密钥暂存编辑态：仅在用户点击保存时经 apiKeyWrites 传入主进程，不写回持久化视图
-  const [pendingApiKeys, setPendingApiKeys] = useState<Record<string, string>>({})
-  const [fetchedModels, setFetchedModels] = useState<Record<string, string[]>>({})
-  const [excludedAppsText, setExcludedAppsText] = useState('')
-  const [ocrLanguagesText, setOcrLanguagesText] = useState('')
-  const [customEngineName, setCustomEngineName] = useState('')
-  const [customEngineTemplate, setCustomEngineTemplate] = useState('')
 
   useEffect(() => {
     let active = true
@@ -109,8 +161,17 @@ export function SettingsSurface() {
         if (!active) return
         setSettings(view)
         setPermissions(perm)
-        setExcludedAppsText(view.excludedApps.join('\n'))
-        setOcrLanguagesText(view.context.ocrLanguages.join(', '))
+        setCustomTargetLangMode(
+          !TRANSLATION_LANGUAGE_PRESETS.some((p) => p.value === view.translationTargetLanguage),
+        )
+        setCustomBudgetMode(
+          !CONTEXT_BUDGET_PRESETS.some((p) => p.value === view.context.budgetTokens),
+        )
+        setCustomFilenameMode(
+          !OBSIDIAN_FILENAME_PRESETS.some(
+            (p) => p.value === view.knowledge.obsidian.fileNameTemplate,
+          ),
+        )
         applyDocumentTheme(view.theme)
       } catch (err) {
         if (!active) return
@@ -120,55 +181,81 @@ export function SettingsSurface() {
     }
     void load()
 
-    const unsubscribe = window.glossae.on('settings:navigate', (payload) => {
-      setSection(payload.section)
+    const unsubscribe = window.glossae.on('settings:navigate', ({ section: nextSection }) => {
+      setSection(nextSection)
     })
 
     return () => {
       active = false
       unsubscribe()
     }
-  }, [])
+  }, [showToast])
 
   const { locale, t } = useMemo(
     () => getMessages(settings?.language ?? 'system'),
     [settings?.language],
   )
+  const isZh = locale === 'zh-CN'
 
   useEffect(() => {
     document.documentElement.lang = locale
-  }, [locale])
-
-  useEffect(() => {
     if (settings) {
       applyDocumentTheme(settings.theme)
     }
-  }, [settings])
+  }, [locale, settings])
 
-  async function savePatch(patch: SettingsPatch, successText?: string): Promise<void> {
-    setSaving(true)
-    setStatusMessage(null)
-    try {
-      const updated = await window.glossae.invoke('settings:update', patch)
-      setSettings(updated)
-      setExcludedAppsText(updated.excludedApps.join('\n'))
-      setOcrLanguagesText(updated.context.ocrLanguages.join(', '))
-      setPendingApiKeys({})
-      showToast('success', successText ?? t.app.saved)
-    } catch (err) {
-      const appErr = err as AppError
-      showToast('error', `${appErr.code ?? 'ERROR'}: ${appErr.message ?? '保存失败'}`)
-    } finally {
-      setSaving(false)
+  const savePatch = useCallback(
+    async (patch: SettingsPatch, successMessage?: string): Promise<boolean> => {
+      setSaving(true)
+      try {
+        const updated = await window.glossae.invoke('settings:update', patch)
+        setSettings(updated)
+        showToast('success', successMessage ?? t.app.saved)
+        return true
+      } catch (err) {
+        const appErr = err as AppError
+        showToast('error', `${appErr.code ?? 'ERROR'}: ${appErr.message ?? '保存失败'}`)
+        return false
+      } finally {
+        setSaving(false)
+      }
+    },
+    [showToast, t.app.saved],
+  )
+
+  // 快捷键按键录制监听
+  useEffect(() => {
+    if (!recordingShortcut || !settings) return
+    const field = recordingShortcut
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault()
+      e.stopPropagation()
+
+      // 非面板关闭键模式下按单 Esc 退出录制
+      if (e.key === 'Escape' && field !== 'closePanel') {
+        setRecordingShortcut(null)
+        return
+      }
+
+      const accel = formatKeyboardEventToAccelerator(e, {
+        allowSingleKey: field === 'closePanel',
+      })
+      if (!accel) return
+
+      setRecordingShortcut(null)
+      const nextShortcuts = { ...settings.shortcuts, [field]: accel }
+      void savePatch({ shortcuts: nextShortcuts })
     }
-  }
 
-  function handleAddProfile(): void {
-    if (!settings) return
-    const id = crypto.randomUUID()
-    const newProfile: ModelProfileView = {
-      id,
-      name: `Model ${settings.profiles.length + 1}`,
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [recordingShortcut, settings, savePatch])
+
+  function handleOpenCreateModel(): void {
+    const fresh: ModelProfileView = {
+      id: crypto.randomUUID(),
+      name: isZh ? '新模型' : 'New Model',
       protocol: 'openai',
       baseUrl: 'https://api.openai.com/v1',
       model: 'gpt-4o-mini',
@@ -179,65 +266,66 @@ export function SettingsSurface() {
       jsonMode: MODEL_PROFILE_DEFAULTS.jsonMode,
       apiKeyLastFour: null,
     }
-    setSettings({
-      ...settings,
-      profiles: [...settings.profiles, newProfile],
-      activeProfileId: settings.activeProfileId ?? id,
-    })
+    setEditingModal({ mode: 'create', profile: fresh })
   }
 
-  function handleUpdateProfileField<K extends keyof ModelProfileView>(
-    profileId: string,
-    key: K,
-    value: ModelProfileView[K],
-  ): void {
-    if (!settings) return
-    setSettings({
-      ...settings,
-      profiles: settings.profiles.map((p) => (p.id === profileId ? { ...p, [key]: value } : p)),
-    })
+  function handleOpenEditModel(profile: ModelProfileView): void {
+    setEditingModal({ mode: 'edit', profile: { ...profile } })
   }
 
-  function handleDeleteProfile(profileId: string): void {
-    if (!settings) return
-    const remaining = settings.profiles.filter((p) => p.id !== profileId)
-    const nextActive = settings.activeProfileId === profileId ? null : settings.activeProfileId
-    const nextPending = { ...pendingApiKeys }
-    delete nextPending[profileId]
-    setPendingApiKeys(nextPending)
-    void savePatch({
-      profiles: remaining.map(toProfileInput),
-      activeProfileId: nextActive,
-    })
+  async function handleSaveModelModal(params: {
+    profile: ModelProfileInput
+    apiKey?: string
+    clearApiKey?: boolean
+  }): Promise<boolean> {
+    if (!settings || !editingModal) return false
+
+    const isCreate = editingModal.mode === 'create'
+    const nextProfiles: ModelProfileInput[] = isCreate
+      ? [...settings.profiles.map(toProfileInput), params.profile]
+      : settings.profiles.map((item) =>
+          item.id === params.profile.id ? params.profile : toProfileInput(item),
+        )
+
+    const nextActiveId =
+      isCreate && !settings.activeProfileId ? params.profile.id : settings.activeProfileId
+
+    const apiKeyWrites =
+      params.clearApiKey === true
+        ? [{ profileId: params.profile.id, apiKey: '' }]
+        : params.apiKey
+          ? [{ profileId: params.profile.id, apiKey: params.apiKey }]
+          : []
+
+    const toastMsg = isCreate
+      ? isZh
+        ? `已新增模型：${params.profile.name}`
+        : `Added model: ${params.profile.name}`
+      : isZh
+        ? `已更新模型：${params.profile.name}`
+        : `Updated model: ${params.profile.name}`
+
+    return savePatch(
+      {
+        profiles: nextProfiles,
+        activeProfileId: nextActiveId,
+        ...(apiKeyWrites.length > 0 ? { apiKeyWrites } : {}),
+      },
+      toastMsg,
+    )
   }
 
-  async function handleSaveModels(): Promise<void> {
+  async function handleDeleteProfile(profile: ModelProfileView): Promise<void> {
     if (!settings) return
-    const inputs = settings.profiles.map(toProfileInput)
-    for (const input of inputs) {
-      const err = validateModelProfileInput(input)
-      if (err) {
-        showToast('error', `${err.code}: ${err.message}`)
-        return
-      }
-    }
-    const apiKeyWrites = Object.entries(pendingApiKeys).map(([profileId, apiKey]) => ({
-      profileId,
-      apiKey,
-    }))
-    await savePatch({
-      profiles: inputs,
-      activeProfileId: settings.activeProfileId,
-      streamOutput: settings.streamOutput,
-      ...(apiKeyWrites.length > 0 ? { apiKeyWrites } : {}),
-    })
-  }
-
-  async function handleClearApiKey(profileId: string): Promise<void> {
-    if (!settings) return
-    await savePatch({
-      apiKeyWrites: [{ profileId, apiKey: '' }],
-    })
+    const remaining = settings.profiles.filter((p) => p.id !== profile.id)
+    const nextActive = settings.activeProfileId === profile.id ? null : settings.activeProfileId
+    await savePatch(
+      {
+        profiles: remaining.map(toProfileInput),
+        activeProfileId: nextActive,
+      },
+      isZh ? `已删除模型：${profile.name}` : `Deleted model: ${profile.name}`,
+    )
   }
 
   async function handleTestProfile(profileId: string): Promise<void> {
@@ -256,17 +344,17 @@ export function SettingsSurface() {
         if (modelMatched) {
           const countHint =
             models.length > 0
-              ? locale === 'en-US'
-                ? `, model verified (${models.length} available)`
-                : `，已验证模型可用（共 ${models.length} 个模型）`
+              ? isZh
+                ? `，已验证模型可用（共 ${models.length} 个模型）`
+                : `, model verified (${models.length} available)`
               : ''
           showToast('success', `OK (${result.latencyMs}ms${countHint})`)
         } else {
           showToast(
             'error',
-            locale === 'en-US'
-              ? `Connected (${result.latencyMs}ms), but model ID "${currentModel}" was not found in the provider list. Select an available model below and save.`
-              : `连接正常（${result.latencyMs}ms），但当前模型 ID「${currentModel}」未出现在服务端可用列表中，请在下方选择正确 ID 后保存`,
+            isZh
+              ? `连接正常（${result.latencyMs}ms），但当前模型 ID「${currentModel}」未出现在服务端可用列表中，请点击“修改”从下拉列表选用正确 ID`
+              : `Connected (${result.latencyMs}ms), but model ID "${currentModel}" was not found. Click Edit to pick an available model ID.`,
           )
         }
       } else {
@@ -276,6 +364,45 @@ export function SettingsSurface() {
       const appErr = err as AppError
       showToast('error', appErr.message ?? '测试连接失败')
     }
+  }
+
+  async function handleAddExcludedApp(appName: string): Promise<void> {
+    if (!settings) return
+    const trimmed = appName.trim()
+    if (!trimmed) return
+    if (settings.excludedApps.some((item) => item.toLowerCase() === trimmed.toLowerCase())) {
+      showToast('error', isZh ? `「${trimmed}」已在排除列表中` : `"${trimmed}" is already excluded`)
+      return
+    }
+    const ok = await savePatch({ excludedApps: [...settings.excludedApps, trimmed] })
+    if (ok) {
+      setCustomExcludedApp('')
+    }
+  }
+
+  async function handleRemoveExcludedApp(appName: string): Promise<void> {
+    if (!settings) return
+    await savePatch({
+      excludedApps: settings.excludedApps.filter((item) => item !== appName),
+    })
+  }
+
+  async function handleToggleOcrLanguage(langCode: string): Promise<void> {
+    if (!settings) return
+    const exists = settings.context.ocrLanguages.includes(langCode)
+    const next = exists
+      ? settings.context.ocrLanguages.filter((item) => item !== langCode)
+      : [...settings.context.ocrLanguages, langCode]
+    if (next.length === 0) {
+      showToast('error', isZh ? '至少保留一种 OCR 识别语言' : 'Keep at least one OCR language')
+      return
+    }
+    await savePatch({
+      context: {
+        ...settings.context,
+        ocrLanguages: next,
+      },
+    })
   }
 
   async function handleRequestPermission(kind: 'accessibility' | 'screen'): Promise<void> {
@@ -288,9 +415,9 @@ export function SettingsSurface() {
     setPermissions(next)
     showToast(
       'success',
-      locale === 'en-US'
-        ? 'Permission status refreshed'
-        : '已刷新系统权限状态（若刚勾选辅助功能未立即生效，重启应用即可）',
+      isZh
+        ? '已刷新系统权限状态（若刚勾选辅助功能未立即生效，重启应用即可）'
+        : 'Permission status refreshed',
     )
   }
 
@@ -298,8 +425,7 @@ export function SettingsSurface() {
     if (!settings) return
     const res = await window.glossae.invoke('dialog:pickDirectory', { purpose: 'obsidianVault' })
     if (res.path) {
-      setSettings({
-        ...settings,
+      await savePatch({
         knowledge: {
           ...settings.knowledge,
           obsidian: { ...settings.knowledge.obsidian, vaultPath: res.path },
@@ -343,14 +469,17 @@ export function SettingsSurface() {
         order: maxOrder + 10,
       },
     ]
-    await savePatch({
+    const ok = await savePatch({
       search: {
         ...settings.search,
         engines: nextEngines,
       },
     })
-    setCustomEngineName('')
-    setCustomEngineTemplate('')
+    if (ok) {
+      setCustomEngineName('')
+      setCustomEngineTemplate('')
+      setShowAddEngineForm(false)
+    }
   }
 
   if (!settings) {
@@ -360,6 +489,9 @@ export function SettingsSurface() {
       </main>
     )
   }
+
+  const accBadge = permissions ? formatPermissionBadge(permissions.accessibility, isZh) : null
+  const screenBadge = permissions ? formatPermissionBadge(permissions.screen, isZh) : null
 
   return (
     <div className={styles.shell}>
@@ -386,28 +518,30 @@ export function SettingsSurface() {
             <h2 className={styles.bannerTitle}>{t.onboarding.title}</h2>
             <p className={styles.bannerText}>{t.onboarding.description}</p>
             <p className={styles.bannerText}>{t.onboarding.privacyNote}</p>
-            {permissions && (
+            {permissions && accBadge && screenBadge && (
               <div className={styles.actions}>
-                <span className={styles.badge}>
-                  {t.onboarding.accessibility}: {permissions.accessibility}
+                <span className={`${styles.badge} ${accBadge.badgeClass}`}>
+                  <span className={`${styles.dot} ${accBadge.dotClass}`} />
+                  {t.onboarding.accessibility}：{accBadge.label}
                 </span>
                 {permissions.accessibility !== 'granted' &&
                   permissions.accessibility !== 'notRequired' && (
                     <button
                       type="button"
-                      className={styles.btn}
+                      className={`${styles.btn} ${styles.btnSm}`}
                       onClick={() => void handleRequestPermission('accessibility')}
                     >
                       {t.onboarding.requestPermission}
                     </button>
                   )}
-                <span className={styles.badge}>
-                  {t.onboarding.screenRecording}: {permissions.screen}
+                <span className={`${styles.badge} ${screenBadge.badgeClass}`}>
+                  <span className={`${styles.dot} ${screenBadge.dotClass}`} />
+                  {t.onboarding.screenRecording}：{screenBadge.label}
                 </span>
                 {permissions.screen !== 'granted' && permissions.screen !== 'notRequired' && (
                   <button
                     type="button"
-                    className={styles.btn}
+                    className={`${styles.btn} ${styles.btnSm}`}
                     onClick={() => void handleRequestPermission('screen')}
                   >
                     {t.onboarding.requestPermission}
@@ -438,45 +572,48 @@ export function SettingsSurface() {
 
         {section === 'general' && (
           <>
-            {permissions && (
+            {permissions && accBadge && screenBadge && (
               <section className={styles.card} aria-label="System Permissions">
                 <div className={styles.profileHeader}>
                   <h2 className={styles.sectionTitle}>
-                    {locale === 'en-US' ? 'System Permissions' : '系统权限'}
+                    {isZh ? '系统权限' : 'System Permissions'}
                   </h2>
                   <button
                     type="button"
-                    className={styles.btn}
+                    className={`${styles.btn} ${styles.btnSm}`}
                     onClick={() => void handleRefreshPermissions()}
                   >
-                    {locale === 'en-US' ? 'Refresh Status' : '刷新状态'}
+                    {isZh ? '刷新状态' : 'Refresh Status'}
                   </button>
                 </div>
-                <div className={styles.hint}>
-                  {locale === 'en-US'
-                    ? 'macOS requires Accessibility permission for global text selection monitoring, and Screen Recording permission for screenshot / L2 context.'
-                    : 'macOS 全局划词监听需要“辅助功能”权限，截图与 L2 前后文需要“屏幕录制”权限；授权后点击刷新状态，如系统要求生效可重启一次应用。'}
-                </div>
+                <span className={styles.hint}>
+                  {isZh
+                    ? 'macOS 全局划词需要辅助功能权限；截图取字（M2）与前后文 OCR（M3）需要屏幕录制权限。'
+                    : 'macOS global text selection requires Accessibility; screenshot OCR requires Screen Recording.'}
+                </span>
                 <div className={styles.actions}>
-                  <span className={styles.badge}>
-                    {t.onboarding.accessibility}: {permissions.accessibility}
+                  <span className={`${styles.badge} ${accBadge.badgeClass}`}>
+                    <span className={`${styles.dot} ${accBadge.dotClass}`} />
+                    {t.onboarding.accessibility}：{accBadge.label}
                   </span>
-                  {permissions.accessibility !== 'notRequired' && (
+                  {permissions.accessibility !== 'granted' &&
+                    permissions.accessibility !== 'notRequired' && (
+                      <button
+                        type="button"
+                        className={`${styles.btn} ${styles.btnSm} ${styles.btnPrimary}`}
+                        onClick={() => void handleRequestPermission('accessibility')}
+                      >
+                        {t.onboarding.requestPermission}
+                      </button>
+                    )}
+                  <span className={`${styles.badge} ${screenBadge.badgeClass}`}>
+                    <span className={`${styles.dot} ${screenBadge.dotClass}`} />
+                    {t.onboarding.screenRecording}：{screenBadge.label}
+                  </span>
+                  {permissions.screen !== 'granted' && permissions.screen !== 'notRequired' && (
                     <button
                       type="button"
-                      className={styles.btn}
-                      onClick={() => void handleRequestPermission('accessibility')}
-                    >
-                      {t.onboarding.requestPermission}
-                    </button>
-                  )}
-                  <span className={styles.badge}>
-                    {t.onboarding.screenRecording}: {permissions.screen}
-                  </span>
-                  {permissions.screen !== 'notRequired' && (
-                    <button
-                      type="button"
-                      className={styles.btn}
+                      className={`${styles.btn} ${styles.btnSm}`}
                       onClick={() => void handleRequestPermission('screen')}
                     >
                       {t.onboarding.requestPermission}
@@ -494,13 +631,13 @@ export function SettingsSurface() {
                   <span className={styles.label}>{t.general.language}</span>
                   <select
                     className={styles.select}
+                    aria-label={t.general.language}
                     value={settings.language}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        language: e.target.value as AppSettingsView['language'],
-                      })
-                    }
+                    onChange={(e) => {
+                      const nextLang = e.target.value as AppSettingsView['language']
+                      setSettings({ ...settings, language: nextLang })
+                      void savePatch({ language: nextLang })
+                    }}
                   >
                     <option value="system">{t.general.languageSystem}</option>
                     <option value="zh-CN">{t.general.languageZh}</option>
@@ -512,14 +649,12 @@ export function SettingsSurface() {
                   <span className={styles.label}>{t.general.theme}</span>
                   <select
                     className={styles.select}
+                    aria-label={t.general.theme}
                     value={settings.theme}
                     onChange={(e) => {
                       const nextTheme = e.target.value as AppSettingsView['theme']
-                      setSettings({
-                        ...settings,
-                        theme: nextTheme,
-                      })
-                      // 立即同步原生窗口主题（macOS/Windows 标题栏），避免内容区与标题栏割裂
+                      setSettings({ ...settings, theme: nextTheme })
+                      applyDocumentTheme(nextTheme)
                       void savePatch({ theme: nextTheme })
                     }}
                   >
@@ -531,16 +666,57 @@ export function SettingsSurface() {
               </div>
 
               <div className={styles.fieldRow}>
-                <label className={styles.field}>
+                <div className={styles.field}>
                   <span className={styles.label}>{t.general.translationTarget}</span>
-                  <input
-                    className={styles.input}
-                    value={settings.translationTargetLanguage}
-                    onChange={(e) =>
-                      setSettings({ ...settings, translationTargetLanguage: e.target.value })
-                    }
-                  />
-                </label>
+                  <select
+                    className={styles.select}
+                    aria-label={t.general.translationTarget}
+                    value={customTargetLangMode ? 'custom' : settings.translationTargetLanguage}
+                    onChange={(e) => {
+                      if (e.target.value === 'custom') {
+                        setCustomTargetLangMode(true)
+                      } else {
+                        setCustomTargetLangMode(false)
+                        setSettings({ ...settings, translationTargetLanguage: e.target.value })
+                        void savePatch({ translationTargetLanguage: e.target.value })
+                      }
+                    }}
+                  >
+                    {TRANSLATION_LANGUAGE_PRESETS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {isZh ? opt.labelZh : opt.labelEn}
+                      </option>
+                    ))}
+                    <option value="custom">
+                      {isZh ? '其他语言代码…' : 'Custom language code…'}
+                    </option>
+                  </select>
+                  {customTargetLangMode && (
+                    <div className={styles.inlineRow}>
+                      <input
+                        className={styles.input}
+                        placeholder="e.g. pt-BR"
+                        value={settings.translationTargetLanguage}
+                        onChange={(e) =>
+                          setSettings({ ...settings, translationTargetLanguage: e.target.value })
+                        }
+                      />
+                      <button
+                        type="button"
+                        className={`${styles.btn} ${styles.btnSm}`}
+                        disabled={saving}
+                        onClick={() =>
+                          void savePatch({
+                            translationTargetLanguage:
+                              settings.translationTargetLanguage.trim() || 'zh-CN',
+                          })
+                        }
+                      >
+                        {t.app.save}
+                      </button>
+                    </div>
+                  )}
+                </div>
 
                 <div className={styles.field}>
                   <span className={styles.label}>{t.general.singleInstance}</span>
@@ -552,42 +728,85 @@ export function SettingsSurface() {
                 <input
                   type="checkbox"
                   checked={settings.launchAtLogin}
-                  onChange={(e) => setSettings({ ...settings, launchAtLogin: e.target.checked })}
+                  onChange={(e) => {
+                    const nextVal = e.target.checked
+                    setSettings({ ...settings, launchAtLogin: nextVal })
+                    void savePatch({ launchAtLogin: nextVal })
+                  }}
                 />
                 <span>{t.general.launchAtLogin}</span>
               </label>
 
-              <label className={styles.field}>
+              <div className={styles.field}>
                 <span className={styles.label}>{t.general.excludedApps}</span>
                 <span className={styles.hint}>{t.general.excludedAppsHint}</span>
-                <textarea
-                  className={styles.textarea}
-                  value={excludedAppsText}
-                  onChange={(e) => setExcludedAppsText(e.target.value)}
-                />
-              </label>
 
-              <div className={styles.actions}>
-                <button
-                  type="button"
-                  className={`${styles.btn} ${styles.btnPrimary}`}
-                  disabled={saving}
-                  onClick={() =>
-                    void savePatch({
-                      language: settings.language,
-                      theme: settings.theme,
-                      translationTargetLanguage:
-                        settings.translationTargetLanguage.trim() || 'zh-CN',
-                      launchAtLogin: settings.launchAtLogin,
-                      excludedApps: excludedAppsText
-                        .split(/\r?\n/)
-                        .map((item) => item.trim())
-                        .filter(Boolean),
-                    })
-                  }
-                >
-                  {t.app.save}
-                </button>
+                {settings.excludedApps.length > 0 && (
+                  <div className={styles.chipGroup}>
+                    {settings.excludedApps.map((appName) => (
+                      <span key={appName} className={styles.chipTag}>
+                        {appName}
+                        <button
+                          type="button"
+                          className={styles.chipRemove}
+                          aria-label={isZh ? `移除 ${appName}` : `Remove ${appName}`}
+                          onClick={() => void handleRemoveExcludedApp(appName)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className={styles.fieldRow}>
+                  <select
+                    className={styles.select}
+                    aria-label={isZh ? '快捷添加常见排除应用' : 'Quick add excluded app'}
+                    value=""
+                    onChange={(e) => {
+                      if (e.target.value) {
+                        void handleAddExcludedApp(e.target.value)
+                      }
+                    }}
+                  >
+                    <option value="">
+                      {isZh ? '从常见应用中快捷添加…' : 'Quick add a common app…'}
+                    </option>
+                    {COMMON_EXCLUDED_APPS.filter(
+                      (item) => !settings.excludedApps.includes(item.value),
+                    ).map((item) => (
+                      <option key={item.value} value={item.value}>
+                        {isZh ? item.labelZh : item.labelEn}
+                      </option>
+                    ))}
+                  </select>
+
+                  <div className={styles.inlineRow}>
+                    <input
+                      className={styles.input}
+                      placeholder={
+                        isZh ? '或输入其他应用名 / 包名' : 'Or enter another app name / bundle ID'
+                      }
+                      value={customExcludedApp}
+                      onChange={(e) => setCustomExcludedApp(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && customExcludedApp.trim()) {
+                          e.preventDefault()
+                          void handleAddExcludedApp(customExcludedApp)
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className={styles.btn}
+                      disabled={saving || !customExcludedApp.trim()}
+                      onClick={() => void handleAddExcludedApp(customExcludedApp)}
+                    >
+                      {t.app.add}
+                    </button>
+                  </div>
+                </div>
               </div>
             </section>
           </>
@@ -597,7 +816,11 @@ export function SettingsSurface() {
           <section className={styles.card}>
             <div className={styles.profileHeader}>
               <h2 className={styles.sectionTitle}>{t.model.profilesTitle}</h2>
-              <button type="button" className={styles.btn} onClick={handleAddProfile}>
+              <button
+                type="button"
+                className={`${styles.btn} ${styles.btnPrimary}`}
+                onClick={handleOpenCreateModel}
+              >
                 {t.model.addProfile}
               </button>
             </div>
@@ -606,13 +829,13 @@ export function SettingsSurface() {
               <span className={styles.label}>{t.model.activeProfile}</span>
               <select
                 className={styles.select}
+                aria-label={t.model.activeProfile}
                 value={settings.activeProfileId ?? ''}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    activeProfileId: e.target.value ? e.target.value : null,
-                  })
-                }
+                onChange={(e) => {
+                  const nextId = e.target.value ? e.target.value : null
+                  setSettings({ ...settings, activeProfileId: nextId })
+                  void savePatch({ activeProfileId: nextId })
+                }}
               >
                 <option value="">{t.model.noActiveProfile}</option>
                 {settings.profiles.map((p) => (
@@ -634,356 +857,249 @@ export function SettingsSurface() {
                 }}
               />
               <span>
-                {locale === 'en-US'
-                  ? 'Streaming output (display answer incrementally while generating)'
-                  : '流式输出（生成过程中逐字实时展示回答；关闭后等待整段完成后一次显示）'}
+                {isZh
+                  ? '流式输出（生成过程中逐字实时展示回答；关闭后等待整段完成后一次显示）'
+                  : 'Streaming output (display answer incrementally while generating)'}
               </span>
             </label>
 
             {settings.profiles.length === 0 ? (
               <p className={styles.hint}>{t.model.emptyProfiles}</p>
             ) : (
-              settings.profiles.map((profile) => (
-                <div key={profile.id} className={styles.profileCard}>
-                  <div className={styles.profileHeader}>
-                    <strong>{profile.name}</strong>
-                    <div className={styles.actions}>
-                      <button
-                        type="button"
-                        className={styles.btn}
-                        onClick={() => void handleTestProfile(profile.id)}
-                      >
-                        {t.model.testConnection}
-                      </button>
-                      <button
-                        type="button"
-                        className={`${styles.btn} ${styles.btnDanger}`}
-                        onClick={() => handleDeleteProfile(profile.id)}
-                      >
-                        {t.app.delete}
-                      </button>
-                    </div>
-                  </div>
+              <div className={styles.modelList}>
+                {settings.profiles.map((profile) => {
+                  const isActive = settings.activeProfileId === profile.id
+                  return (
+                    <div
+                      key={profile.id}
+                      className={`${styles.modelRow} ${isActive ? styles.modelRowActive : ''}`}
+                    >
+                      <div className={styles.modelInfo}>
+                        <div className={styles.modelTitleRow}>
+                          <span className={styles.modelName}>{profile.name}</span>
+                          {isActive && (
+                            <span className={`${styles.badge} ${styles.badgeActive}`}>
+                              {isZh ? '当前使用' : 'Active'}
+                            </span>
+                          )}
+                          <span className={styles.badge}>
+                            {profile.protocol === 'openai' ? 'OpenAI' : 'Anthropic'}
+                          </span>
+                          <span
+                            className={`${styles.badge} ${profile.apiKeyLastFour ? styles.badgeOk : styles.badgeWarn}`}
+                          >
+                            {profile.apiKeyLastFour
+                              ? `••••${profile.apiKeyLastFour}`
+                              : t.model.apiKeyNotSet}
+                          </span>
+                        </div>
+                        <div className={styles.modelMeta}>
+                          <code className={styles.modelIdCode}>{profile.model}</code>
+                          <span>·</span>
+                          <span>{Math.round(profile.contextWindow / 1024)}K ctx</span>
+                        </div>
+                      </div>
 
-                  <div className={styles.fieldRow}>
-                    <label className={styles.field}>
-                      <span className={styles.label}>{t.model.name}</span>
-                      <input
-                        className={styles.input}
-                        value={profile.name}
-                        onChange={(e) =>
-                          handleUpdateProfileField(profile.id, 'name', e.target.value)
-                        }
-                      />
-                    </label>
-                    <label className={styles.field}>
-                      <span className={styles.label}>{t.model.protocol}</span>
-                      <select
-                        className={styles.select}
-                        value={profile.protocol}
-                        onChange={(e) =>
-                          handleUpdateProfileField(
-                            profile.id,
-                            'protocol',
-                            e.target.value as ModelProfileView['protocol'],
-                          )
-                        }
-                      >
-                        <option value="openai">OpenAI Compatible</option>
-                        <option value="anthropic">Anthropic Messages</option>
-                      </select>
-                    </label>
-                  </div>
-
-                  <div className={styles.fieldRow}>
-                    <label className={styles.field}>
-                      <span className={styles.label}>{t.model.baseUrl}</span>
-                      <input
-                        className={styles.input}
-                        value={profile.baseUrl}
-                        onChange={(e) =>
-                          handleUpdateProfileField(profile.id, 'baseUrl', e.target.value)
-                        }
-                      />
-                      <span className={styles.hint}>
-                        {profile.protocol === 'openai'
-                          ? t.model.baseUrlHintOpenAI
-                          : t.model.baseUrlHintAnthropic}
-                      </span>
-                    </label>
-                    <label className={styles.field}>
-                      <span className={styles.label}>{t.model.modelName}</span>
-                      <input
-                        className={styles.input}
-                        value={profile.model}
-                        onChange={(e) =>
-                          handleUpdateProfileField(profile.id, 'model', e.target.value)
-                        }
-                      />
-                      {(fetchedModels[profile.id]?.length ?? 0) > 0 && (
-                        <select
-                          className={styles.select}
-                          aria-label={
-                            locale === 'en-US' ? 'Select available model ID' : '选择可用模型 ID'
-                          }
-                          value={
-                            fetchedModels[profile.id]?.includes(profile.model.trim())
-                              ? profile.model.trim()
-                              : ''
-                          }
-                          onChange={(e) => {
-                            if (e.target.value) {
-                              handleUpdateProfileField(profile.id, 'model', e.target.value)
+                      <div className={styles.actions}>
+                        {!isActive && (
+                          <button
+                            type="button"
+                            className={`${styles.btn} ${styles.btnSm}`}
+                            disabled={saving}
+                            onClick={() =>
+                              void savePatch(
+                                { activeProfileId: profile.id },
+                                isZh
+                                  ? `已切换当前模型：${profile.name}`
+                                  : `Active model: ${profile.name}`,
+                              )
                             }
-                          }}
-                        >
-                          <option value="">
-                            {locale === 'en-US'
-                              ? `Choose from ${fetchedModels[profile.id]?.length ?? 0} fetched models…`
-                              : `从已获取的 ${fetchedModels[profile.id]?.length ?? 0} 个模型 ID 中选择…`}
-                          </option>
-                          {fetchedModels[profile.id]?.map((modelId) => (
-                            <option key={modelId} value={modelId}>
-                              {modelId}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                    </label>
-                  </div>
-
-                  <div className={styles.field}>
-                    <span className={styles.label}>
-                      {t.model.apiKey} —{' '}
-                      {profile.apiKeyLastFour
-                        ? `${t.model.apiKeyStored}${profile.apiKeyLastFour}）`
-                        : t.model.apiKeyNotSet}
-                    </span>
-                    <div className={styles.actions}>
-                      <input
-                        type="password"
-                        className={styles.input}
-                        style={{ flex: 1 }}
-                        placeholder={t.model.apiKeyPlaceholder}
-                        value={pendingApiKeys[profile.id] ?? ''}
-                        onChange={(e) =>
-                          setPendingApiKeys({ ...pendingApiKeys, [profile.id]: e.target.value })
-                        }
-                      />
-                      {profile.apiKeyLastFour && (
+                          >
+                            {isZh ? '设为当前' : 'Use'}
+                          </button>
+                        )}
                         <button
                           type="button"
-                          className={styles.btn}
-                          disabled={saving}
-                          onClick={() => void handleClearApiKey(profile.id)}
+                          className={`${styles.btn} ${styles.btnSm}`}
+                          onClick={() => void handleTestProfile(profile.id)}
                         >
-                          {t.model.clearApiKey}
+                          {t.model.testConnection}
                         </button>
-                      )}
+                        <button
+                          type="button"
+                          className={`${styles.btn} ${styles.btnSm}`}
+                          onClick={() => handleOpenEditModel(profile)}
+                        >
+                          {isZh ? '修改' : 'Edit'}
+                        </button>
+                        <button
+                          type="button"
+                          className={`${styles.btn} ${styles.btnSm} ${styles.btnDanger}`}
+                          disabled={saving}
+                          onClick={() => void handleDeleteProfile(profile)}
+                        >
+                          {t.app.delete}
+                        </button>
+                      </div>
                     </div>
-                  </div>
-
-                  <div className={styles.fieldRow}>
-                    <label className={styles.field}>
-                      <span className={styles.label}>{t.model.contextWindow}</span>
-                      <input
-                        type="number"
-                        className={styles.input}
-                        value={profile.contextWindow}
-                        onChange={(e) =>
-                          handleUpdateProfileField(
-                            profile.id,
-                            'contextWindow',
-                            Number(e.target.value),
-                          )
-                        }
-                      />
-                    </label>
-                    <label className={styles.field}>
-                      <span className={styles.label}>{t.model.maxOutputTokens}</span>
-                      <input
-                        type="number"
-                        className={styles.input}
-                        value={profile.maxOutputTokens}
-                        onChange={(e) =>
-                          handleUpdateProfileField(
-                            profile.id,
-                            'maxOutputTokens',
-                            Number(e.target.value),
-                          )
-                        }
-                      />
-                    </label>
-                  </div>
-
-                  <div className={styles.fieldRow}>
-                    <label className={styles.field}>
-                      <span className={styles.label}>{t.model.temperature}</span>
-                      <input
-                        type="number"
-                        step="0.1"
-                        min="0"
-                        max="2"
-                        className={styles.input}
-                        value={profile.temperature}
-                        onChange={(e) =>
-                          handleUpdateProfileField(
-                            profile.id,
-                            'temperature',
-                            Number(e.target.value),
-                          )
-                        }
-                      />
-                    </label>
-                    <div className={styles.field} style={{ justifyContent: 'center' }}>
-                      <label className={styles.checkboxRow}>
-                        <input
-                          type="checkbox"
-                          checked={profile.vision}
-                          onChange={(e) =>
-                            handleUpdateProfileField(profile.id, 'vision', e.target.checked)
-                          }
-                        />
-                        <span>{t.model.vision}</span>
-                      </label>
-                      <label className={styles.checkboxRow}>
-                        <input
-                          type="checkbox"
-                          checked={profile.jsonMode}
-                          onChange={(e) =>
-                            handleUpdateProfileField(profile.id, 'jsonMode', e.target.checked)
-                          }
-                        />
-                        <span>{t.model.jsonMode}</span>
-                      </label>
-                    </div>
-                  </div>
-                </div>
-              ))
+                  )
+                })}
+              </div>
             )}
-
-            <div className={styles.actions}>
-              <button
-                type="button"
-                className={`${styles.btn} ${styles.btnPrimary}`}
-                disabled={saving}
-                onClick={() => void handleSaveModels()}
-              >
-                {t.app.save}
-              </button>
-              <span className={styles.hint}>{t.model.saveFirstToTest}</span>
-            </div>
           </section>
         )}
 
         {section === 'context' && (
           <section className={styles.card}>
             <h2 className={styles.sectionTitle}>{t.nav.context}</h2>
-            <label className={styles.field}>
+
+            <div className={styles.field}>
               <span className={styles.label}>{t.context.budgetTokens}</span>
-              <input
-                type="number"
-                className={styles.input}
-                value={settings.context.budgetTokens}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    context: { ...settings.context, budgetTokens: Number(e.target.value) },
-                  })
-                }
-              />
-            </label>
+              <select
+                className={styles.select}
+                aria-label={t.context.budgetTokens}
+                value={customBudgetMode ? 'custom' : String(settings.context.budgetTokens)}
+                onChange={(e) => {
+                  if (e.target.value === 'custom') {
+                    setCustomBudgetMode(true)
+                  } else {
+                    setCustomBudgetMode(false)
+                    const nextBudget = Number(e.target.value)
+                    const nextContext = { ...settings.context, budgetTokens: nextBudget }
+                    setSettings({ ...settings, context: nextContext })
+                    void savePatch({ context: nextContext })
+                  }
+                }}
+              >
+                {CONTEXT_BUDGET_PRESETS.map((opt) => (
+                  <option key={opt.value} value={String(opt.value)}>
+                    {isZh ? opt.labelZh : opt.labelEn}
+                  </option>
+                ))}
+                <option value="custom">{isZh ? '自定义数值…' : 'Custom value…'}</option>
+              </select>
+              {customBudgetMode && (
+                <div className={styles.inlineRow}>
+                  <input
+                    type="number"
+                    min="200"
+                    className={styles.input}
+                    value={settings.context.budgetTokens}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        context: { ...settings.context, budgetTokens: Number(e.target.value) },
+                      })
+                    }
+                  />
+                  <button
+                    type="button"
+                    className={`${styles.btn} ${styles.btnSm}`}
+                    disabled={saving}
+                    onClick={() => void savePatch({ context: settings.context })}
+                  >
+                    {t.app.save}
+                  </button>
+                </div>
+              )}
+            </div>
+
             <label className={styles.checkboxRow}>
               <input
                 type="checkbox"
                 checked={settings.context.enableWindowTitle}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    context: { ...settings.context, enableWindowTitle: e.target.checked },
-                  })
-                }
+                onChange={(e) => {
+                  const nextContext = { ...settings.context, enableWindowTitle: e.target.checked }
+                  setSettings({ ...settings, context: nextContext })
+                  void savePatch({ context: nextContext })
+                }}
               />
               <span>{t.context.enableWindowTitle}</span>
             </label>
+
             <label className={styles.checkboxRow}>
               <input
                 type="checkbox"
                 checked={settings.context.enableSurrounding}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    context: { ...settings.context, enableSurrounding: e.target.checked },
-                  })
-                }
+                onChange={(e) => {
+                  const nextContext = { ...settings.context, enableSurrounding: e.target.checked }
+                  setSettings({ ...settings, context: nextContext })
+                  void savePatch({ context: nextContext })
+                }}
               />
               <span>{t.context.enableSurrounding}</span>
+              <span className={styles.badge}>M3</span>
             </label>
+
             <label className={styles.checkboxRow}>
               <input
                 type="checkbox"
                 checked={settings.context.enableUrl}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    context: { ...settings.context, enableUrl: e.target.checked },
-                  })
-                }
+                onChange={(e) => {
+                  const nextContext = { ...settings.context, enableUrl: e.target.checked }
+                  setSettings({ ...settings, context: nextContext })
+                  void savePatch({ context: nextContext })
+                }}
               />
               <span>{t.context.enableUrl}</span>
+              <span className={styles.badge}>M3</span>
             </label>
+
             <label className={styles.checkboxRow}>
               <input
                 type="checkbox"
                 checked={settings.context.enableDocument}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    context: { ...settings.context, enableDocument: e.target.checked },
-                  })
-                }
+                onChange={(e) => {
+                  const nextContext = { ...settings.context, enableDocument: e.target.checked }
+                  setSettings({ ...settings, context: nextContext })
+                  void savePatch({ context: nextContext })
+                }}
               />
               <span>{t.context.enableDocument}</span>
+              <span className={styles.badge}>M3</span>
             </label>
-            <label className={styles.field}>
-              <span className={styles.label}>{t.context.ocrLanguages}</span>
-              <input
-                className={styles.input}
-                value={ocrLanguagesText}
-                onChange={(e) => setOcrLanguagesText(e.target.value)}
-              />
-            </label>
-            <div className={styles.actions}>
-              <button
-                type="button"
-                className={`${styles.btn} ${styles.btnPrimary}`}
-                disabled={saving}
-                onClick={() =>
-                  void savePatch({
-                    context: {
-                      ...settings.context,
-                      ocrLanguages: ocrLanguagesText
-                        .split(',')
-                        .map((item) => item.trim())
-                        .filter(Boolean),
-                    },
-                  })
-                }
-              >
-                {t.app.save}
-              </button>
+
+            <div className={styles.field}>
+              <span className={styles.label}>{isZh ? 'OCR 识别语言' : 'OCR Languages'}</span>
+              <div className={styles.chipGroup}>
+                {OCR_LANGUAGE_OPTIONS.map((opt) => {
+                  const selected = settings.context.ocrLanguages.includes(opt.value)
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={selected}
+                      className={`${styles.chip} ${selected ? styles.chipActive : ''}`}
+                      onClick={() => void handleToggleOcrLanguage(opt.value)}
+                    >
+                      {selected ? '✓ ' : ''}
+                      {isZh ? opt.labelZh : opt.labelEn}
+                    </button>
+                  )
+                })}
+              </div>
             </div>
           </section>
         )}
 
         {section === 'search' && (
           <section className={styles.card}>
-            <h2 className={styles.sectionTitle}>{t.search.enginesTitle}</h2>
+            <div className={styles.profileHeader}>
+              <h2 className={styles.sectionTitle}>{t.search.enginesTitle}</h2>
+              <button
+                type="button"
+                className={`${styles.btn} ${styles.btnSm}`}
+                onClick={() => setShowAddEngineForm((prev) => !prev)}
+              >
+                {showAddEngineForm ? t.app.cancel : t.search.addEngine}
+              </button>
+            </div>
 
             <label className={styles.field}>
               <span className={styles.label}>{t.search.defaultEngine}</span>
               <select
                 className={styles.select}
+                aria-label={t.search.defaultEngine}
                 value={settings.search.activeEngineId ?? ''}
                 onChange={(e) =>
                   void savePatch({
@@ -1002,6 +1118,48 @@ export function SettingsSurface() {
                 ))}
               </select>
             </label>
+
+            {showAddEngineForm && (
+              <div className={styles.subCard}>
+                <div className={styles.fieldRow}>
+                  <label className={styles.field}>
+                    <span className={styles.label}>{t.search.customName}</span>
+                    <input
+                      className={styles.input}
+                      value={customEngineName}
+                      onChange={(e) => setCustomEngineName(e.target.value)}
+                    />
+                  </label>
+                  <label className={styles.field}>
+                    <span className={styles.label}>{t.search.customTemplate}</span>
+                    <input
+                      className={styles.input}
+                      placeholder="https://example.com/search?q={query}"
+                      value={customEngineTemplate}
+                      onChange={(e) => setCustomEngineTemplate(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                <div className={styles.actions}>
+                  <button
+                    type="button"
+                    className={`${styles.btn} ${styles.btnSm}`}
+                    onClick={() => void handleTestSearchTemplate()}
+                  >
+                    {t.search.testTemplate}
+                  </button>
+                  <button
+                    type="button"
+                    className={`${styles.btn} ${styles.btnSm} ${styles.btnPrimary}`}
+                    disabled={saving}
+                    onClick={() => void handleAddCustomEngine()}
+                  >
+                    {t.app.add}
+                  </button>
+                </div>
+              </div>
+            )}
 
             {settings.search.engines.map((engine) => (
               <div key={engine.id} className={styles.engineRow}>
@@ -1028,7 +1186,7 @@ export function SettingsSurface() {
                 {!engine.builtin && (
                   <button
                     type="button"
-                    className={`${styles.btn} ${styles.btnDanger}`}
+                    className={`${styles.btn} ${styles.btnSm} ${styles.btnDanger}`}
                     onClick={() =>
                       void savePatch({
                         search: {
@@ -1044,41 +1202,14 @@ export function SettingsSurface() {
               </div>
             ))}
 
-            <div className={styles.fieldRow}>
-              <label className={styles.field}>
-                <span className={styles.label}>{t.search.customName}</span>
-                <input
-                  className={styles.input}
-                  value={customEngineName}
-                  onChange={(e) => setCustomEngineName(e.target.value)}
-                />
-              </label>
-              <label className={styles.field}>
-                <span className={styles.label}>{t.search.customTemplate}</span>
-                <input
-                  className={styles.input}
-                  placeholder="https://example.com/search?q={query}"
-                  value={customEngineTemplate}
-                  onChange={(e) => setCustomEngineTemplate(e.target.value)}
-                />
-              </label>
-            </div>
-
             <div className={styles.actions}>
               <button
                 type="button"
                 className={styles.btn}
-                onClick={() => void handleTestSearchTemplate()}
+                disabled
+                title={isZh ? '将在 M1b 搜索窗口里程碑启用' : 'Available in M1b'}
               >
-                {t.search.testTemplate}
-              </button>
-              <button
-                type="button"
-                className={`${styles.btn} ${styles.btnPrimary}`}
-                disabled={saving}
-                onClick={() => void handleAddCustomEngine()}
-              >
-                {t.search.addEngine}
+                {t.search.clearData} (M1b)
               </button>
             </div>
           </section>
@@ -1109,26 +1240,26 @@ export function SettingsSurface() {
               <input
                 type="checkbox"
                 checked={settings.knowledge.obsidian.enabled}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    knowledge: {
-                      ...settings.knowledge,
-                      obsidian: { ...settings.knowledge.obsidian, enabled: e.target.checked },
-                    },
-                  })
-                }
+                onChange={(e) => {
+                  const nextKnowledge = {
+                    ...settings.knowledge,
+                    obsidian: { ...settings.knowledge.obsidian, enabled: e.target.checked },
+                  }
+                  setSettings({ ...settings, knowledge: nextKnowledge })
+                  void savePatch({ knowledge: nextKnowledge })
+                }}
               />
               <span>{t.knowledge.obsidianEnabled}</span>
             </label>
 
             <div className={styles.field}>
               <span className={styles.label}>{t.knowledge.obsidianVault}</span>
-              <div className={styles.actions}>
+              <div className={styles.inlineRow}>
                 <input
                   className={styles.input}
                   style={{ flex: 1 }}
                   readOnly
+                  placeholder={isZh ? '点击右侧按钮选择目录' : 'Click Choose Folder'}
                   value={settings.knowledge.obsidian.vaultPath ?? ''}
                 />
                 <button type="button" className={styles.btn} onClick={() => void handlePickVault()}>
@@ -1154,45 +1285,81 @@ export function SettingsSurface() {
                   }
                 />
               </label>
-              <label className={styles.field}>
+
+              <div className={styles.field}>
                 <span className={styles.label}>{t.knowledge.obsidianTemplate}</span>
-                <input
-                  className={styles.input}
-                  value={settings.knowledge.obsidian.fileNameTemplate}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      knowledge: {
+                <select
+                  className={styles.select}
+                  aria-label={t.knowledge.obsidianTemplate}
+                  value={
+                    customFilenameMode ? 'custom' : settings.knowledge.obsidian.fileNameTemplate
+                  }
+                  onChange={(e) => {
+                    if (e.target.value === 'custom') {
+                      setCustomFilenameMode(true)
+                    } else {
+                      setCustomFilenameMode(false)
+                      const nextKnowledge = {
                         ...settings.knowledge,
                         obsidian: {
                           ...settings.knowledge.obsidian,
                           fileNameTemplate: e.target.value,
                         },
-                      },
-                    })
-                  }
-                />
-              </label>
+                      }
+                      setSettings({ ...settings, knowledge: nextKnowledge })
+                      void savePatch({ knowledge: nextKnowledge })
+                    }
+                  }}
+                >
+                  {OBSIDIAN_FILENAME_PRESETS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {isZh ? opt.labelZh : opt.labelEn}
+                    </option>
+                  ))}
+                  <option value="custom">{isZh ? '自定义模板…' : 'Custom template…'}</option>
+                </select>
+                {customFilenameMode && (
+                  <input
+                    className={styles.input}
+                    value={settings.knowledge.obsidian.fileNameTemplate}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        knowledge: {
+                          ...settings.knowledge,
+                          obsidian: {
+                            ...settings.knowledge.obsidian,
+                            fileNameTemplate: e.target.value,
+                          },
+                        },
+                      })
+                    }
+                  />
+                )}
+              </div>
             </div>
 
             <label className={styles.field}>
               <span className={styles.label}>{t.knowledge.draftRetentionDays}</span>
-              <input
-                type="number"
-                min="1"
-                max="365"
-                className={styles.input}
-                value={settings.knowledge.draftRetentionDays}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    knowledge: {
-                      ...settings.knowledge,
-                      draftRetentionDays: Number(e.target.value),
-                    },
-                  })
-                }
-              />
+              <select
+                className={styles.select}
+                aria-label={t.knowledge.draftRetentionDays}
+                value={String(settings.knowledge.draftRetentionDays)}
+                onChange={(e) => {
+                  const nextKnowledge = {
+                    ...settings.knowledge,
+                    draftRetentionDays: Number(e.target.value),
+                  }
+                  setSettings({ ...settings, knowledge: nextKnowledge })
+                  void savePatch({ knowledge: nextKnowledge })
+                }}
+              >
+                {DRAFT_RETENTION_PRESETS.map((opt) => (
+                  <option key={opt.value} value={String(opt.value)}>
+                    {isZh ? opt.labelZh : opt.labelEn}
+                  </option>
+                ))}
+              </select>
             </label>
 
             <div className={styles.field}>
@@ -1200,7 +1367,7 @@ export function SettingsSurface() {
                 <span className={styles.label}>{t.knowledge.templatePreview}</span>
                 <button
                   type="button"
-                  className={styles.btn}
+                  className={`${styles.btn} ${styles.btnSm}`}
                   onClick={() => void handleCopyObsidianTemplate()}
                 >
                   {t.knowledge.copyTemplate}
@@ -1224,103 +1391,105 @@ export function SettingsSurface() {
 
         {section === 'shortcuts' && (
           <section className={styles.card}>
-            <h2 className={styles.sectionTitle}>{t.nav.shortcuts}</h2>
-
-            <label className={styles.field}>
-              <span className={styles.label}>
-                {locale === 'en-US' ? 'Toolbar Trigger Mode' : '悬浮工具栏触发方式'}
-              </span>
-              <select
-                className={styles.select}
-                value={settings.selectionTriggerMode}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    selectionTriggerMode: e.target.value as AppSettingsView['selectionTriggerMode'],
-                  })
-                }
-              >
-                <option value="both">
-                  {locale === 'en-US'
-                    ? 'Auto on selection + Global shortcut (Recommended)'
-                    : '自动划词 + 快捷键同时启用（推荐）'}
-                </option>
-                <option value="hotkey">
-                  {locale === 'en-US' ? 'Global shortcut only' : '仅快捷键呼出（不自动弹出）'}
-                </option>
-                <option value="auto">
-                  {locale === 'en-US' ? 'Auto on selection only' : '仅自动划词弹出'}
-                </option>
-              </select>
-              <span className={styles.hint}>
-                {locale === 'en-US'
-                  ? 'Press the toolbar shortcut after selecting text in any app (supports clipboard fallback with auto-restore).'
-                  : '在任意应用中选中文字后按下快捷键即可弹出悬浮工具栏（读取不到时自动通过模拟复制兜底并恢复原剪贴板）。'}
-              </span>
-            </label>
-
-            <div className={styles.fieldRow}>
-              <label className={styles.field}>
-                <span className={styles.label}>
-                  {locale === 'en-US' ? 'Trigger Toolbar Shortcut' : '呼出悬浮工具栏快捷键'}
-                </span>
-                <input
-                  className={styles.input}
-                  value={settings.shortcuts.triggerToolbar}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      shortcuts: { ...settings.shortcuts, triggerToolbar: e.target.value },
-                    })
-                  }
-                />
-              </label>
-              <label className={styles.field}>
-                <span className={styles.label}>{t.shortcuts.capture}</span>
-                <input
-                  className={styles.input}
-                  value={settings.shortcuts.capture}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      shortcuts: { ...settings.shortcuts, capture: e.target.value },
-                    })
-                  }
-                />
-              </label>
-            </div>
-
-            <div className={styles.fieldRow}>
-              <label className={styles.field}>
-                <span className={styles.label}>{t.shortcuts.closePanel}</span>
-                <input
-                  className={styles.input}
-                  value={settings.shortcuts.closePanel}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      shortcuts: { ...settings.shortcuts, closePanel: e.target.value },
-                    })
-                  }
-                />
-              </label>
-            </div>
-
-            <div className={styles.actions}>
+            <div className={styles.profileHeader}>
+              <h2 className={styles.sectionTitle}>{t.nav.shortcuts}</h2>
               <button
                 type="button"
-                className={`${styles.btn} ${styles.btnPrimary}`}
+                className={`${styles.btn} ${styles.btnSm}`}
                 disabled={saving}
                 onClick={() =>
                   void savePatch({
-                    selectionTriggerMode: settings.selectionTriggerMode,
-                    shortcuts: settings.shortcuts,
+                    selectionTriggerMode: 'both',
+                    shortcuts: {
+                      triggerToolbar: DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
+                      capture: 'CommandOrControl+Shift+G',
+                      closePanel: 'Esc',
+                    },
                   })
                 }
               >
-                {t.app.save}
+                {isZh ? '恢复默认' : 'Reset Defaults'}
               </button>
             </div>
+
+            <label className={styles.field}>
+              <span className={styles.label}>
+                {isZh ? '悬浮工具栏触发方式' : 'Toolbar Trigger Mode'}
+              </span>
+              <select
+                className={styles.select}
+                aria-label={isZh ? '悬浮工具栏触发方式' : 'Toolbar Trigger Mode'}
+                value={settings.selectionTriggerMode}
+                onChange={(e) => {
+                  const nextMode = e.target.value as AppSettingsView['selectionTriggerMode']
+                  setSettings({ ...settings, selectionTriggerMode: nextMode })
+                  void savePatch({ selectionTriggerMode: nextMode })
+                }}
+              >
+                <option value="both">
+                  {isZh
+                    ? '自动划词 + 快捷键同时启用（推荐）'
+                    : 'Auto on selection + Global shortcut (Recommended)'}
+                </option>
+                <option value="hotkey">
+                  {isZh ? '仅快捷键呼出（不自动弹出）' : 'Global shortcut only'}
+                </option>
+                <option value="auto">{isZh ? '仅自动划词弹出' : 'Auto on selection only'}</option>
+              </select>
+              <span className={styles.hint}>
+                {isZh
+                  ? '选中文字后按快捷键即可弹出悬浮工具栏；点击下方快捷键框直接按下键盘组合键即可录制。'
+                  : 'Click any shortcut field below and press a key combination to record it.'}
+              </span>
+            </label>
+
+            {(
+              [
+                {
+                  field: 'triggerToolbar' as const,
+                  label: isZh ? '呼出悬浮工具栏快捷键' : 'Trigger Toolbar Shortcut',
+                },
+                {
+                  field: 'capture' as const,
+                  label: t.shortcuts.capture,
+                },
+                {
+                  field: 'closePanel' as const,
+                  label: t.shortcuts.closePanel,
+                },
+              ] as const
+            ).map(({ field, label }) => {
+              const isRecording = recordingShortcut === field
+              const currentValue = settings.shortcuts[field]
+              return (
+                <div key={field} className={styles.field}>
+                  <span className={styles.label}>{label}</span>
+                  <div className={styles.recorderRow}>
+                    <button
+                      type="button"
+                      className={`${styles.recorderBtn} ${isRecording ? styles.recorderBtnRecording : ''}`}
+                      aria-label={label}
+                      onClick={() => setRecordingShortcut(isRecording ? null : field)}
+                    >
+                      {isRecording
+                        ? isZh
+                          ? '请直接按下组合键…（按 Esc 取消）'
+                          : 'Press key combination… (Esc to cancel)'
+                        : formatAcceleratorForDisplay(currentValue, isMac)}
+                    </button>
+                    {isRecording && (
+                      <button
+                        type="button"
+                        className={`${styles.btn} ${styles.btnSm}`}
+                        onClick={() => setRecordingShortcut(null)}
+                      >
+                        {t.app.cancel}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
           </section>
         )}
 
@@ -1365,8 +1534,22 @@ export function SettingsSurface() {
         )}
       </main>
 
+      {editingModal && (
+        <ModelEditorModal
+          mode={editingModal.mode}
+          initialProfile={editingModal.profile}
+          fetchedModels={fetchedModels[editingModal.profile.id] ?? []}
+          locale={locale}
+          t={t}
+          saving={saving}
+          onSave={handleSaveModelModal}
+          onClose={() => setEditingModal(null)}
+          onValidationError={(message) => showToast('error', message)}
+        />
+      )}
+
       {statusMessage && (
-        <div className={styles.toastContainer} aria-live="polite">
+        <div className={styles.toastContainer}>
           <div
             role="status"
             className={`${styles.statusBar} ${
