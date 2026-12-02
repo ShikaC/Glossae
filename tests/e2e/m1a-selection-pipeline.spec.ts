@@ -160,11 +160,9 @@ test('M1a 划词 -> 工具栏 -> 流式结果面板 -> 追问真机端到端验�
     await expect(resultPage.getByText(/最近大家都在讨论用 muse 写代码/).first()).toBeVisible()
     await expect(resultPage.getByText(/high/)).toBeVisible()
 
-    // 4. 验证“复制”与“定位原文”写入系统剪贴板
-    await resultPage.getByRole('button', { name: /复制|Copy/ }).click()
-    const copiedCore = await electronApp.evaluate(({ clipboard }) => clipboard.readText())
-    expect(copiedCore).toContain('编程大模型代号')
-
+    // 4. 验证“定位原文”写入证据到系统剪贴板，且界面已精简掉“复制”和“回到原文”按钮
+    await expect(resultPage.getByRole('button', { name: /^复制$|^Copy$/ })).toHaveCount(0)
+    await expect(resultPage.getByRole('button', { name: /回到原文|Source/ })).toHaveCount(0)
     await resultPage.getByRole('button', { name: /定位原文|Locate Source/ }).click()
     const copiedEvidence = await electronApp.evaluate(({ clipboard }) => clipboard.readText())
     expect(copiedEvidence).toBe('最近大家都在讨论用 muse 写代码')

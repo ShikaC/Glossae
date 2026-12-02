@@ -22,6 +22,11 @@ export interface NativeWindowHandle {
  */
 export class ElectronWindowAdapter implements WindowPort {
   async getActiveWindow(): Promise<WindowInfo | null> {
+    // macOS 直接使用轻量原生查询，避免 active-win 9.0.0 在 Node 24/arm64 触发 dlopen 失败或拉起辅助进程
+    if (process.platform === 'darwin') {
+      return getMacFrontmostWindowFallback()
+    }
+
     try {
       const mod = await import('active-win')
       const result = await mod.activeWindow({
@@ -58,11 +63,25 @@ export class ElectronWindowAdapter implements WindowPort {
         handle,
       }
     } catch {
-      if (process.platform === 'darwin') {
-        return getMacFrontmostWindowFallback()
-      }
       return null
     }
+  }
+
+  /**
+   * macOS 极轻量前台应用标识读取（通过 CoreServices lsappinfo，不触达 System Events 也不弹窗）。
+   */
+  async getFrontmostAppToken(): Promise<string | null> {
+    if (process.platform === 'darwin') {
+      try {
+        const { stdout } = await execFileAsync('lsappinfo', ['front'], { timeout: 800 })
+        const token = stdout.trim()
+        return token || null
+      } catch {
+        return null
+      }
+    }
+    const active = await this.getActiveWindow()
+    return active ? `${active.appId ?? ''}|${active.appName}` : null
   }
 
   async activateWindow(rawHandle: unknown): Promise<boolean> {

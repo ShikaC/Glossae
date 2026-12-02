@@ -344,17 +344,6 @@ export function ResultSurface() {
     }
   }
 
-  async function handleCopy(): Promise<void> {
-    if (!openPayload) return
-    try {
-      await window.glossae.invoke('result:copy', { requestId: openPayload.requestId })
-      showToast(isZh ? '已复制结果' : 'Copied')
-    } catch (err) {
-      const appErr = err as AppError
-      showToast(appErr.message)
-    }
-  }
-
   async function handleTogglePin(): Promise<void> {
     try {
       const res = await window.glossae.invoke('result:setPinned', { pinned: !pinned })
@@ -385,18 +374,6 @@ export function ResultSurface() {
     } catch (err) {
       const appErr = err as AppError
       showToast(appErr.message)
-    }
-  }
-
-  async function handleBackToOriginal(): Promise<void> {
-    if (!openPayload) return
-    try {
-      await window.glossae.invoke('result:revealSource', {
-        requestId: openPayload.requestId,
-        mode: 'openOriginal',
-      })
-    } catch {
-      showToast(isZh ? '来源窗口已关闭或不可用' : 'Source window unavailable')
     }
   }
 
@@ -605,48 +582,31 @@ export function ResultSurface() {
           </button>
         </div>
 
-        <footer className={styles.footer}>
-          <div className={styles.actions}>
-            {streaming ? (
-              <button
-                type="button"
-                className={`${styles.btn} ${styles.btnDanger}`}
-                onClick={() => void handleCancel()}
-              >
-                {isZh ? '取消' : 'Cancel'}
-              </button>
-            ) : (
-              canRetry && (
+        {(streaming || canRetry) && (
+          <footer className={styles.footer}>
+            <div className={styles.actions}>
+              {streaming ? (
                 <button
                   type="button"
-                  className={`${styles.btn} ${styles.btnPrimary}`}
-                  onClick={() => void handleRetry()}
+                  className={`${styles.btn} ${styles.btnDanger}`}
+                  onClick={() => void handleCancel()}
                 >
-                  {isZh ? '重试' : 'Retry'}
+                  {isZh ? '取消' : 'Cancel'}
                 </button>
-              )
-            )}
-          </div>
-
-          <div className={styles.actions}>
-            <button
-              type="button"
-              className={styles.btn}
-              disabled={!activeAnswer || streaming}
-              onClick={() => void handleCopy()}
-            >
-              {isZh ? '复制' : 'Copy'}
-            </button>
-            <button
-              type="button"
-              className={styles.btn}
-              disabled={!activeAnswer || streaming}
-              onClick={() => void handleBackToOriginal()}
-            >
-              {isZh ? '回到原文' : 'Source'}
-            </button>
-          </div>
-        </footer>
+              ) : (
+                canRetry && (
+                  <button
+                    type="button"
+                    className={`${styles.btn} ${styles.btnPrimary}`}
+                    onClick={() => void handleRetry()}
+                  >
+                    {isZh ? '重试' : 'Retry'}
+                  </button>
+                )
+              )}
+            </div>
+          </footer>
+        )}
       </div>
 
       {toast && (

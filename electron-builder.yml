@@ -22,6 +22,8 @@ npmRebuild: true
 
 mac:
   category: public.app-category.productivity
+  extendInfo:
+    LSUIElement: true
   target:
     - target: dmg
       arch:

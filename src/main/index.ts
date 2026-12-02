@@ -25,6 +25,11 @@ if (process.env.GLOSSAE_USER_DATA_DIR) {
   app.setPath('userData', process.env.GLOSSAE_USER_DATA_DIR)
 }
 
+// macOS 上在应用就绪前即切换为菜单栏常驻模式，避免启动时在程序坞（Dock）弹出或跳动图标
+if (process.platform === 'darwin') {
+  app.dock?.hide()
+}
+
 let tray: Tray | null = null
 let windowManager: WindowManager | null = null
 let selectionAdapter: ElectronSelectionAdapter | null = null
@@ -66,11 +71,6 @@ if (!hasSingleInstanceLock) {
 }
 
 function bootstrapMainProcess(): void {
-  // macOS 上以菜单栏常驻模式运行，避免点击悬浮工具栏/结果面板时激活应用并拉起后台设置窗口
-  if (process.platform === 'darwin') {
-    app.dock?.hide()
-  }
-
   const userDataDir = app.getPath('userData')
   const appVersion = app.getVersion()
   const isDev = Boolean(process.env.ELECTRON_RENDERER_URL)
@@ -158,13 +158,20 @@ function bootstrapMainProcess(): void {
     }
   }
 
-  const startToolbarAppWatch = (selection: SelectionSnapshot) => {
+  const startToolbarAppWatch = (_selection: SelectionSnapshot) => {
+    void _selection
     stopToolbarAppWatch()
     if (process.env.GLOSSAE_E2E_HOOKS === '1') return
 
-    const expectedApp = selection.sourceApp.trim().toLowerCase()
-    const expectedAppId = (selection.sourceAppId ?? '').trim().toLowerCase()
+    let initialToken: string | null = null
     let checking = false
+
+    void windowPort
+      .getFrontmostAppToken()
+      .then((token) => {
+        initialToken = token
+      })
+      .catch(() => undefined)
 
     toolbarAppWatchTimer = setInterval(() => {
       if (checking) return
@@ -172,22 +179,12 @@ function bootstrapMainProcess(): void {
         stopToolbarAppWatch()
         return
       }
+      if (!initialToken) return
       checking = true
       void windowPort
-        .getActiveWindow()
-        .then((activeWin) => {
-          if (!activeWin) return
-          const activePid =
-            typeof activeWin.handle === 'object' && activeWin.handle !== null
-              ? (activeWin.handle as { pid?: number }).pid
-              : undefined
-          if (activePid === process.pid) return
-
-          const currentApp = activeWin.appName.trim().toLowerCase()
-          const currentAppId = (activeWin.appId ?? '').trim().toLowerCase()
-          const sameByName = Boolean(expectedApp && currentApp && expectedApp === currentApp)
-          const sameById = Boolean(expectedAppId && currentAppId && expectedAppId === currentAppId)
-          if (!sameByName && !sameById) {
+        .getFrontmostAppToken()
+        .then((currentToken) => {
+          if (currentToken && currentToken !== initialToken) {
             selectionService.hideActiveToolbar({ force: true })
           }
         })
@@ -195,7 +192,7 @@ function bootstrapMainProcess(): void {
         .finally(() => {
           checking = false
         })
-    }, 350)
+    }, 450)
   }
 
   const selectionService = new SelectionContextService({
