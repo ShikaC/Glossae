@@ -196,6 +196,66 @@ describe('M0 集成测试：SettingsService、密钥末四位隔离与 IpcRouter
     expect(files.some((name) => name.startsWith('settings.corrupt-'))).toBe(true)
   })
 
+  it('旧版 v1 settings.json 无损迁移补齐 selectionTriggerMode 与 shortcuts.triggerToolbar', () => {
+    const userDataDir = createTempUserDataDir()
+    const legacySettings = {
+      configVersion: 1,
+      language: 'zh-CN',
+      translationTargetLanguage: 'zh-CN',
+      theme: 'dark',
+      launchAtLogin: false,
+      onboardingCompleted: true,
+      profiles: [],
+      activeProfileId: null,
+      context: {
+        budgetTokens: 1200,
+        enableWindowTitle: true,
+        enableSurrounding: true,
+        enableUrl: true,
+        enableDocument: true,
+        ocrLanguages: ['chi_sim', 'eng'],
+      },
+      knowledge: {
+        draftRetentionDays: 7,
+        obsidian: {
+          enabled: false,
+          vaultPath: null,
+          folder: 'Glossae',
+          fileNameTemplate: '{{term}}.md',
+        },
+        sqlite: { enabled: true },
+      },
+      shortcuts: {
+        capture: 'CommandOrControl+Shift+G',
+        closePanel: 'Esc',
+      },
+      search: {
+        engines: [],
+        activeEngineId: null,
+      },
+      excludedApps: [],
+      secrets: {},
+    }
+    fs.writeFileSync(
+      path.join(userDataDir, 'settings.json'),
+      JSON.stringify(legacySettings, null, 2),
+      'utf8',
+    )
+
+    const service = new SettingsService({
+      userDataDir,
+      secretPort: new FakeSecretPort(),
+    })
+
+    const view = service.getSettingsView()
+    expect(view.theme).toBe('dark')
+    expect(view.onboardingCompleted).toBe(true)
+    expect(view.selectionTriggerMode).toBe('both')
+    expect(view.shortcuts.triggerToolbar).toBe('CommandOrControl+Shift+E')
+    const files = fs.readdirSync(userDataDir)
+    expect(files.some((name) => name.startsWith('settings.corrupt-'))).toBe(false)
+  })
+
   it('拒绝非法模型窗口差值与 Obsidian 路径穿越', () => {
     const userDataDir = createTempUserDataDir()
     const service = new SettingsService({

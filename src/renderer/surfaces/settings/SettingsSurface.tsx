@@ -1154,7 +1154,56 @@ export function SettingsSurface() {
         {section === 'shortcuts' && (
           <section className={styles.card}>
             <h2 className={styles.sectionTitle}>{t.nav.shortcuts}</h2>
+
+            <label className={styles.field}>
+              <span className={styles.label}>
+                {locale === 'en-US' ? 'Toolbar Trigger Mode' : '悬浮工具栏触发方式'}
+              </span>
+              <select
+                className={styles.select}
+                value={settings.selectionTriggerMode}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    selectionTriggerMode: e.target.value as AppSettingsView['selectionTriggerMode'],
+                  })
+                }
+              >
+                <option value="both">
+                  {locale === 'en-US'
+                    ? 'Auto on selection + Global shortcut (Recommended)'
+                    : '自动划词 + 快捷键同时启用（推荐）'}
+                </option>
+                <option value="hotkey">
+                  {locale === 'en-US' ? 'Global shortcut only' : '仅快捷键呼出（不自动弹出）'}
+                </option>
+                <option value="auto">
+                  {locale === 'en-US' ? 'Auto on selection only' : '仅自动划词弹出'}
+                </option>
+              </select>
+              <span className={styles.hint}>
+                {locale === 'en-US'
+                  ? 'Press the toolbar shortcut after selecting text in any app (supports clipboard fallback with auto-restore).'
+                  : '在任意应用中选中文字后按下快捷键即可弹出悬浮工具栏（读取不到时自动通过模拟复制兜底并恢复原剪贴板）。'}
+              </span>
+            </label>
+
             <div className={styles.fieldRow}>
+              <label className={styles.field}>
+                <span className={styles.label}>
+                  {locale === 'en-US' ? 'Trigger Toolbar Shortcut' : '呼出悬浮工具栏快捷键'}
+                </span>
+                <input
+                  className={styles.input}
+                  value={settings.shortcuts.triggerToolbar}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      shortcuts: { ...settings.shortcuts, triggerToolbar: e.target.value },
+                    })
+                  }
+                />
+              </label>
               <label className={styles.field}>
                 <span className={styles.label}>{t.shortcuts.capture}</span>
                 <input
@@ -1168,6 +1217,9 @@ export function SettingsSurface() {
                   }
                 />
               </label>
+            </div>
+
+            <div className={styles.fieldRow}>
               <label className={styles.field}>
                 <span className={styles.label}>{t.shortcuts.closePanel}</span>
                 <input
@@ -1182,12 +1234,18 @@ export function SettingsSurface() {
                 />
               </label>
             </div>
+
             <div className={styles.actions}>
               <button
                 type="button"
                 className={`${styles.btn} ${styles.btnPrimary}`}
                 disabled={saving}
-                onClick={() => void savePatch({ shortcuts: settings.shortcuts })}
+                onClick={() =>
+                  void savePatch({
+                    selectionTriggerMode: settings.selectionTriggerMode,
+                    shortcuts: settings.shortcuts,
+                  })
+                }
               >
                 {t.app.save}
               </button>

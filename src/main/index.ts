@@ -3,6 +3,7 @@ import { app, Menu, nativeTheme, Tray } from 'electron'
 import type { SelectionSnapshot } from '@contracts/types'
 import { bindRouterToElectronIpc, createElectronIpcPlatformHelpers } from './ipc/electron-ipc'
 import { createAppIpcRouter } from './ipc/handlers'
+import { ElectronHotkeyAdapter } from './platform/hotkey'
 import { ElectronPermissionAdapter } from './platform/permission'
 import { ElectronSecretAdapter } from './platform/secret'
 import { ElectronSelectionAdapter } from './platform/selection'
@@ -27,6 +28,7 @@ if (process.env.GLOSSAE_USER_DATA_DIR) {
 let tray: Tray | null = null
 let windowManager: WindowManager | null = null
 let selectionAdapter: ElectronSelectionAdapter | null = null
+let hotkeyAdapter: ElectronHotkeyAdapter | null = null
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 
@@ -42,6 +44,7 @@ if (!hasSingleInstanceLock) {
   })
 
   app.on('before-quit', () => {
+    hotkeyAdapter?.unregisterAll()
     selectionAdapter?.stop()
     windowManager?.markQuitting()
   })
@@ -64,6 +67,40 @@ function bootstrapMainProcess(): void {
   const secretPort = new ElectronSecretAdapter()
   const permissionPort = new ElectronPermissionAdapter()
   const windowPort = new ElectronWindowAdapter()
+  hotkeyAdapter = new ElectronHotkeyAdapter()
+  let registeredToolbarShortcut: string | null = null
+
+  const syncToolbarHotkey = (params: {
+    selectionTriggerMode: 'both' | 'hotkey' | 'auto'
+    shortcuts: { triggerToolbar: string }
+  }) => {
+    if (!hotkeyAdapter) return
+    if (registeredToolbarShortcut) {
+      hotkeyAdapter.unregister(registeredToolbarShortcut)
+      registeredToolbarShortcut = null
+    }
+    if (params.selectionTriggerMode === 'auto') {
+      return
+    }
+    const accel = params.shortcuts.triggerToolbar.trim()
+    if (!accel) return
+    const ok = hotkeyAdapter.register(accel, () => {
+      void (async () => {
+        const captured = await selectionAdapter?.captureCurrentSelectionNow()
+        if (captured) {
+          selectionService.handleSelectionDetected(captured.snapshot, captured.handle, {
+            viaHotkey: true,
+          })
+        }
+      })()
+    })
+    if (ok) {
+      registeredToolbarShortcut = accel
+      logger.info('hotkey', { message: `工具栏快捷键已注册: ${accel}` })
+    } else {
+      logger.warn('hotkey', { message: `工具栏快捷键注册失败或被占用: ${accel}` })
+    }
+  }
 
   windowManager = new WindowManager({
     preloadPath: resolvePreloadPath(__dirname),
@@ -89,6 +126,9 @@ function bootstrapMainProcess(): void {
     },
     onThemeChanged: (theme) => {
       nativeTheme.themeSource = theme
+    },
+    onShortcutsChanged: (params) => {
+      syncToolbarHotkey(params)
     },
   })
 
@@ -190,6 +230,13 @@ function bootstrapMainProcess(): void {
   })
   selectionAdapter.start((snapshot, handle) => {
     selectionService.handleSelectionDetected(snapshot, handle)
+  })
+
+  // 启动时注册呼出悬浮工具栏全局快捷键
+  const currentSettingsForHotkey = settingsService.getSettingsView()
+  syncToolbarHotkey({
+    selectionTriggerMode: currentSettingsForHotkey.selectionTriggerMode,
+    shortcuts: currentSettingsForHotkey.shortcuts,
   })
 
   // 仅在 E2E 测试环境下暴露主进程选区注入钩子，不面向 renderer 或生产环境

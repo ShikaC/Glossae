@@ -7,10 +7,12 @@ import type { SearchEngine } from '../search/index'
  */
 
 export const CURRENT_CONFIG_VERSION = 1
+export const DEFAULT_TRIGGER_TOOLBAR_SHORTCUT = 'CommandOrControl+Shift+E'
 
 export type UiLanguageSetting = 'system' | 'zh-CN' | 'en-US'
 export type ResolvedUiLanguage = 'zh-CN' | 'en-US'
 export type ThemeSetting = 'light' | 'dark' | 'system'
+export type SelectionTriggerMode = 'both' | 'hotkey' | 'auto'
 export type PermissionState = 'granted' | 'denied' | 'unknown' | 'notRequired'
 
 export type SettingsSection =
@@ -69,6 +71,7 @@ export interface KnowledgeSettings {
 }
 
 export interface ShortcutSettings {
+  triggerToolbar: string
   capture: string
   closePanel: string
 }
@@ -85,6 +88,7 @@ export interface AppSettings {
   theme: ThemeSetting
   launchAtLogin: boolean
   onboardingCompleted: boolean
+  selectionTriggerMode: SelectionTriggerMode
   profiles: ModelProfile[]
   activeProfileId: string | null
   context: ContextSettings

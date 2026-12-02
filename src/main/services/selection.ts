@@ -62,11 +62,24 @@ export class SelectionContextService {
   }
 
   /**
-   * 收到平台选区事件后过滤并构建初始语境快照（M1a 启用 L0/L1；L2–L4 在 M3 启用）。
+   * 收到平台选区事件或全局快捷键呼出后，按触发模式过滤并构建初始语境快照。
    * 返回 true 表示选区有效并已推送到悬浮工具栏。
    */
-  handleSelectionDetected(selection: SelectionSnapshot, sourceWindowHandle?: unknown): boolean {
+  handleSelectionDetected(
+    selection: SelectionSnapshot,
+    sourceWindowHandle?: unknown,
+    options?: { viaHotkey?: boolean },
+  ): boolean {
     if (!selection.text.trim()) {
+      return false
+    }
+
+    const settings = this.settingsService.getSettingsView()
+    const viaHotkey = Boolean(options?.viaHotkey)
+    if (viaHotkey && settings.selectionTriggerMode === 'auto') {
+      return false
+    }
+    if (!viaHotkey && settings.selectionTriggerMode === 'hotkey') {
       return false
     }
 
@@ -75,7 +88,6 @@ export class SelectionContextService {
       return false
     }
 
-    const settings = this.settingsService.getSettingsView()
     if (this.isExcludedApp(selection, settings.excludedApps)) {
       return false
     }

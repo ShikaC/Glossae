@@ -455,6 +455,35 @@ describe('M1a 统一请求管线集成测试', () => {
     expect(events.done[0]!.answer.confidence).toBe('low')
     expect(events.done[0]!.answer.evidenceUnverified).toBe(true)
   })
+
+  it('selectionTriggerMode 正确门控自动划词与快捷键触发', () => {
+    const { settingsService, selectionService } = setupHarness([])
+    const snap = {
+      id: 'sel-mode',
+      text: 'muse',
+      sourceApp: 'Safari',
+      surface: 'external' as const,
+      capturedAt: '2026-12-02T00:00:00Z',
+    }
+
+    settingsService.updateSettings({ selectionTriggerMode: 'hotkey' })
+    expect(selectionService.handleSelectionDetected(snap)).toBe(false)
+    expect(selectionService.handleSelectionDetected(snap, undefined, { viaHotkey: true })).toBe(
+      true,
+    )
+
+    settingsService.updateSettings({ selectionTriggerMode: 'auto' })
+    expect(selectionService.handleSelectionDetected(snap, undefined, { viaHotkey: true })).toBe(
+      false,
+    )
+    expect(selectionService.handleSelectionDetected(snap)).toBe(true)
+
+    settingsService.updateSettings({ selectionTriggerMode: 'both' })
+    expect(selectionService.handleSelectionDetected(snap)).toBe(true)
+    expect(selectionService.handleSelectionDetected(snap, undefined, { viaHotkey: true })).toBe(
+      true,
+    )
+  })
 })
 
 async function waitFor(predicate: () => boolean, timeoutMs = 1500): Promise<void> {

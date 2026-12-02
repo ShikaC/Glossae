@@ -22,6 +22,7 @@ import type { SecretPort } from '@core/ports/index'
 import { validateModelProfileInput } from '@core/routing/index'
 import {
   CURRENT_CONFIG_VERSION,
+  DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
   extractApiKeyLastFour,
   isValidObsidianFileNameTemplate,
   isValidObsidianRelativeFolder,
@@ -42,6 +43,10 @@ export interface SettingsServiceOptions {
   onRuntimeConfigChanged?: (config: RuntimeConfigView) => void
   onLaunchAtLoginChanged?: (enabled: boolean) => void
   onThemeChanged?: (theme: PersistedSettings['theme']) => void
+  onShortcutsChanged?: (params: {
+    selectionTriggerMode: PersistedSettings['selectionTriggerMode']
+    shortcuts: PersistedSettings['shortcuts']
+  }) => void
 }
 
 export class SettingsService {
@@ -53,6 +58,10 @@ export class SettingsService {
   private readonly onRuntimeConfigChanged?: (config: RuntimeConfigView) => void
   private readonly onLaunchAtLoginChanged?: (enabled: boolean) => void
   private readonly onThemeChanged?: (theme: PersistedSettings['theme']) => void
+  private readonly onShortcutsChanged?: (params: {
+    selectionTriggerMode: PersistedSettings['selectionTriggerMode']
+    shortcuts: PersistedSettings['shortcuts']
+  }) => void
   private state: PersistedSettings
 
   constructor(options: SettingsServiceOptions) {
@@ -63,6 +72,7 @@ export class SettingsService {
     this.onRuntimeConfigChanged = options.onRuntimeConfigChanged
     this.onLaunchAtLoginChanged = options.onLaunchAtLoginChanged
     this.onThemeChanged = options.onThemeChanged
+    this.onShortcutsChanged = options.onShortcutsChanged
     this.knowledgeStatusProvider =
       options.knowledgeStatusProvider ?? (() => this.createDefaultKnowledgeStatus())
 
@@ -273,6 +283,7 @@ export class SettingsService {
       theme: patch.theme ?? this.state.theme,
       launchAtLogin: patch.launchAtLogin ?? this.state.launchAtLogin,
       onboardingCompleted: patch.onboardingCompleted ?? this.state.onboardingCompleted,
+      selectionTriggerMode: patch.selectionTriggerMode ?? this.state.selectionTriggerMode,
       profiles: nextProfiles,
       activeProfileId: nextActiveProfileId,
       context: patch.context ?? this.state.context,
@@ -293,6 +304,9 @@ export class SettingsService {
 
     const launchAtLoginChanged = this.state.launchAtLogin !== validated.data.launchAtLogin
     const themeChanged = this.state.theme !== validated.data.theme
+    const shortcutsChanged =
+      this.state.selectionTriggerMode !== validated.data.selectionTriggerMode ||
+      JSON.stringify(this.state.shortcuts) !== JSON.stringify(validated.data.shortcuts)
     this.state = validated.data
     this.persistAtomic(this.state)
 
@@ -302,6 +316,13 @@ export class SettingsService {
 
     if (themeChanged) {
       this.onThemeChanged?.(this.state.theme)
+    }
+
+    if (shortcutsChanged) {
+      this.onShortcutsChanged?.({
+        selectionTriggerMode: this.state.selectionTriggerMode,
+        shortcuts: { ...this.state.shortcuts },
+      })
     }
 
     this.onRuntimeConfigChanged?.(this.getRuntimeConfigView())
@@ -432,17 +453,45 @@ export function migrateSettingsObject(raw: unknown): unknown {
     return raw
   }
 
+  const defaults = createDefaultPersistedSettings()
   const obj = { ...(raw as Record<string, unknown>) }
   const version = typeof obj.configVersion === 'number' ? obj.configVersion : 0
 
+  // 兼容已有 v1 配置文件，无损补齐新增的 selectionTriggerMode 与 shortcuts.triggerToolbar
+  const rawShortcuts =
+    typeof obj.shortcuts === 'object' && obj.shortcuts !== null && !Array.isArray(obj.shortcuts)
+      ? (obj.shortcuts as Record<string, unknown>)
+      : {}
+
+  const normalizedShortcuts = {
+    ...defaults.shortcuts,
+    ...rawShortcuts,
+    triggerToolbar:
+      typeof rawShortcuts.triggerToolbar === 'string' && rawShortcuts.triggerToolbar.trim()
+        ? rawShortcuts.triggerToolbar
+        : DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
+  }
+
+  const normalizedSelectionTriggerMode =
+    obj.selectionTriggerMode === 'both' ||
+    obj.selectionTriggerMode === 'hotkey' ||
+    obj.selectionTriggerMode === 'auto'
+      ? obj.selectionTriggerMode
+      : defaults.selectionTriggerMode
+
   if (version < 1) {
-    const defaults = createDefaultPersistedSettings()
     return {
       ...defaults,
       ...obj,
+      selectionTriggerMode: normalizedSelectionTriggerMode,
+      shortcuts: normalizedShortcuts,
       configVersion: CURRENT_CONFIG_VERSION,
     }
   }
 
-  return obj
+  return {
+    ...obj,
+    selectionTriggerMode: normalizedSelectionTriggerMode,
+    shortcuts: normalizedShortcuts,
+  }
 }

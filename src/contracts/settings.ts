@@ -15,6 +15,7 @@ import {
 } from '../core/search/index'
 import {
   CURRENT_CONFIG_VERSION,
+  DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
   isValidObsidianFileNameTemplate,
   isValidObsidianRelativeFolder,
   type AppSettings,
@@ -33,6 +34,7 @@ import {
 
 export const uiLanguageSchema = z.enum(['system', 'zh-CN', 'en-US'])
 export const themeSchema = z.enum(['light', 'dark', 'system'])
+export const selectionTriggerModeSchema = z.enum(['both', 'hotkey', 'auto'])
 export const permissionStateSchema = z.enum(['granted', 'denied', 'unknown', 'notRequired'])
 export const settingsSectionSchema = z.enum([
   'general',
@@ -181,6 +183,7 @@ export const knowledgeSettingsSchema = z.object({
 })
 
 export const shortcutSettingsSchema = z.object({
+  triggerToolbar: z.string().trim().min(1),
   capture: z.string().trim().min(1),
   closePanel: z.string().trim().min(1),
 })
@@ -216,6 +219,7 @@ export const appSettingsSchema: z.ZodType<AppSettings> = z.object({
   theme: themeSchema,
   launchAtLogin: z.boolean(),
   onboardingCompleted: z.boolean(),
+  selectionTriggerMode: selectionTriggerModeSchema,
   profiles: z.array(modelProfileSchema),
   activeProfileId: z.string().trim().min(1).nullable(),
   context: contextSettingsSchema,
@@ -232,6 +236,7 @@ export const persistedSettingsSchema: z.ZodType<PersistedSettings> = z.object({
   theme: themeSchema,
   launchAtLogin: z.boolean(),
   onboardingCompleted: z.boolean(),
+  selectionTriggerMode: selectionTriggerModeSchema,
   profiles: z.array(modelProfileSchema),
   activeProfileId: z.string().trim().min(1).nullable(),
   context: contextSettingsSchema,
@@ -249,6 +254,7 @@ export const appSettingsViewSchema: z.ZodType<AppSettingsView> = z.object({
   theme: themeSchema,
   launchAtLogin: z.boolean(),
   onboardingCompleted: z.boolean(),
+  selectionTriggerMode: selectionTriggerModeSchema,
   profiles: z.array(modelProfileViewSchema),
   activeProfileId: z.string().trim().min(1).nullable(),
   context: contextSettingsSchema,
@@ -292,6 +298,7 @@ export const settingsPatchSchema: z.ZodType<SettingsPatch> = z
     theme: themeSchema.optional(),
     launchAtLogin: z.boolean().optional(),
     onboardingCompleted: z.boolean().optional(),
+    selectionTriggerMode: selectionTriggerModeSchema.optional(),
     profiles: z.array(modelProfileInputSchema).optional(),
     activeProfileId: z.string().trim().min(1).nullable().optional(),
     context: contextSettingsSchema.optional(),
@@ -314,6 +321,7 @@ export function createDefaultPersistedSettings(): PersistedSettings {
     theme: 'system',
     launchAtLogin: false,
     onboardingCompleted: false,
+    selectionTriggerMode: 'both',
     profiles: [],
     activeProfileId: null,
     context: {
@@ -337,6 +345,7 @@ export function createDefaultPersistedSettings(): PersistedSettings {
       },
     },
     shortcuts: {
+      triggerToolbar: DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
       capture: 'CommandOrControl+Shift+G',
       closePanel: 'Esc',
     },

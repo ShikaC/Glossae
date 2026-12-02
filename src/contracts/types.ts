@@ -96,6 +96,7 @@ export type {
   RuntimeConfigView,
   SearchSettings,
   SecretRecord,
+  SelectionTriggerMode,
   SettingsPatch,
   SettingsSection,
   ShortcutSettings,

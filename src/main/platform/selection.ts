@@ -1,6 +1,8 @@
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { screen } from 'electron'
+import { promisify } from 'node:util'
+import { clipboard, screen } from 'electron'
 import type {
   SelectionHookConstructor,
   SelectionHookInstance,
@@ -11,6 +13,7 @@ import type { SelectionPort, WindowPort } from '@core/ports/index'
 import type { StructuredLogger } from '../services/logger'
 
 const require = createRequire(import.meta.url)
+const execFileAsync = promisify(execFile)
 
 /**
  * 基于 selection-hook 2.1.2 的全局划词监听适配器。
@@ -125,6 +128,123 @@ export class ElectronSelectionAdapter implements SelectionPort {
       // 退出清理阶段忽略底层钩子异常
     } finally {
       this.hook = null
+    }
+  }
+
+  /**
+   * 快捷键主动呼出悬浮工具栏时的即时取词：
+   * 1. 优先读取 selection-hook.getCurrentSelection()
+   * 2. 读取为空时尝试通过模拟复制读取当前选区，并立即恢复原剪贴板内容（不记原文）
+   * 3. 仍为空时，若剪贴板本身有文本则不强行误读，返回 null（或在安全限制时记录提示）
+   */
+  async captureCurrentSelectionNow(): Promise<{
+    snapshot: SelectionSnapshot
+    handle?: unknown
+  } | null> {
+    let text = ''
+    let bounds: Rect | undefined
+
+    try {
+      const nativeCurrent = this.hook?.getCurrentSelection()
+      if (nativeCurrent?.text?.trim()) {
+        text = nativeCurrent.text
+        bounds = extractSelectionDipBounds(nativeCurrent)
+      }
+    } catch {
+      // 转入剪贴板兜底读取
+    }
+
+    if (!text.trim()) {
+      const copied = await this.readSelectionViaClipboardFallback()
+      if (copied) {
+        text = copied
+      }
+    }
+
+    if (!text.trim()) {
+      this.logger?.info('selection', { message: '快捷键呼出未检测到选中文本' })
+      return null
+    }
+
+    const activeWin = await this.windowPort.getActiveWindow()
+    const activePid =
+      typeof activeWin?.handle === 'object' && activeWin.handle !== null
+        ? (activeWin.handle as { pid?: number }).pid
+        : undefined
+    const isOwnProcess = activePid === process.pid
+
+    if (!bounds) {
+      const cursor = screen.getCursorScreenPoint()
+      bounds = { x: cursor.x, y: cursor.y, width: 12, height: 18 }
+    }
+
+    const snapshot: SelectionSnapshot = {
+      id: randomUUID(),
+      text,
+      sourceApp: activeWin?.appName || 'Unknown',
+      ...(isOwnProcess
+        ? { sourceAppId: 'com.glossae.app' }
+        : activeWin?.appId
+          ? { sourceAppId: activeWin.appId }
+          : {}),
+      ...(activeWin?.windowTitle ? { windowTitle: activeWin.windowTitle } : {}),
+      surface: 'external',
+      bounds,
+      capturedAt: new Date().toISOString(),
+    }
+
+    this.logger?.info('selection', {
+      message: `hotkey captured app=${snapshot.sourceApp} len=${text.trim().length} hasTitle=${String(Boolean(snapshot.windowTitle))}`,
+    })
+
+    return { snapshot, handle: activeWin?.handle }
+  }
+
+  private async readSelectionViaClipboardFallback(): Promise<string | null> {
+    const previousText = await clipboard.readText()
+    const sentinel = `__glossae_clip_sentinel_${randomUUID()}__`
+
+    try {
+      clipboard.writeText(sentinel)
+
+      if (process.platform === 'darwin') {
+        await execFileAsync(
+          'osascript',
+          ['-e', 'tell application "System Events" to keystroke "c" using command down'],
+          { timeout: 1500 },
+        )
+      } else if (process.platform === 'win32') {
+        await execFileAsync(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait("^c")',
+          ],
+          { timeout: 1500 },
+        )
+      } else {
+        return null
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 140))
+      const afterText = await clipboard.readText()
+      if (afterText && afterText !== sentinel) {
+        return afterText
+      }
+      return null
+    } catch {
+      return null
+    } finally {
+      try {
+        clipboard.writeText(previousText)
+      } catch {
+        this.logger?.warn('selection', {
+          code: 'E_CLIPBOARD_RESTORE',
+          message: '剪贴板兜底后恢复原内容失败',
+        })
+      }
     }
   }
 
