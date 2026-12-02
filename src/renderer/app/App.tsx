@@ -1,4 +1,5 @@
 import { WINDOW_SURFACES, type WindowSurface } from '@contracts/channels'
+import { CaptureSurface } from '@renderer/surfaces/capture/CaptureSurface'
 import { ResultSurface } from '@renderer/surfaces/result/ResultSurface'
 import { SearchSurface } from '@renderer/surfaces/search/SearchSurface'
 import { SettingsSurface } from '@renderer/surfaces/settings/SettingsSurface'
@@ -27,6 +28,9 @@ export function App() {
   }
   if (surface === 'search') {
     return <SearchSurface />
+  }
+  if (surface === 'capture') {
+    return <CaptureSurface />
   }
   return <RuntimeSkeletonSurface surface={surface} />
 }

@@ -127,8 +127,13 @@ function formatFirstUserMessage(
   actionId: ModelActionId,
   selectionPreview: string,
   isZh: boolean,
+  isCapture: boolean,
 ): string {
-  const { action } = getActionLabels(actionId, isZh)
+  const action = isCapture
+    ? isZh
+      ? '解释图片'
+      : 'Explain Image'
+    : getActionLabels(actionId, isZh).action
   const text = selectionPreview.trim()
   if (!text) return action
   return isZh ? `${action}：${text}` : `${action}: ${text}`
@@ -406,8 +411,17 @@ export function ResultSurface() {
     return null
   }
 
+  const isCaptureOrigin = openPayload.view.origin === 'capture'
   const headerLabels = getActionLabels(openPayload.actionId, isZh)
-  const displayTitle = firstTurn.answer?.title || openPayload.view.selectionPreview || 'Glossae'
+  const headerActionText = isCaptureOrigin
+    ? isZh
+      ? '解释图片'
+      : 'Explain Image'
+    : headerLabels.action
+  const displayTitle =
+    firstTurn.answer?.title ||
+    openPayload.view.selectionPreview ||
+    (isCaptureOrigin ? (isZh ? '截图内容' : 'Captured Image') : 'Glossae')
 
   const streaming = activeTurn.streaming
   const activeAnswer = activeTurn.answer
@@ -509,7 +523,7 @@ export function ResultSurface() {
       <div className={styles.panel} role="dialog" aria-label="Glossae Result">
         <header className={styles.header}>
           <div className={styles.headerLeft}>
-            <span className={styles.actionPill}>{headerLabels.action}</span>
+            <span className={styles.actionPill}>{headerActionText}</span>
             <span className={styles.title}>{displayTitle}</span>
             {openPayload.view.sourceApp && (
               <span className={styles.sourceBadge}>{openPayload.view.sourceApp}</span>
@@ -597,9 +611,17 @@ export function ResultSurface() {
               !showKeyPointCursor &&
               !showEvidenceCursor
             const showCompletedMeta = Boolean(turn.answer) && !isRevealing
+            const resolvedOcrText =
+              turn.answer?.ocrText ||
+              (turn.requestKind === 'first' ? openPayload.view.ocrText : undefined) ||
+              ''
+            const isVisionFallback = Boolean(
+              turn.answer?.degradedReasons?.includes('visionFallback') ||
+              turn.startedMeta?.degradedReasons?.includes('visionFallback'),
+            )
             const userBubbleText =
               turn.requestKind === 'first'
-                ? formatFirstUserMessage(turn.actionId, turn.promptText, isZh)
+                ? formatFirstUserMessage(turn.actionId, turn.promptText, isZh, isCaptureOrigin)
                 : turn.promptText || (isZh ? '继续追问' : 'Follow-up')
             return (
               <div key={turn.requestId} className={styles.turnGroup}>
@@ -740,6 +762,11 @@ export function ResultSurface() {
                             {isZh ? '领域' : 'Domain'}: {turn.answer.domain}
                           </span>
                         )}
+                        {isVisionFallback && (
+                          <span className={`${styles.badge} ${styles.badgeWarn}`}>
+                            {isZh ? '已降级（OCR 文字通道）' : 'Degraded (OCR Text)'}
+                          </span>
+                        )}
                         {turn.answer.interrupted && (
                           <span className={`${styles.badge} ${styles.badgeWarn}`}>
                             {isZh ? '已中断' : 'Interrupted'}
@@ -747,7 +774,13 @@ export function ResultSurface() {
                         )}
                         {turn.answer.evidenceUnverified && (
                           <span className={`${styles.badge} ${styles.badgeWarn}`}>
-                            {isZh ? '证据未匹配' : 'Evidence Unverified'}
+                            {isCaptureOrigin && !resolvedOcrText
+                              ? isZh
+                                ? '图像证据未校验'
+                                : 'Image Evidence Unverified'
+                              : isZh
+                                ? '证据未匹配'
+                                : 'Evidence Unverified'}
                           </span>
                         )}
                         {turn.answer.alternatives.length > 0 && (
@@ -761,6 +794,32 @@ export function ResultSurface() {
                           </span>
                         )}
                       </div>
+                    )}
+
+                    {resolvedOcrText && (
+                      <details className={styles.ocrBox}>
+                        <summary className={styles.ocrSummary}>
+                          {isZh ? '查看 OCR 文本' : 'View OCR Text'}
+                        </summary>
+                        <div className={styles.ocrBody}>
+                          <pre className={styles.ocrPre}>{resolvedOcrText}</pre>
+                          <div className={styles.ocrFooter}>
+                            <button
+                              type="button"
+                              className={styles.btn}
+                              onClick={() => {
+                                void window.glossae
+                                  .invoke('clipboard:writeText', { text: resolvedOcrText })
+                                  .then(() =>
+                                    showToast(isZh ? '已复制 OCR 文本' : 'OCR text copied'),
+                                  )
+                              }}
+                            >
+                              {isZh ? '复制 OCR 文本' : 'Copy OCR Text'}
+                            </button>
+                          </div>
+                        </div>
+                      </details>
                     )}
                   </div>
                 </div>
