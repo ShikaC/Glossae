@@ -8,6 +8,7 @@ import type {
   Rect,
   RuntimeConfigView,
 } from '@contracts/types'
+import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
 import { getMessages } from '@renderer/i18n/index'
 import styles from './CaptureSurface.module.css'
 
@@ -62,7 +63,7 @@ export function CaptureSurface() {
 
   const sessionRef = useRef<CaptureSession | null>(null)
   const completionRef = useRef<CaptureCompletion | null>(null)
-  const askInputRef = useRef<HTMLInputElement | null>(null)
+  const askInputRef = useRef<HTMLTextAreaElement | null>(null)
   const configRef = useRef<RuntimeConfigView | null>(null)
 
   useEffect(() => {
@@ -672,17 +673,17 @@ export function CaptureSurface() {
               aria-label={isZh ? '基于图片提问' : 'Ask about image'}
             >
               <div className={styles.askRow}>
-                <input
+                <AutoGrowTextarea
                   ref={askInputRef}
-                  type="text"
                   className={styles.askInput}
                   aria-label={isZh ? '图片提问输入框' : 'Image question input'}
+                  maxHeight={120}
                   value={questionText}
                   onChange={(e) => setQuestionText(e.target.value)}
                   placeholder={
                     isZh
-                      ? '输入你想针对这张图片提出的问题（Enter 发送）'
-                      : 'Ask a question about this image (Enter to send)'
+                      ? '输入你想针对这张图片提出的问题（Enter 发送，Shift+Enter 换行）'
+                      : 'Ask a question about this image (Enter to send, Shift+Enter for newline)'
                   }
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -782,16 +783,16 @@ export function CaptureSurface() {
                   ? '基于图片提问（可选）'
                   : 'Ask About Image (Optional)'}
             </span>
-            <input
-              type="text"
+            <AutoGrowTextarea
               className={styles.askInput}
               aria-label={isZh ? '图片提问输入框' : 'Image question input'}
+              maxHeight={110}
               value={questionText}
               onChange={(e) => setQuestionText(e.target.value)}
               placeholder={
                 isZh
-                  ? '例如：总结重点、解释这个报错原因、翻译图中内容…'
-                  : 'e.g. Explain this error, summarize key points...'
+                  ? '例如：总结重点、解释这个报错原因、翻译图中内容（Shift+Enter 换行）…'
+                  : 'e.g. Explain this error, summarize key points (Shift+Enter for newline)...'
               }
             />
           </label>
@@ -809,9 +810,10 @@ export function CaptureSurface() {
           )}
 
           {!ocrError && busyAction !== 'ocr' && (
-            <textarea
+            <AutoGrowTextarea
               className={styles.ocrTextarea}
               aria-label={isZh ? 'OCR 可编辑文本框' : 'Editable OCR text'}
+              maxHeight={260}
               value={ocrText}
               onChange={(e) => setOcrText(e.target.value)}
               placeholder={isZh ? '识别结果将显示在此处…' : 'Recognized text will appear here…'}

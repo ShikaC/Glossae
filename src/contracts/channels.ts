@@ -256,6 +256,7 @@ export const SURFACE_ALLOWED_INVOKES: Readonly<Record<WindowSurface, readonly In
     'draft:get',
     'draft:update',
     'draft:reject',
+    'knowledge:list',
     'knowledge:getEntry',
     'knowledge:approve',
     'knowledge:reject',

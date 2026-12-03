@@ -9,7 +9,11 @@ export {
   isModelActionId,
   MODEL_ACTION_IDS,
 } from '../core/actions/index'
-export { extractStreamingAnswerPreview, extractStreamingCoreMeaning } from '../core/answer/index'
+export {
+  extractStreamingAnswerPreview,
+  extractStreamingCoreMeaning,
+  formatReadableAnswerText,
+} from '../core/answer/index'
 export {
   buildFullscreenDisplayRect,
   buildSingleDisplayRectFromDip,

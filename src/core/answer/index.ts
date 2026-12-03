@@ -313,3 +313,43 @@ export function buildInterruptedAnswerPlaceholder(params: {
     ...(params.ocrText !== undefined ? { ocrText: params.ocrText } : {}),
   }
 }
+
+/**
+ * 提升回答正文可读性：当单段中出现内联分点列举（①②③、1. 2. 3.、1、2、3、（1）（2））时，
+ * 自动在各分点前插入换行符，避免长段挤作一团，同时严防误拆版本号（v1.2.3）或小数（3.14）。
+ */
+export function formatReadableAnswerText(raw: string): string {
+  if (!raw) return raw
+  const lines = raw.replace(/\r\n/g, '\n').split('\n')
+
+  const formattedLines = lines.map((line) => {
+    let out = line
+
+    // 1. 圆圈序号 ① ② ③ ...
+    const circledMatches = out.match(/[①②③④⑤⑥⑦⑧⑨⑩]/g)
+    if (circledMatches && circledMatches.length >= 2) {
+      out = out.replace(/([：:；;。])\s*(?=[①②③④⑤⑥⑦⑧⑨⑩])/g, '$1\n')
+      out = out.replace(/([^\n\s])\s+(?=[①②③④⑤⑥⑦⑧⑨⑩])/g, '$1\n')
+    }
+
+    // 2. 括号序号 （1）（2） 或 (1)(2)
+    if (/[（(]1[）)]/.test(out) && /[（(]2[）)]/.test(out)) {
+      out = out.replace(/([：:；;。])\s*(?=[（(]\d{1,2}[）)])/g, '$1\n')
+      out = out.replace(/([^\n\s])\s+(?=[（(]\d{1,2}[）)])/g, '$1\n')
+    }
+
+    // 3. 阿拉伯数字分点 1. / 2. 或 1、 / 2、（仅在后续非数字且非版本号/小数时拆分）
+    const hasDotList =
+      /(?:^|[\s：:；;。])1\.(?!\d)/.test(out) && /(?:^|[\s：:；;。])2\.(?!\d)/.test(out)
+    const hasDunList =
+      /(?:^|[\s：:；;。])1、(?!\d)/.test(out) && /(?:^|[\s：:；;。])2、(?!\d)/.test(out)
+    if (hasDotList || hasDunList) {
+      out = out.replace(/([：:；;。])\s*(?=\d{1,2}[.、](?!\d))/g, '$1\n')
+      out = out.replace(/([^\n\s0-9.vV])\s+(?=\d{1,2}[.、](?!\d))/g, '$1\n')
+    }
+
+    return out
+  })
+
+  return formattedLines.join('\n')
+}

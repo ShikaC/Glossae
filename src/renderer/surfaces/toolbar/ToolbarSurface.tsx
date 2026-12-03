@@ -7,6 +7,7 @@ import type {
   RuntimeConfigView,
   SelectionSnapshot,
 } from '@contracts/types'
+import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
 import { getMessages } from '@renderer/i18n/index'
 import styles from './ToolbarSurface.module.css'
 
@@ -516,9 +517,10 @@ export function ToolbarSurface() {
             <div className={styles.layerHeader}>
               <span>{isZh ? 'L0 选区主文本（始终启用）' : 'L0 Selection (Always On)'}</span>
             </div>
-            <textarea
+            <AutoGrowTextarea
               className={styles.textarea}
               aria-label="L0"
+              maxHeight={140}
               value={context.selection}
               onChange={(e) => void handleUpdateL0(e.target.value)}
             />
@@ -556,9 +558,10 @@ export function ToolbarSurface() {
                 {isZh ? 'L2 选区前后文' : 'L2 Surrounding Context'}
               </span>
             </label>
-            <textarea
+            <AutoGrowTextarea
               className={styles.textarea}
               aria-label="L2 Surrounding"
+              maxHeight={140}
               disabled={!context.layers.l2}
               value={context.surrounding ?? ''}
               placeholder={isZh ? '自动采集或手动补充前后文…' : 'Auto-captured or manual context…'}
@@ -605,9 +608,10 @@ export function ToolbarSurface() {
                     : 'L4 Document Text'}
               </span>
             </label>
-            <textarea
+            <AutoGrowTextarea
               className={styles.textarea}
               aria-label="L4 Document"
+              maxHeight={140}
               disabled={!context.layers.l4}
               value={context.documentText ?? ''}
               placeholder={isZh ? '长文或网页正文内容…' : 'Long text or extracted page body…'}

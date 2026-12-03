@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AnswerPayload, DraftEntry, GlossaryEntry } from '@contracts/types'
+import { formatReadableAnswerText } from '@core/answer/index'
 import {
   buildObsidianCandidateFileNames,
   mergeObsidianManagedNote,
@@ -287,5 +288,21 @@ describe('M4 草稿净化、合并修订与术语回灌纯逻辑', () => {
     expect(block).toContain('music')
     expect(block).not.toContain('低置信度不应注入')
     expect(block).not.toContain('SHOULD_NOT_LEAK_WINDOW_TITLE')
+  })
+
+  it('回答分点自动换行：拆解 ①②③、1. 2. 3. 与（1）（2）且绝不误拆版本号与小数', () => {
+    const circled =
+      '按用途可分为：①编辑器规范（.editorconfig）；②Git 与依赖（package.json）；③构建与测试（vitest.config.ts）。'
+    expect(formatReadableAnswerText(circled)).toBe(
+      '按用途可分为：\n①编辑器规范（.editorconfig）；\n②Git 与依赖（package.json）；\n③构建与测试（vitest.config.ts）。',
+    )
+
+    const numbered = '主要特点：1. 轻量级 2. 零依赖 3. 易于扩展。'
+    expect(formatReadableAnswerText(numbered)).toBe(
+      '主要特点：\n1. 轻量级\n2. 零依赖\n3. 易于扩展。',
+    )
+
+    const versionAndDecimal = 'Electron v1.2.3 的圆周率近似值为 3.14，性能提升 2.5 倍。'
+    expect(formatReadableAnswerText(versionAndDecimal)).toBe(versionAndDecimal)
   })
 })

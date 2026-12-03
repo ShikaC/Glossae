@@ -253,7 +253,29 @@ describe('M4 集成测试：草稿生命周期、多目标持久化、崩溃恢�
     expect(afterMergeMd).toContain('第二条证据片段')
     expect(fs.existsSync(`${managedNotePath}.bak`)).toBe(true)
 
-    // 4. SQLite FTS5 检索与 glossary.jsonl 全量不含 OCR
+    // 4. SQLite FTS5 检索与多标签领域筛选
+    const multiTagDraft = kb.createAutoDraft({
+      action: 'explain',
+      answer: makeSampleAnswer({
+        title: 'CoT',
+        coreMeaning: '思维链提示技术。',
+        domain: 'linux.do, AI',
+      }),
+      selectionFallbackTerm: 'CoT',
+      baseRequestId: 'req-cot',
+      sourceRequestId: 'req-cot',
+      sourceApp: 'Chrome',
+      sourceTitle: 'AI 帖子',
+      sourceUrl: null,
+      capturedAt: '2026-12-03T08:00:00.000Z',
+      model: 'mock-gpt',
+    })
+    kb.approveDrafts([multiTagDraft.id])
+
+    const foundBySingleTag = kb.searchEntries('', 'AI')
+    expect(foundBySingleTag).toHaveLength(1)
+    expect(foundBySingleTag[0]?.term).toBe('CoT')
+
     const found = kb.searchEntries('修订后的核心含义', 'linux.do')
     expect(found).toHaveLength(1)
     expect(found[0]?.id).toBe(entry.id)

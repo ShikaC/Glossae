@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { extractStreamingAnswerPreview } from '@contracts/facade'
+import { extractStreamingAnswerPreview, formatReadableAnswerText } from '@contracts/facade'
 import type {
   AiStartedPayload,
   AnswerPayload,
@@ -10,6 +10,7 @@ import type {
   RuntimeConfigView,
   SinkReport,
 } from '@contracts/types'
+import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
 import { DocumentAttachmentCard } from '@renderer/components/DocumentAttachmentCard'
 import { getMessages } from '@renderer/i18n/index'
 import styles from './ResultSurface.module.css'
@@ -1047,7 +1048,7 @@ export function ResultSurface() {
                         <div className={styles.coreText}>
                           {hasStartedText ? (
                             <>
-                              {progressive.coreMeaning ||
+                              {formatReadableAnswerText(progressive.coreMeaning) ||
                                 (turn.answer
                                   ? isZh
                                     ? '（已中断，暂无内容）'
@@ -1284,15 +1285,16 @@ export function ResultSurface() {
                 ? 'Web: On'
                 : 'Web'}
           </button>
-          <input
+          <AutoGrowTextarea
             className={styles.followUpInput}
             aria-label={isZh ? '追问输入框' : 'Follow-up input'}
+            maxHeight={140}
             disabled={!canFollowUp}
             placeholder={
               canFollowUp
                 ? isZh
-                  ? '输入消息继续对话（Enter 发送）'
-                  : 'Ask a follow-up (Enter to send)'
+                  ? '输入消息继续对话（Enter 发送，Shift+Enter 换行）'
+                  : 'Ask a follow-up (Enter to send, Shift+Enter for newline)'
                 : isZh
                   ? '回答生成完成后可继续对话…'
                   : 'Wait for reply to continue chatting…'

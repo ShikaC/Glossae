@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { extractStreamingAnswerPreview } from '@contracts/facade'
+import { extractStreamingAnswerPreview, formatReadableAnswerText } from '@contracts/facade'
 import type {
   AppError,
   ArchivedConversationOrigin,
   ArchivedConversationRecord,
 } from '@contracts/types'
+import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
 import { DocumentAttachmentCard } from '@renderer/components/DocumentAttachmentCard'
 import styles from './WorkspaceSurface.module.css'
 
@@ -278,7 +279,9 @@ export function ConversationThreadPane({
                               ? '核心含义'
                               : 'Core Meaning'}
                         </div>
-                        <div className={styles.coreText}>{turn.answer.coreMeaning}</div>
+                        <div className={styles.coreText}>
+                          {formatReadableAnswerText(turn.answer.coreMeaning)}
+                        </div>
                       </div>
 
                       {turn.answer.keyPoints.length > 0 && (
@@ -395,7 +398,8 @@ export function ConversationThreadPane({
                     )}
                     <div className={styles.sectionLabel}>{isZh ? '回复' : 'Answer'}</div>
                     <div className={styles.coreText}>
-                      {streamPreview?.coreMeaning || (isZh ? '正在生成回答…' : 'Generating reply…')}
+                      {formatReadableAnswerText(streamPreview?.coreMeaning ?? '') ||
+                        (isZh ? '正在生成回答…' : 'Generating reply…')}
                     </div>
                   </>
                 )}
@@ -420,9 +424,10 @@ export function ConversationThreadPane({
               onRemove={() => setAttachedLongText(null)}
             />
           )}
-          <textarea
+          <AutoGrowTextarea
             className={styles.composerInput}
             aria-label={isZh ? '会话输入框' : 'Conversation input'}
+            maxHeight={180}
             disabled={!hasActiveModel || isBusy}
             placeholder={
               !hasActiveModel
@@ -430,7 +435,7 @@ export function ConversationThreadPane({
                   ? '请先点击左侧底部“设置”配置模型档案…'
                   : 'Configure a model in Settings first…'
                 : isZh
-                  ? '输入任意问题或继续追问（粘贴长文自动转为文档卡片，Enter 发送）'
+                  ? '输入任意问题或继续追问（Enter 发送，Shift+Enter 换行，长文自动转为文档卡片）'
                   : 'Ask anything or paste long text (Enter to send, Shift+Enter for newline)'
             }
             value={draft}

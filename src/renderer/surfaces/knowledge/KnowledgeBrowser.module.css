@@ -83,11 +83,44 @@
   flex-wrap: wrap;
 }
 
+.tagFilterBar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px 20px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.tagChip {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tagChip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.tagChipActive {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 500;
+}
+
 .searchInput {
   min-width: 240px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  background: var(--bg-app);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-app);
   color: var(--text-primary);
   padding: 6px 10px;
   font-size: 13px;
@@ -95,23 +128,33 @@
 
 .searchInput:focus {
   outline: none;
-  border-color: var(--accent-primary);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
+/* 保留 tokens.css 全局自定义下拉箭头，严禁使用 background 简写覆盖 background-image */
 .select {
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  background: var(--bg-app);
+  min-width: 124px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-app);
   color: var(--text-primary);
-  padding: 6px 28px 6px 10px;
+  padding: 6px 34px 6px 10px;
   font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-color: var(--accent);
 }
 
 .btn {
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
   color: var(--text-primary);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   padding: 6px 12px;
   font-size: 12.5px;
   font-weight: 500;
@@ -119,7 +162,8 @@
 }
 
 .btn:hover:not(:disabled) {
-  border-color: var(--accent-primary);
+  border-color: var(--accent);
+  background: var(--bg-hover);
 }
 
 .btn:disabled {
@@ -128,14 +172,20 @@
 }
 
 .btnPrimary {
-  background: var(--accent-primary);
-  border-color: var(--accent-primary);
-  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.btnPrimary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
 .btnDanger {
-  color: #dc2626;
-  border-color: rgba(220, 38, 38, 0.35);
+  color: var(--danger);
+  border-color: var(--danger);
+  background: var(--danger-soft);
 }
 
 .splitBody {
@@ -178,12 +228,12 @@
 }
 
 .entryItem:hover {
-  border-color: var(--accent-primary);
+  border-color: var(--accent);
 }
 
 .entryItemActive {
-  border-color: var(--accent-primary);
-  background: rgba(37, 99, 235, 0.08);
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .entryTitleRow {
@@ -227,14 +277,14 @@
   border-radius: 999px;
   font-size: 11px;
   border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
+  background: var(--bg-subtle);
   color: var(--text-secondary);
 }
 
 .badgeOk {
   border-color: rgba(22, 163, 74, 0.35);
-  background: rgba(22, 163, 74, 0.12);
-  color: #15803d;
+  background: var(--success-soft);
+  color: var(--success);
 }
 
 .badgeWarn {
@@ -245,8 +295,8 @@
 
 .badgeDanger {
   border-color: rgba(220, 38, 38, 0.35);
-  background: rgba(220, 38, 38, 0.12);
-  color: #b91c1c;
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .detailPane {
@@ -386,7 +436,7 @@
   padding: 8px 14px;
   border-radius: 999px;
   background: rgba(15, 23, 42, 0.92);
-  color: #fff;
+  color: #ffffff;
   font-size: 12.5px;
   z-index: 40;
 }

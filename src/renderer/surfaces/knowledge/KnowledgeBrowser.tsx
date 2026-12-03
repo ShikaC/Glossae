@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { formatReadableAnswerText } from '@contracts/facade'
 import type {
   AppError,
   DraftEntryView,
@@ -7,6 +8,7 @@ import type {
   ReviewFieldError,
   SinkReport,
 } from '@contracts/types'
+import { parseDomainTags } from '@renderer/components/DomainTagInput'
 import styles from './KnowledgeBrowser.module.css'
 
 /**
@@ -56,6 +58,7 @@ export function KnowledgeBrowser({
   const [query, setQuery] = useState(initialQuery)
   const [domainFilter, setDomainFilter] = useState(initialDomain)
   const [entries, setEntries] = useState<GlossaryEntry[]>([])
+  const [allKnownDomains, setAllKnownDomains] = useState<string[]>([])
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null)
   const [activeDrafts, setActiveDrafts] = useState<DraftEntryView[]>([])
   const [historyDrafts, setHistoryDrafts] = useState<DraftEntryView[]>([])
@@ -153,6 +156,15 @@ export function KnowledgeBrowser({
         })
         if (!active) return
         setEntries(list)
+        if (!query.trim() && !domainFilter.trim()) {
+          const tags = new Set<string>()
+          for (const item of list) {
+            for (const tag of parseDomainTags(item.domain)) {
+              tags.add(tag)
+            }
+          }
+          setAllKnownDomains(Array.from(tags).sort())
+        }
         setSelectedEntryId((prev) =>
           prev && list.some((e) => e.id === prev) ? prev : (list[0]?.id ?? null),
         )
@@ -236,12 +248,14 @@ export function KnowledgeBrowser({
   }, [loadDrafts, refreshAll])
 
   const availableDomains = useMemo(() => {
-    const set = new Set<string>()
+    const set = new Set<string>(allKnownDomains)
     for (const item of entries) {
-      if (item.domain) set.add(item.domain)
+      for (const tag of parseDomainTags(item.domain)) {
+        set.add(tag)
+      }
     }
     return Array.from(set).sort()
-  }, [entries])
+  }, [allKnownDomains, entries])
 
   const selectedEntry = useMemo(
     () => entries.find((item) => item.id === selectedEntryId) ?? null,
@@ -495,6 +509,31 @@ export function KnowledgeBrowser({
             </div>
           </div>
 
+          {availableDomains.length > 0 && (
+            <div
+              className={styles.tagFilterBar}
+              aria-label={isZh ? '领域标签快速筛选' : 'Domain tag filters'}
+            >
+              <button
+                type="button"
+                className={`${styles.tagChip} ${domainFilter === '' ? styles.tagChipActive : ''}`}
+                onClick={() => setDomainFilter('')}
+              >
+                {isZh ? '全部' : 'All'}
+              </button>
+              {availableDomains.map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  className={`${styles.tagChip} ${domainFilter === tag ? styles.tagChipActive : ''}`}
+                  onClick={() => setDomainFilter((prev) => (prev === tag ? '' : tag))}
+                >
+                  #{tag}
+                </button>
+              ))}
+            </div>
+          )}
+
           {entries.length === 0 ? (
             <div className={styles.emptyState}>
               <div>
@@ -524,7 +563,13 @@ export function KnowledgeBrowser({
                   >
                     <div className={styles.entryTitleRow}>
                       <span className={styles.entryTerm}>{entry.term}</span>
-                      {entry.domain && <span className={styles.badge}>{entry.domain}</span>}
+                      <div className={styles.toolbarGroup}>
+                        {parseDomainTags(entry.domain).map((tag) => (
+                          <span key={tag} className={styles.badge}>
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
                     </div>
                     <div className={styles.entrySnippet}>{entry.coreMeaning}</div>
                     <div className={styles.entryMeta}>
@@ -557,9 +602,15 @@ export function KnowledgeBrowser({
                       <div>
                         <h2 className={styles.detailTitle}>{selectedEntry.term}</h2>
                         <div className={styles.entryMeta} style={{ marginTop: 6 }}>
-                          <span className={styles.badge}>
-                            {selectedEntry.domain ?? (isZh ? '通用领域' : 'General')}
-                          </span>
+                          {parseDomainTags(selectedEntry.domain).length > 0 ? (
+                            parseDomainTags(selectedEntry.domain).map((tag) => (
+                              <span key={tag} className={styles.badge}>
+                                #{tag}
+                              </span>
+                            ))
+                          ) : (
+                            <span className={styles.badge}>{isZh ? '通用领域' : 'General'}</span>
+                          )}
                           <span className={styles.badge}>{selectedEntry.kind}</span>
                           <span className={styles.badge}>
                             {isZh ? '置信度' : 'Confidence'}: {selectedEntry.confidence}
@@ -582,7 +633,9 @@ export function KnowledgeBrowser({
 
                     <section className={styles.card}>
                       <h3 className={styles.cardTitle}>{isZh ? '核心含义' : 'Core Meaning'}</h3>
-                      <p className={styles.coreMeaning}>{selectedEntry.coreMeaning}</p>
+                      <p className={styles.coreMeaning}>
+                        {formatReadableAnswerText(selectedEntry.coreMeaning)}
+                      </p>
                     </section>
 
                     {selectedEntry.keyPoints.length > 0 && (

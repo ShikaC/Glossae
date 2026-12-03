@@ -242,45 +242,51 @@ export class SqliteGlossaryIndex {
     const limit = params.limit ?? 200
     const offset = params.offset ?? 0
 
+    // 支持单领域精确匹配与逗号分隔多标签精确匹配（例如 domain = "linux.do, AI" 命中筛选 "AI"）
+    const matchesDomainFilter = (entry: GlossaryEntry): boolean => {
+      if (!trimmedDomain) return true
+      const raw = entry.domain?.trim() ?? ''
+      if (!raw) return false
+      const target = trimmedDomain.toLowerCase()
+      if (raw.toLowerCase() === target) return true
+      return raw
+        .split(/[,，]/)
+        .map((t) => t.trim().toLowerCase())
+        .includes(target)
+    }
+
+    const fetchLimit = trimmedDomain ? Math.max(limit + offset, 500) : limit
+    const fetchOffset = trimmedDomain ? 0 : offset
+    const applyDomainSlice = (items: GlossaryEntry[]): GlossaryEntry[] => {
+      if (!trimmedDomain) return items
+      return items.filter(matchesDomainFilter).slice(offset, offset + limit)
+    }
+
     if (!trimmedQuery) {
-      const sql = trimmedDomain
-        ? `SELECT payload_json FROM entries WHERE domain = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?`
-        : `SELECT payload_json FROM entries ORDER BY updated_at DESC LIMIT ? OFFSET ?`
-      const rows = (
-        trimmedDomain
-          ? this.db.prepare(sql).all(trimmedDomain, limit, offset)
-          : this.db.prepare(sql).all(limit, offset)
-      ) as Array<{ payload_json: string }>
-      return this.parseRows(rows)
+      const sql = `SELECT payload_json FROM entries ORDER BY updated_at DESC LIMIT ? OFFSET ?`
+      const rows = this.db.prepare(sql).all(fetchLimit, fetchOffset) as Array<{
+        payload_json: string
+      }>
+      return applyDomainSlice(this.parseRows(rows))
     }
 
     const ftsQuery = buildSafeFtsQuery(trimmedQuery)
     if (ftsQuery) {
       try {
-        const sql = trimmedDomain
-          ? `
-            SELECT e.payload_json
-            FROM entries_fts f
-            JOIN entries e ON e.rowid = f.rowid
-            WHERE entries_fts MATCH ? AND e.domain = ?
-            ORDER BY bm25(entries_fts), e.updated_at DESC
-            LIMIT ? OFFSET ?
-          `
-          : `
-            SELECT e.payload_json
-            FROM entries_fts f
-            JOIN entries e ON e.rowid = f.rowid
-            WHERE entries_fts MATCH ?
-            ORDER BY bm25(entries_fts), e.updated_at DESC
-            LIMIT ? OFFSET ?
-          `
-        const rows = (
-          trimmedDomain
-            ? this.db.prepare(sql).all(ftsQuery, trimmedDomain, limit, offset)
-            : this.db.prepare(sql).all(ftsQuery, limit, offset)
-        ) as Array<{ payload_json: string }>
-        if (rows.length > 0) {
-          return this.parseRows(rows)
+        const sql = `
+          SELECT e.payload_json
+          FROM entries_fts f
+          JOIN entries e ON e.rowid = f.rowid
+          WHERE entries_fts MATCH ?
+          ORDER BY bm25(entries_fts), e.updated_at DESC
+          LIMIT ? OFFSET ?
+        `
+        const rows = this.db.prepare(sql).all(ftsQuery, fetchLimit, fetchOffset) as Array<{
+          payload_json: string
+        }>
+        const matched = applyDomainSlice(this.parseRows(rows))
+        if (matched.length > 0) {
+          return matched
         }
       } catch {
         // FTS5 匹配语法异常时继续走下方的 LIKE 子串查询
@@ -289,29 +295,18 @@ export class SqliteGlossaryIndex {
 
     // 针对 CJK 子串或带标点片段的精确子串回退查询
     const likePattern = `%${trimmedQuery}%`
-    const likeSql = trimmedDomain
-      ? `
-        SELECT payload_json FROM entries
-        WHERE domain = ? AND (
-          term LIKE ? OR core_meaning LIKE ? OR COALESCE(domain, '') LIKE ?
-        )
-        ORDER BY updated_at DESC
-        LIMIT ? OFFSET ?
-      `
-      : `
-        SELECT payload_json FROM entries
-        WHERE term LIKE ? OR core_meaning LIKE ? OR COALESCE(domain, '') LIKE ?
-        ORDER BY updated_at DESC
-        LIMIT ? OFFSET ?
-      `
-    const likeRows = (
-      trimmedDomain
-        ? this.db
-            .prepare(likeSql)
-            .all(trimmedDomain, likePattern, likePattern, likePattern, limit, offset)
-        : this.db.prepare(likeSql).all(likePattern, likePattern, likePattern, limit, offset)
-    ) as Array<{ payload_json: string }>
-    return this.parseRows(likeRows)
+    const likeSql = `
+      SELECT payload_json FROM entries
+      WHERE term LIKE ? OR core_meaning LIKE ? OR COALESCE(domain, '') LIKE ?
+      ORDER BY updated_at DESC
+      LIMIT ? OFFSET ?
+    `
+    const likeRows = this.db
+      .prepare(likeSql)
+      .all(likePattern, likePattern, likePattern, fetchLimit, fetchOffset) as Array<{
+      payload_json: string
+    }>
+    return applyDomainSlice(this.parseRows(likeRows))
   }
 
   /**

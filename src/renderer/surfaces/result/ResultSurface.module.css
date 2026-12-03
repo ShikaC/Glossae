@@ -256,6 +256,7 @@
 
 .followUpBar {
   display: flex;
+  align-items: flex-end;
   gap: 8px;
   padding: 10px 14px;
   border-top: 1px solid var(--border-subtle);
@@ -264,12 +265,16 @@
 
 .followUpInput {
   flex: 1;
+  min-width: 0;
   padding: 7px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   background: var(--bg-surface);
   color: var(--text-primary);
   font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .footer {

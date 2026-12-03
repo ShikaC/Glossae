@@ -27,6 +27,7 @@ const JSON_CONTRACT_INSTRUCTION = [
   '  "domain": "推断的领域或站点名（无法判断时为 null）"',
   '}',
   '严格要求：evidenceSpan 必须逐字取自提供的语境文本，不得自行改写或编造。',
+  '可读性要求：当 coreMeaning 中包含 1、2、3 或 ①、②、③ 等分点列举时，务必在每个分点前使用换行符 \\n 独立成行，便于阅读。',
 ].join('\n')
 
 function getActionInstruction(

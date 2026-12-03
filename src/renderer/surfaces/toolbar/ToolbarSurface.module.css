@@ -188,8 +188,8 @@
 }
 
 .textarea {
-  min-height: 54px;
-  resize: vertical;
+  resize: none;
+  line-height: 1.45;
 }
 
 .mutedRow {

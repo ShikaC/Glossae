@@ -147,19 +147,23 @@
 
 .askRow {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: 8px;
 }
 
 .askInput {
   flex: 1;
+  min-width: 0;
   padding: 7px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   background: var(--bg-subtle);
   color: var(--text-primary);
   font-size: 13px;
+  line-height: 1.45;
   font-family: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .askInput:focus {
@@ -263,9 +267,8 @@
 
 .ocrTextarea {
   width: 100%;
-  min-height: 140px;
-  max-height: 280px;
-  resize: vertical;
+  max-height: 260px;
+  resize: none;
   padding: 10px 12px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);

@@ -1480,8 +1480,16 @@ export class KnowledgeService {
 
     const filtered: GlossaryEntry[] = []
     for (const entry of this.entries.values()) {
-      if (d && (entry.domain ?? '').toLowerCase() !== d) {
-        continue
+      if (d) {
+        const rawDomain = (entry.domain ?? '').trim()
+        const exactMatch = rawDomain.toLowerCase() === d
+        const tagMatch = rawDomain
+          .split(/[,，]/)
+          .map((t) => t.trim().toLowerCase())
+          .includes(d)
+        if (!exactMatch && !tagMatch) {
+          continue
+        }
       }
       if (q) {
         const hay =

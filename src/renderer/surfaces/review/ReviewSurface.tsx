@@ -14,6 +14,8 @@ import type {
   SinkReport,
   SinkTarget,
 } from '@contracts/types'
+import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
+import { DomainTagInput, parseDomainTags } from '@renderer/components/DomainTagInput'
 import { getMessages } from '@renderer/i18n/index'
 import styles from './ReviewSurface.module.css'
 
@@ -76,6 +78,7 @@ export function ReviewSurface() {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [fieldError, setFieldError] = useState<ReviewFieldError | null>(null)
   const [toast, setToast] = useState<string | null>(null)
+  const [existingDomainTags, setExistingDomainTags] = useState<string[]>([])
 
   // 可编辑表单本地状态（切换 draftId 时由 loadDraft 重置）
   const [term, setTerm] = useState('')
@@ -159,6 +162,20 @@ export function ReviewSurface() {
       })
       .catch(() => undefined)
 
+    void window.glossae
+      .invoke('knowledge:list', { limit: 200, offset: 0 })
+      .then((entries) => {
+        if (!alive) return
+        const tagSet = new Set<string>()
+        for (const entry of entries) {
+          for (const tag of parseDomainTags(entry.domain)) {
+            tagSet.add(tag)
+          }
+        }
+        setExistingDomainTags(Array.from(tagSet))
+      })
+      .catch(() => undefined)
+
     const unsubCfg = window.glossae.on('app:runtimeConfigChanged', (next) => {
       setConfig(next)
     })
@@ -211,14 +228,18 @@ export function ReviewSurface() {
   )
 
   const persistDraftEdits = useCallback(
-    async (override?: { mergeMode?: MergeMode }): Promise<DraftEntryView | null> => {
+    async (override?: {
+      mergeMode?: MergeMode
+      domain?: string
+    }): Promise<DraftEntryView | null> => {
       if (!draft || draft.status !== 'draft') return draft
+      const effectiveDomain = override?.domain !== undefined ? override.domain : domain
       try {
         const updated = await window.glossae.invoke('draft:update', {
           draftId: draft.id,
           patch: {
             term,
-            domain: domain.trim() ? domain.trim() : null,
+            domain: effectiveDomain.trim() ? effectiveDomain.trim() : null,
             coreMeaning,
             keyPoints: parsedKeyPoints,
             evidenceQuote,
@@ -226,6 +247,7 @@ export function ReviewSurface() {
           },
         })
         setDraft(updated)
+        setDomain(updated.review.domain ?? '')
         setMergeMode(updated.mergeMode)
         setDirty(false)
         await loadDuplicateEntry(updated.duplicateOf)
@@ -468,9 +490,6 @@ export function ReviewSurface() {
             </>
           )}
         </div>
-        <button type="button" className={styles.btn} onClick={() => window.close()}>
-          {isZh ? '暂不保存' : 'Close'}
-        </button>
       </header>
 
       {loading && (
@@ -548,53 +567,56 @@ export function ReviewSurface() {
 
             <section className={styles.card}>
               <h2 className={styles.cardTitle}>{isZh ? '基本信息与释义' : 'Term & Meaning'}</h2>
-              <div className={styles.gridTwo}>
-                <label className={styles.field}>
-                  <span className={styles.label}>{isZh ? '术语 / 标题' : 'Term'}</span>
-                  <input
-                    className={`${styles.input} ${fieldError?.field === 'term' ? styles.inputError : ''}`}
-                    aria-label={isZh ? '术语' : 'Term'}
-                    disabled={!isEditable}
-                    value={term}
-                    onChange={(e) => {
-                      setTerm(e.target.value)
-                      setDirty(true)
-                    }}
-                    onBlur={() => void persistDraftEdits()}
-                  />
-                  {fieldError?.field === 'term' && (
-                    <span className={styles.fieldError}>{fieldError.message}</span>
-                  )}
-                </label>
+              <label className={styles.field}>
+                <span className={styles.label}>{isZh ? '术语 / 标题' : 'Term'}</span>
+                <input
+                  className={`${styles.input} ${fieldError?.field === 'term' ? styles.inputError : ''}`}
+                  aria-label={isZh ? '术语' : 'Term'}
+                  disabled={!isEditable}
+                  value={term}
+                  onChange={(e) => {
+                    setTerm(e.target.value)
+                    setDirty(true)
+                  }}
+                  onBlur={() => void persistDraftEdits()}
+                />
+                {fieldError?.field === 'term' && (
+                  <span className={styles.fieldError}>{fieldError.message}</span>
+                )}
+              </label>
 
-                <label className={styles.field}>
-                  <span className={styles.label}>
-                    {isZh ? '领域 / 站点（可选）' : 'Domain (optional)'}
-                  </span>
-                  <input
-                    className={`${styles.input} ${fieldError?.field === 'domain' ? styles.inputError : ''}`}
-                    aria-label={isZh ? '领域' : 'Domain'}
-                    disabled={!isEditable}
-                    placeholder={isZh ? '留空归入通用领域' : 'Leave empty for general'}
-                    value={domain}
-                    onChange={(e) => {
-                      setDomain(e.target.value)
-                      setDirty(true)
-                    }}
-                    onBlur={() => void persistDraftEdits()}
-                  />
-                  {fieldError?.field === 'domain' && (
-                    <span className={styles.fieldError}>{fieldError.message}</span>
-                  )}
-                </label>
+              <div className={styles.field}>
+                <span className={styles.label}>
+                  {isZh
+                    ? '领域 / 站点标签（可选，回车添加）'
+                    : 'Domain / Site Tags (optional, Enter to add)'}
+                </span>
+                <DomainTagInput
+                  ariaLabel={isZh ? '领域' : 'Domain'}
+                  value={domain}
+                  disabled={!isEditable}
+                  hasError={fieldError?.field === 'domain'}
+                  suggestions={existingDomainTags}
+                  isZh={isZh}
+                  onChange={(nextDomain) => {
+                    setDomain(nextDomain)
+                    setDirty(true)
+                  }}
+                  onCommit={(nextDomain) => {
+                    setDomain(nextDomain)
+                    void persistDraftEdits({ domain: nextDomain })
+                  }}
+                />
+                {fieldError?.field === 'domain' && (
+                  <span className={styles.fieldError}>{fieldError.message}</span>
+                )}
               </div>
 
               <label className={styles.field}>
                 <span className={styles.label}>{isZh ? '核心含义' : 'Core Meaning'}</span>
-                <textarea
+                <AutoGrowTextarea
                   className={`${styles.textarea} ${fieldError?.field === 'coreMeaning' ? styles.inputError : ''}`}
                   aria-label={isZh ? '核心含义' : 'Core Meaning'}
-                  rows={4}
                   disabled={!isEditable}
                   value={coreMeaning}
                   onChange={(e) => {
@@ -612,10 +634,9 @@ export function ReviewSurface() {
                 <span className={styles.label}>
                   {isZh ? '要点（每行一条，最多 12 条）' : 'Key Points (one per line, max 12)'}
                 </span>
-                <textarea
+                <AutoGrowTextarea
                   className={`${styles.textarea} ${fieldError?.field === 'keyPoints' ? styles.inputError : ''}`}
                   aria-label={isZh ? '要点' : 'Key Points'}
-                  rows={3}
                   disabled={!isEditable}
                   value={keyPointsText}
                   onChange={(e) => {
@@ -631,10 +652,9 @@ export function ReviewSurface() {
 
               <label className={styles.field}>
                 <span className={styles.label}>{isZh ? '证据片段' : 'Evidence Quote'}</span>
-                <textarea
+                <AutoGrowTextarea
                   className={`${styles.textarea} ${fieldError?.field === 'evidenceQuote' ? styles.inputError : ''}`}
                   aria-label={isZh ? '证据片段' : 'Evidence Quote'}
-                  rows={2}
                   disabled={!isEditable}
                   value={evidenceQuote}
                   onChange={(e) => {
@@ -793,6 +813,9 @@ export function ReviewSurface() {
             </div>
 
             <div className={styles.footerGroup}>
+              <button type="button" className={styles.btn} onClick={() => window.close()}>
+                {isZh ? '暂不保存' : 'Close'}
+              </button>
               {canRetrySink && (
                 <button
                   type="button"

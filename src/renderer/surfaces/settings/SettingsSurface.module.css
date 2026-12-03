@@ -227,8 +227,7 @@
 }
 
 .textarea {
-  min-height: 84px;
-  resize: vertical;
+  resize: none;
   font-family: var(--font-mono);
   font-size: 12px;
 }
