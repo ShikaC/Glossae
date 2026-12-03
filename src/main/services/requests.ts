@@ -16,12 +16,17 @@ import type {
   RequestKind,
   ResultContextView,
   ResultOpenPayload,
+  ResultPreparationReason,
+  ResultPreparationState,
+  WebSourceRef,
 } from '@contracts/types'
 import { ACTION_REGISTRY } from '@core/actions/index'
 import {
   buildActionPrompt,
   buildEvidenceRepairPrompt,
   buildSchemaRepairPrompt,
+  buildSegmentMapPrompt,
+  buildSegmentReducePrompt,
 } from '@core/actions/prompts'
 import { buildInterruptedAnswerPlaceholder, extractStreamingCoreMeaning } from '@core/answer/index'
 import { collectEnabledEvidenceCorpus, verifyEvidenceAgainstContext } from '@core/answer/evidence'
@@ -31,7 +36,14 @@ import {
   SELECTION_PREVIEW_MAX_LENGTH,
   sliceByCodePoints,
 } from '@core/context/index'
-import type { ProviderPort, WindowPort } from '@core/ports/index'
+import type { PageFetchPort, ProviderPort, WebSearchPort, WindowPort } from '@core/ports/index'
+import {
+  decideTextRoute,
+  extractSearchQueryFromContext,
+  extractUrlFromSelection,
+  splitDocumentIntoSegments,
+  type DocumentSegment,
+} from '@core/routing/index'
 import { isAbortError } from '../providers/http'
 import type { CaptureExplainLaunchPayload } from './capture'
 import type { StructuredLogger } from './logger'
@@ -41,14 +53,16 @@ import type { ModelUsageService } from './usage'
 
 /**
  * 主进程统一请求注册表与执行管线（单一权威）：
- * - 统一承载 toolbar:run、result:followUp、result:retry、ai:cancel、result:close、result:ready 与面板重载恢复
+ * - 统一承载 toolbar:run、capture:explain、search:explainPage、result:followUp、result:retry、ai:cancel、result:close、result:ready 与面板重载恢复
  * - 严格遵守结果面板握手（result:ready 前不发 ai:*，超时 2s 自动释放并关闭）
+ * - M3 支持 L2 1.5s 超时等待、链接/页面正文抓取、长文 3 路并发 map-reduce 分片与混合联网搜索增强
  * - 严格控制 schema 修复重试与证据修复重试合计最多 1 次
  * - 维护最近 20 轮对话历史与精确来源窗口句柄（句柄绝不进入 IPC 或持久化）
- * 遵循 PROJECT-SPEC.md 6.1.4、6.5、7.1、8.3、8.4、8.5、9.2 与 AC-01/11/12/29/39/40/47/55/58/59/70。
  */
 
 const DEFAULT_READY_TIMEOUT_MS = 2000
+const DEFAULT_L2_WAIT_TIMEOUT_MS = 1500
+const MAX_MAP_CONCURRENCY = 3
 
 type RequestStatus = 'binding' | 'requesting' | 'streaming' | 'done' | 'error' | 'closed'
 
@@ -61,6 +75,12 @@ interface ManagedRequestRecord {
   instruction?: string
   includeDocumentText: boolean
   includeImage: boolean
+  enableWebSearch?: boolean
+  preparation: ResultPreparationState
+  preparationReason?: ResultPreparationReason
+  pendingLinkUrl?: string
+  pendingPageExtract?: () => Promise<{ title: string; url: string; text: string }>
+  pendingL2SelectionId?: string
   status: RequestStatus
   readyReceived: boolean
   pendingReloadReplay: boolean
@@ -114,9 +134,13 @@ export interface RequestPipelineOptions {
   providerPort: ProviderPort
   windowPort: WindowPort
   callbacks: RequestPipelineCallbacks
+  pageFetchPort?: PageFetchPort
+  webSearchPort?: WebSearchPort
+  getWebSearchApiKey?: () => string | null
   usageService?: ModelUsageService
   logger?: StructuredLogger
   readyTimeoutMs?: number
+  l2WaitTimeoutMs?: number
 }
 
 function buildResultContextView(
@@ -125,6 +149,7 @@ function buildResultContextView(
   ocrText?: string | null,
   promptInstruction?: string,
   capturePreviewDataUrl?: string,
+  preparationReason?: ResultPreparationReason,
 ): ResultContextView {
   const normalizedOcr = ocrText?.trim() || ''
   const normalizedInstruction = promptInstruction?.trim() || ''
@@ -146,6 +171,7 @@ function buildResultContextView(
     ...(normalizedPreview.length > 0 ? { capturePreviewDataUrl: normalizedPreview } : {}),
     selectionPreview: sliceByCodePoints(snapshot.selection, SELECTION_PREVIEW_MAX_LENGTH),
     preparation,
+    ...(preparationReason ? { preparationReason } : {}),
   }
 }
 
@@ -155,9 +181,13 @@ export class RequestPipelineService {
   private readonly providerPort: ProviderPort
   private readonly windowPort: WindowPort
   private readonly callbacks: RequestPipelineCallbacks
+  private readonly pageFetchPort?: PageFetchPort
+  private readonly webSearchPort?: WebSearchPort
+  private readonly getWebSearchApiKey?: () => string | null
   private readonly usageService?: ModelUsageService
   private readonly logger?: StructuredLogger
   private readonly readyTimeoutMs: number
+  private readonly l2WaitTimeoutMs: number
   private conversation: ActiveConversationState | null = null
 
   constructor(options: RequestPipelineOptions) {
@@ -166,9 +196,13 @@ export class RequestPipelineService {
     this.providerPort = options.providerPort
     this.windowPort = options.windowPort
     this.callbacks = options.callbacks
+    this.pageFetchPort = options.pageFetchPort
+    this.webSearchPort = options.webSearchPort
+    this.getWebSearchApiKey = options.getWebSearchApiKey
     this.usageService = options.usageService
     this.logger = options.logger
     this.readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS
+    this.l2WaitTimeoutMs = options.l2WaitTimeoutMs ?? DEFAULT_L2_WAIT_TIMEOUT_MS
   }
 
   getActiveRequestId(): string | null {
@@ -180,14 +214,19 @@ export class RequestPipelineService {
   }
 
   /**
-   * 工具栏模型动作入口：冻结语境、创建首轮请求、立即打开结果面板并等待 result:ready。
+   * 工具栏模型动作入口：冻结语境、识别链接总结与在途 L2 等待、创建首轮请求并立即打开结果面板。
    */
-  runToolbarAction(params: { actionId: ModelActionId; selectionId: string }): string {
+  runToolbarAction(params: {
+    actionId: ModelActionId
+    selectionId: string
+    enableWebSearch?: boolean
+  }): string {
     const activeProfile = this.settingsService.getActiveProfile()
     if (!activeProfile) {
       throw new GlossaeError('E_MODEL_PROFILE_INVALID', '请先在设置中配置并选择当前模型档案')
     }
 
+    const hadPendingL2 = this.selectionService.hasPendingL2(params.selectionId)
     const frozenRecord = this.selectionService.freezeForRun(params.selectionId)
 
     // 新的首轮请求先中止并释放旧对话
@@ -196,14 +235,51 @@ export class RequestPipelineService {
     const requestId = randomUUID()
     const now = new Date().toISOString()
 
+    // M3 6.1.3：选区为 http/https 链接且动作是“总结”时，转入链接抓取文档模式
+    const linkUrl =
+      params.actionId === 'summarize'
+        ? extractUrlFromSelection(frozenRecord.context.selection)
+        : null
+    let initialContext: ContextSnapshot = frozenRecord.context
+    let preparation: ResultPreparationState = 'ready'
+    let preparationReason: ResultPreparationReason | undefined
+
+    if (linkUrl) {
+      initialContext = {
+        ...frozenRecord.context,
+        id: randomUUID(),
+        mode: 'document',
+        origin: 'link',
+        pageUrl: linkUrl,
+        layers: {
+          ...frozenRecord.context.layers,
+          l2: false,
+          l3: true,
+          l4: true,
+        },
+      }
+      preparation = 'fetching'
+      preparationReason = 'linkFetch'
+    } else if (hadPendingL2 && frozenRecord.context.mode === 'selection') {
+      preparation = 'fetching'
+      preparationReason = 'contextL2'
+    }
+
     const requestRecord: ManagedRequestRecord = {
       requestId,
       baseRequestId: requestId,
       requestKind: 'first',
       actionId: params.actionId,
       selectionId: params.selectionId,
-      includeDocumentText: frozenRecord.context.mode === 'document',
+      includeDocumentText: initialContext.mode === 'document',
       includeImage: false,
+      ...(params.enableWebSearch !== undefined ? { enableWebSearch: params.enableWebSearch } : {}),
+      preparation,
+      ...(preparationReason ? { preparationReason } : {}),
+      ...(linkUrl ? { pendingLinkUrl: linkUrl } : {}),
+      ...(!linkUrl && hadPendingL2 && frozenRecord.context.mode === 'selection'
+        ? { pendingL2SelectionId: params.selectionId }
+        : {}),
       status: 'binding',
       readyReceived: false,
       pendingReloadReplay: false,
@@ -216,9 +292,9 @@ export class RequestPipelineService {
       session: {
         baseRequestId: requestId,
         requestIds: [requestId],
-        contextSnapshot: frozenRecord.context,
+        contextSnapshot: initialContext,
         answers: {},
-        captureSessionId: frozenRecord.context.captureSessionId ?? null,
+        captureSessionId: initialContext.captureSessionId ?? null,
         createdAt: now,
         updatedAt: now,
       },
@@ -260,6 +336,10 @@ export class RequestPipelineService {
       ...(normalizedInstruction ? { instruction: normalizedInstruction } : {}),
       includeDocumentText: false,
       includeImage: payload.includeImage,
+      ...(payload.enableWebSearch !== undefined
+        ? { enableWebSearch: payload.enableWebSearch }
+        : {}),
+      preparation: 'ready',
       status: 'binding',
       readyReceived: false,
       pendingReloadReplay: false,
@@ -284,6 +364,84 @@ export class RequestPipelineService {
       captureOriginalPngDataUrl: payload.originalImageDataUrl || payload.imageDataUrl,
       captureOcrText: payload.ocrText,
       captureInstruction: normalizedInstruction,
+      currentRequestId: requestId,
+      requests: new Map([[requestId, requestRecord]]),
+      historyTurns: [],
+    }
+
+    this.bindRequestToPanel(requestRecord)
+    return requestId
+  }
+
+  /**
+   * M3 搜索窗口“解释当前页面”入口（6.6 / AC-36）：
+   * 立即打开结果面板（preparation = 'fetching'），握手后并行抓取页面正文并进入文档路由。
+   */
+  runPageExplain(params: {
+    url: string
+    title: string
+    extractText: () => Promise<{ title: string; url: string; text: string }>
+    enableWebSearch?: boolean
+  }): string {
+    const activeProfile = this.settingsService.getActiveProfile()
+    if (!activeProfile) {
+      throw new GlossaeError('E_MODEL_PROFILE_INVALID', '请先在设置中配置并选择当前模型档案')
+    }
+
+    this.disposeActiveConversation()
+
+    const settings = this.settingsService.getSettingsView()
+    const requestId = randomUUID()
+    const now = new Date().toISOString()
+    const initialContext: ContextSnapshot = {
+      id: randomUUID(),
+      selection: params.title.trim() || params.url,
+      mode: 'document',
+      origin: 'page',
+      sourceApp: 'Glossae Search',
+      windowTitle: params.title.trim() || params.url,
+      pageUrl: params.url,
+      budgetTokens: settings.context.budgetTokens,
+      layers: {
+        l1: settings.context.enableWindowTitle,
+        l2: false,
+        l3: true,
+        l4: true,
+      },
+      capturedAt: now,
+    }
+
+    const requestRecord: ManagedRequestRecord = {
+      requestId,
+      baseRequestId: requestId,
+      requestKind: 'first',
+      actionId: 'explain',
+      selectionId: null,
+      includeDocumentText: true,
+      includeImage: false,
+      ...(params.enableWebSearch !== undefined ? { enableWebSearch: params.enableWebSearch } : {}),
+      preparation: 'fetching',
+      preparationReason: 'pageFetch',
+      pendingPageExtract: params.extractText,
+      status: 'binding',
+      readyReceived: false,
+      pendingReloadReplay: false,
+      readyTimer: null,
+      abortController: null,
+      rawStreamBuffer: '',
+    }
+
+    this.conversation = {
+      session: {
+        baseRequestId: requestId,
+        requestIds: [requestId],
+        contextSnapshot: initialContext,
+        answers: {},
+        captureSessionId: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+      sourceWindowHandle: null,
       currentRequestId: requestId,
       requests: new Map([[requestId, requestRecord]]),
       historyTurns: [],
@@ -335,6 +493,8 @@ export class RequestPipelineService {
       ...(input.instruction ? { instruction: input.instruction } : {}),
       includeDocumentText: input.includeDocumentText ?? false,
       includeImage: input.includeImage ?? isCapture,
+      ...(input.enableWebSearch !== undefined ? { enableWebSearch: input.enableWebSearch } : {}),
+      preparation: 'ready',
       status: 'binding',
       readyReceived: false,
       pendingReloadReplay: false,
@@ -447,10 +607,14 @@ export class RequestPipelineService {
   }
 
   /**
-   * 重试请求（AC-70）：仅对 retryable = true 错误或 interrupted = true 回答开放；
-   * 沿用同一 requestId、复用主进程快照、使用当前 activeProfileId 并清除 interrupted。
+   * 重试请求（AC-70）及一键“联网查证”重生成：
+   * - 普通重试仅对 retryable = true 错误或 interrupted = true 回答开放
+   * - 显式指定 enableWebSearch = true 时，亦允许对已完成回答发起联网查证重跑（沿用同一 requestId 与语境快照）
    */
-  retryRequest(requestId: string): void {
+  retryRequest(input: string | { requestId: string; enableWebSearch?: boolean }): void {
+    const requestId = typeof input === 'string' ? input : input.requestId
+    const enableWebSearch = typeof input === 'string' ? undefined : input.enableWebSearch
+
     if (!this.conversation) {
       throw new GlossaeError('E_REQUEST_NOT_FOUND', '当前对话快照不存在或已释放')
     }
@@ -461,13 +625,18 @@ export class RequestPipelineService {
 
     const canRetryError = record.status === 'error' && Boolean(record.error?.retryable)
     const canRetryInterrupted = record.status === 'done' && Boolean(record.answer?.interrupted)
-    if (!canRetryError && !canRetryInterrupted) {
+    const canWebVerifyDone = record.status === 'done' && enableWebSearch === true
+    if (!canRetryError && !canRetryInterrupted && !canWebVerifyDone) {
       throw new GlossaeError('E_REQUEST_STATE', '当前请求状态不允许重试')
     }
 
     const activeProfile = this.settingsService.getActiveProfile()
     if (!activeProfile) {
       throw new GlossaeError('E_MODEL_PROFILE_INVALID', '当前没有可用的模型档案，请先在设置中选择')
+    }
+
+    if (enableWebSearch !== undefined) {
+      record.enableWebSearch = enableWebSearch
     }
 
     // 若为截图会话重试且当前切换为了视觉模型，优先允许重新走视觉通道
@@ -591,10 +760,11 @@ export class RequestPipelineService {
       selectionId: record.selectionId,
       view: buildResultContextView(
         this.conversation.session.contextSnapshot,
-        'ready',
+        record.preparation,
         this.conversation.captureOcrText,
         this.conversation.captureInstruction,
         this.conversation.captureImageDataUrl,
+        record.preparationReason,
       ),
     }
 
@@ -642,194 +812,483 @@ export class RequestPipelineService {
       record.includeImage && profile.vision && Boolean(conv.captureImageDataUrl),
     )
     let degradedReasons: DegradationReason[] = []
+    let skipEvidenceModelRetry = false
+    let webSources: WebSourceRef[] = []
 
-    const runSingleProviderPass = async (passParams: {
-      passSnapshot: ContextSnapshot
-      attachImage: boolean
-      passDegradedReasons: DegradationReason[]
-    }) => {
-      const prompt = buildActionPrompt({
-        actionId: record.actionId,
-        context: passParams.passSnapshot,
-        translationTargetLanguage: settings.translationTargetLanguage,
-        instruction: record.instruction,
-        history: record.requestKind === 'followUp' ? conv.historyTurns : undefined,
-        includeDocumentText: record.includeDocumentText,
-        hasAttachedImage: passParams.attachImage,
-      })
-
-      record.rawStreamBuffer = ''
-      this.callbacks.sendAiStarted({
-        requestId: record.requestId,
-        actionId: record.actionId,
-        estimatedInputTokens: prompt.estimatedInputTokens,
-        degradedReasons: passParams.passDegradedReasons,
-      })
-
-      const usageAccumulator = {
-        promptTokens: 0,
-        completionTokens: 0,
-        totalTokens: 0,
-        sawProviderUsage: false,
-      }
-      let reasoningChars = ''
-      let textChunkCount = 0
-      let reasoningChunkCount = 0
-      let firstChunkMs: number | null = null
-      let firstCoreMeaningMs: number | null = null
-      let firstJsonKey: string | null = null
-
-      record.status = 'streaming'
-      for await (const delta of this.providerPort.stream(
-        {
-          profile,
-          system: prompt.system,
-          messages: prompt.messages,
-          ...(passParams.attachImage && conv.captureImageDataUrl
-            ? { imageDataUrl: conv.captureImageDataUrl }
-            : {}),
-          maxOutputTokens: profile.maxOutputTokens,
-          temperature: profile.temperature,
-          jsonMode: profile.jsonMode,
-          stream: streamEnabled,
-        },
-        abortController.signal,
-      )) {
-        if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
-          return null
-        }
-        if (delta.type === 'text') {
-          textChunkCount += 1
-          if (firstChunkMs === null) firstChunkMs = Date.now() - startedAt
-          record.rawStreamBuffer += delta.text
-          if (firstJsonKey === null) {
-            const keyMatch = /"([a-zA-Z0-9_]+)"\s*:/.exec(record.rawStreamBuffer)
-            if (keyMatch?.[1]) firstJsonKey = keyMatch[1]
-          }
-          if (firstCoreMeaningMs === null && /"coreMeaning"\s*:\s*"/.test(record.rawStreamBuffer)) {
-            firstCoreMeaningMs = Date.now() - startedAt
-          }
-          if (streamEnabled) {
-            this.callbacks.sendAiDelta({
-              requestId: record.requestId,
-              type: 'text',
-              text: delta.text,
-            })
-          }
-        } else if (delta.type === 'reasoning') {
-          reasoningChunkCount += 1
-          if (firstChunkMs === null) firstChunkMs = Date.now() - startedAt
-          reasoningChars += delta.text
-          if (streamEnabled) {
-            this.callbacks.sendAiDelta({
-              requestId: record.requestId,
-              type: 'reasoning',
-              text: delta.text,
-            })
-          }
-        } else if (delta.type === 'usage') {
-          usageAccumulator.sawProviderUsage = true
-          usageAccumulator.promptTokens = Math.max(
-            usageAccumulator.promptTokens,
-            delta.promptTokens,
-          )
-          usageAccumulator.completionTokens = Math.max(
-            usageAccumulator.completionTokens,
-            delta.completionTokens,
-          )
-          usageAccumulator.totalTokens = Math.max(
-            usageAccumulator.totalTokens,
-            delta.totalTokens ?? delta.promptTokens + delta.completionTokens,
-          )
-        }
-      }
-
-      if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
-        return null
-      }
-
-      return {
-        prompt,
-        usageAccumulator,
-        reasoningChars,
-        textChunkCount,
-        reasoningChunkCount,
-        firstChunkMs,
-        firstCoreMeaningMs,
-        firstJsonKey,
+    const addDegradedReason = (reason: DegradationReason) => {
+      if (!degradedReasons.includes(reason)) {
+        degradedReasons = [...degradedReasons, reason]
       }
     }
 
     try {
-      let passResult: Awaited<ReturnType<typeof runSingleProviderPass>>
-      try {
-        passResult = await runSingleProviderPass({
-          passSnapshot: snapshot,
-          attachImage: shouldAttachImage,
-          passDegradedReasons: degradedReasons,
-        })
-      } catch (visionErr) {
-        // AC-05：视觉请求遇到 400/415 时，按“会话 OCR 副本 -> 即时 OCR”自动降级文字通道一次
-        const isVisionReject =
-          shouldAttachImage &&
-          visionErr instanceof GlossaeError &&
-          visionErr.appError.code === 'E_PROVIDER_BAD_REQUEST' &&
-          (visionErr.appError.details?.status === 400 || visionErr.appError.details?.status === 415)
+      // === 阶段 1：M3 语境准备（L2 1.5s 等待 / 链接抓取 / 页面正文抓取） ===
+      if (record.pendingL2SelectionId) {
+        const l2SelectionId = record.pendingL2SelectionId
+        record.pendingL2SelectionId = undefined
+        const l2Result = await this.selectionService.waitForPendingL2(
+          l2SelectionId,
+          this.l2WaitTimeoutMs,
+        )
+        if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) return
+        if (l2Result.timedOut) {
+          snapshot = {
+            ...snapshot,
+            layers: { ...snapshot.layers, l2: false },
+          }
+          conv.session.contextSnapshot = snapshot
+          addDegradedReason('contextTimeout')
+          record.preparation = 'degraded'
+        } else if (l2Result.surrounding) {
+          snapshot = {
+            ...snapshot,
+            surrounding: l2Result.surrounding,
+            layers: { ...snapshot.layers, l2: true },
+          }
+          conv.session.contextSnapshot = snapshot
+          record.preparation = 'ready'
+        } else {
+          record.preparation = 'ready'
+        }
+      }
 
-        if (!isVisionReject || abortController.signal.aborted) {
-          throw visionErr
+      if (record.pendingLinkUrl) {
+        const linkUrl = record.pendingLinkUrl
+        record.pendingLinkUrl = undefined
+        if (!this.pageFetchPort) {
+          throw new GlossaeError(
+            'E_SEARCH_EXTRACT_FAILED',
+            '网页抓取器尚未初始化，请使用 Cmd/Ctrl+A 与 Cmd/Ctrl+C 复制全文后点击“总结全文”',
+            { retryable: true },
+          )
+        }
+        try {
+          const extracted = await this.pageFetchPort.fetchUrl(linkUrl, abortController.signal)
+          if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) return
+          snapshot = {
+            ...snapshot,
+            id: randomUUID(),
+            selection: extracted.title || linkUrl,
+            pageUrl: extracted.url || linkUrl,
+            documentText: extracted.text,
+            layers: { ...snapshot.layers, l3: true, l4: true },
+          }
+          conv.session.contextSnapshot = snapshot
+          record.preparation = 'ready'
+        } catch (fetchErr) {
+          if (abortController.signal.aborted || isAbortError(fetchErr)) return
+          throw new GlossaeError(
+            'E_SEARCH_EXTRACT_FAILED',
+            '链接正文抓取失败，请使用 Command/Ctrl+A 与 Command/Ctrl+C 复制全文后重新触发“总结全文”',
+            { retryable: true },
+          )
+        }
+      }
+
+      if (record.pendingPageExtract) {
+        const extractFn = record.pendingPageExtract
+        record.pendingPageExtract = undefined
+        try {
+          const extracted = await extractFn()
+          if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) return
+          snapshot = {
+            ...snapshot,
+            id: randomUUID(),
+            selection: extracted.title || snapshot.pageUrl || snapshot.selection,
+            pageUrl: extracted.url || snapshot.pageUrl,
+            documentText: extracted.text,
+            layers: { ...snapshot.layers, l3: true, l4: true },
+          }
+          conv.session.contextSnapshot = snapshot
+          record.preparation = 'ready'
+        } catch (pageErr) {
+          if (abortController.signal.aborted || isAbortError(pageErr)) return
+          // 6.6 规则：解释当前页面抓取失败时保留标题与 URL，降级为 pageFetchFailed 并跳过证据模型重试
+          addDegradedReason('pageFetchFailed')
+          skipEvidenceModelRetry = true
+          record.preparation = 'degraded'
+        }
+      }
+
+      if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) return
+
+      // === 阶段 2：M3 混合联网搜索增强（builtin 四源 + 官网直抓 / native 原生透传） ===
+      const webSearchCfg = settings.search.webSearch
+      const wantsWebSearch =
+        record.enableWebSearch === true ||
+        (record.enableWebSearch !== false &&
+          webSearchCfg.mode !== 'off' &&
+          webSearchCfg.trigger === 'auto')
+
+      let useNativeWebSearch = wantsWebSearch && webSearchCfg.mode === 'native'
+      const runBuiltinWebSearch = async (): Promise<WebSourceRef[]> => {
+        if (!this.webSearchPort) return []
+        const { query, directUrls } = extractSearchQueryFromContext({
+          selection: snapshot.selection,
+          instruction: record.instruction,
+          windowTitle: snapshot.windowTitle,
+        })
+        if (!query && directUrls.length === 0) return []
+
+        const collected: WebSourceRef[] = []
+        if (query) {
+          try {
+            const searched = await this.webSearchPort.search(query, {
+              provider: webSearchCfg.provider,
+              maxResults: webSearchCfg.maxResults,
+              searxngBaseUrl: webSearchCfg.searxngBaseUrl,
+              apiKey: this.getWebSearchApiKey?.() ?? null,
+              signal: abortController.signal,
+            })
+            collected.push(...searched)
+          } catch {
+            // 尝试下方官网直抓兜底；若最终仍无来源则标记 webSearchFailed
+          }
         }
 
-        const existingOcr = conv.captureOcrText?.trim() || ''
-        let fallbackOcr: string | null = existingOcr || null
-        if (!fallbackOcr && conv.session.captureSessionId) {
-          fallbackOcr =
-            (await this.callbacks.resolveOcrForVisionFallback?.(conv.session.captureSessionId)) ??
-            null
+        // 若选区/OCR 中含明确域名（如网站标题贴图里的 pebrel.com），顺带安全抓取首条官网简介
+        if (directUrls.length > 0 && this.pageFetchPort) {
+          const primaryDirectUrl = directUrls[0]!
+          const alreadyListed = collected.some((item) => item.url.startsWith(primaryDirectUrl))
+          if (!alreadyListed) {
+            try {
+              const page = await this.pageFetchPort.fetchUrl(
+                primaryDirectUrl,
+                abortController.signal,
+              )
+              collected.unshift({
+                title: page.title || primaryDirectUrl,
+                url: page.url || primaryDirectUrl,
+                snippet: sliceByCodePoints(page.text.replace(/\s+/g, ' '), 300),
+                ...(page.siteName ? { siteName: page.siteName } : {}),
+              })
+            } catch {
+              // 官网直抓失败不阻塞主流程
+            }
+          }
+        }
+
+        return collected.slice(0, webSearchCfg.maxResults)
+      }
+
+      if (wantsWebSearch && !useNativeWebSearch) {
+        const fetchedSources = await runBuiltinWebSearch()
+        if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) return
+        if (fetchedSources.length > 0) {
+          webSources = fetchedSources
+        } else {
+          addDegradedReason('webSearchFailed')
+        }
+      }
+
+      // === 阶段 3：M3 长文分段路由（6.4.3：T >= D 时走 3 路并发 map-reduce，否则单次直读） ===
+      const docText = snapshot.documentText?.trim() || ''
+      const routeTokens =
+        snapshot.mode === 'document' && docText
+          ? estimateTokens(docText)
+          : estimateTokens(snapshot.selection)
+      const textRoute = decideTextRoute(routeTokens, profile.contextWindow, profile.maxOutputTokens)
+      const shouldUseSegmented =
+        record.requestKind === 'first' &&
+        !shouldAttachImage &&
+        docText.length > 0 &&
+        (textRoute.strategy === 'segmented' || textRoute.strategy === 'forcedSegmented')
+
+      const segments = shouldUseSegmented
+        ? splitDocumentIntoSegments(
+            docText,
+            textRoute.segmentTargetTokens,
+            textRoute.availableWindow,
+          )
+        : []
+
+      const runSingleProviderPass = async (passParams: {
+        passSnapshot: ContextSnapshot
+        attachImage: boolean
+        passDegradedReasons: DegradationReason[]
+        nativeWebSearch: boolean
+        passWebSources: WebSourceRef[]
+        overridePrompt?: {
+          system: string
+          messages: Array<{ role: 'user' | 'assistant'; content: string }>
+          estimatedInputTokens: number
+        }
+        segmentCount?: number
+      }) => {
+        const prompt =
+          passParams.overridePrompt ??
+          buildActionPrompt({
+            actionId: record.actionId,
+            context: passParams.passSnapshot,
+            translationTargetLanguage: settings.translationTargetLanguage,
+            instruction: record.instruction,
+            history: record.requestKind === 'followUp' ? conv.historyTurns : undefined,
+            includeDocumentText: record.includeDocumentText,
+            hasAttachedImage: passParams.attachImage,
+            ...(passParams.passWebSources.length > 0
+              ? { webSources: passParams.passWebSources }
+              : {}),
+          })
+
+        record.rawStreamBuffer = ''
+        if (!passParams.overridePrompt) {
+          this.callbacks.sendAiStarted({
+            requestId: record.requestId,
+            actionId: record.actionId,
+            estimatedInputTokens: prompt.estimatedInputTokens,
+            ...(passParams.segmentCount ? { segmentCount: passParams.segmentCount } : {}),
+            degradedReasons: passParams.passDegradedReasons,
+          })
+        }
+
+        const usageAccumulator = {
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          sawProviderUsage: false,
+        }
+        let reasoningChars = ''
+        let textChunkCount = 0
+        let reasoningChunkCount = 0
+        let firstChunkMs: number | null = null
+        let firstCoreMeaningMs: number | null = null
+        let firstJsonKey: string | null = null
+
+        record.status = 'streaming'
+        for await (const delta of this.providerPort.stream(
+          {
+            profile,
+            system: prompt.system,
+            messages: prompt.messages,
+            ...(passParams.attachImage && conv.captureImageDataUrl
+              ? { imageDataUrl: conv.captureImageDataUrl }
+              : {}),
+            maxOutputTokens: profile.maxOutputTokens,
+            temperature: profile.temperature,
+            jsonMode: profile.jsonMode,
+            stream: streamEnabled,
+            ...(passParams.nativeWebSearch ? { enableNativeWebSearch: true } : {}),
+          },
+          abortController.signal,
+        )) {
+          if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
+            return null
+          }
+          if (delta.type === 'text') {
+            textChunkCount += 1
+            if (firstChunkMs === null) firstChunkMs = Date.now() - startedAt
+            record.rawStreamBuffer += delta.text
+            if (firstJsonKey === null) {
+              const keyMatch = /"([a-zA-Z0-9_]+)"\s*:/.exec(record.rawStreamBuffer)
+              if (keyMatch?.[1]) firstJsonKey = keyMatch[1]
+            }
+            if (
+              firstCoreMeaningMs === null &&
+              /"coreMeaning"\s*:\s*"/.test(record.rawStreamBuffer)
+            ) {
+              firstCoreMeaningMs = Date.now() - startedAt
+            }
+            if (streamEnabled) {
+              this.callbacks.sendAiDelta({
+                requestId: record.requestId,
+                type: 'text',
+                text: delta.text,
+              })
+            }
+          } else if (delta.type === 'reasoning') {
+            reasoningChunkCount += 1
+            if (firstChunkMs === null) firstChunkMs = Date.now() - startedAt
+            reasoningChars += delta.text
+            if (streamEnabled) {
+              this.callbacks.sendAiDelta({
+                requestId: record.requestId,
+                type: 'reasoning',
+                text: delta.text,
+              })
+            }
+          } else if (delta.type === 'usage') {
+            usageAccumulator.sawProviderUsage = true
+            usageAccumulator.promptTokens = Math.max(
+              usageAccumulator.promptTokens,
+              delta.promptTokens,
+            )
+            usageAccumulator.completionTokens = Math.max(
+              usageAccumulator.completionTokens,
+              delta.completionTokens,
+            )
+            usageAccumulator.totalTokens = Math.max(
+              usageAccumulator.totalTokens,
+              delta.totalTokens ?? delta.promptTokens + delta.completionTokens,
+            )
+          }
         }
 
         if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
+          return null
+        }
+
+        return {
+          prompt,
+          usageAccumulator,
+          reasoningChars,
+          textChunkCount,
+          reasoningChunkCount,
+          firstChunkMs,
+          firstCoreMeaningMs,
+          firstJsonKey,
+        }
+      }
+
+      const mapUsage = {
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        estimated: false,
+      }
+      let passResult: Awaited<ReturnType<typeof runSingleProviderPass>>
+
+      if (segments.length > 1) {
+        this.callbacks.sendAiStarted({
+          requestId: record.requestId,
+          actionId: record.actionId,
+          estimatedInputTokens: routeTokens,
+          segmentCount: segments.length,
+          degradedReasons,
+        })
+        const segmentSummaries = await this.runSegmentedMapPhase({
+          record,
+          segments,
+          documentTitle: snapshot.selection,
+          profile,
+          translationTargetLanguage: settings.translationTargetLanguage,
+          signal: abortController.signal,
+          mapUsage,
+        })
+        if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
           return
         }
-
-        if (!fallbackOcr || !fallbackOcr.trim()) {
-          // AC-05：OCR 不可用或空文本时返回 E_PROVIDER_BAD_REQUEST，同时保留原图与会话供换模型重试
-          throw new GlossaeError(
-            'E_PROVIDER_BAD_REQUEST',
-            '当前模型拒绝图片输入且本地 OCR 未提取到有效文本，请切换支持视觉的模型后重试',
-            {
-              retryable: true,
-              details: {
-                status: visionErr.appError.details?.status,
-                visionFallbackOcrEmpty: true,
-              },
-            },
-          )
-        }
-
-        const normalizedFallback = fallbackOcr.trim()
-        conv.captureOcrText = normalizedFallback
-        if (!snapshot.selection.trim()) {
-          snapshot = {
-            ...snapshot,
-            selection: normalizedFallback,
-          }
-          conv.session.contextSnapshot = snapshot
-        }
-        shouldAttachImage = false
-        degradedReasons = ['visionFallback']
-        this.logger?.warn('requests', {
-          requestId: record.requestId,
-          baseRequestId: record.baseRequestId,
-          code: 'E_PROVIDER_BAD_REQUEST',
-          message: '视觉请求返回 400/415，已自动降级为 OCR 文字通道重试',
+        const reducePrompt = buildSegmentReducePrompt({
+          segmentSummaries,
+          context: snapshot,
+          actionId: record.actionId,
+          translationTargetLanguage: settings.translationTargetLanguage,
+          instruction: record.instruction,
+          ...(webSources.length > 0 ? { webSources } : {}),
         })
-
         passResult = await runSingleProviderPass({
           passSnapshot: snapshot,
           attachImage: false,
           passDegradedReasons: degradedReasons,
+          nativeWebSearch: false,
+          passWebSources: webSources,
+          overridePrompt: reducePrompt,
+          segmentCount: segments.length,
         })
+      } else {
+        try {
+          passResult = await runSingleProviderPass({
+            passSnapshot: snapshot,
+            attachImage: shouldAttachImage,
+            passDegradedReasons: degradedReasons,
+            nativeWebSearch: useNativeWebSearch,
+            passWebSources: webSources,
+          })
+        } catch (primaryErr) {
+          // 1) M3 native 联网参数被上游拒绝（400/404/422）时，按 fallbackToBuiltin 回退内置搜索服务
+          const status =
+            primaryErr instanceof GlossaeError ? Number(primaryErr.appError.details?.status) : 0
+          const isNativeWebSearchReject =
+            useNativeWebSearch &&
+            primaryErr instanceof GlossaeError &&
+            primaryErr.appError.code === 'E_PROVIDER_BAD_REQUEST' &&
+            (status === 400 || status === 404 || status === 422)
+
+          if (isNativeWebSearchReject && !abortController.signal.aborted) {
+            useNativeWebSearch = false
+            if (webSearchCfg.fallbackToBuiltin) {
+              const fallbackSources = await runBuiltinWebSearch()
+              if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) return
+              if (fallbackSources.length > 0) {
+                webSources = fallbackSources
+              } else {
+                addDegradedReason('webSearchFailed')
+              }
+            } else {
+              addDegradedReason('webSearchFailed')
+            }
+            passResult = await runSingleProviderPass({
+              passSnapshot: snapshot,
+              attachImage: shouldAttachImage,
+              passDegradedReasons: degradedReasons,
+              nativeWebSearch: false,
+              passWebSources: webSources,
+            })
+          } else {
+            // 2) AC-05：视觉请求遇到 400/415 时，按“会话 OCR 副本 -> 即时 OCR”自动降级文字通道一次
+            const isVisionReject =
+              shouldAttachImage &&
+              primaryErr instanceof GlossaeError &&
+              primaryErr.appError.code === 'E_PROVIDER_BAD_REQUEST' &&
+              (status === 400 || status === 415)
+
+            if (!isVisionReject || abortController.signal.aborted) {
+              throw primaryErr
+            }
+
+            const existingOcr = conv.captureOcrText?.trim() || ''
+            let fallbackOcr: string | null = existingOcr || null
+            if (!fallbackOcr && conv.session.captureSessionId) {
+              fallbackOcr =
+                (await this.callbacks.resolveOcrForVisionFallback?.(
+                  conv.session.captureSessionId,
+                )) ?? null
+            }
+
+            if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
+              return
+            }
+
+            if (!fallbackOcr || !fallbackOcr.trim()) {
+              throw new GlossaeError(
+                'E_PROVIDER_BAD_REQUEST',
+                '当前模型拒绝图片输入且本地 OCR 未提取到有效文本，请切换支持视觉的模型后重试',
+                {
+                  retryable: true,
+                  details: {
+                    status: primaryErr.appError.details?.status,
+                    visionFallbackOcrEmpty: true,
+                  },
+                },
+              )
+            }
+
+            const normalizedFallback = fallbackOcr.trim()
+            conv.captureOcrText = normalizedFallback
+            if (!snapshot.selection.trim()) {
+              snapshot = {
+                ...snapshot,
+                selection: normalizedFallback,
+              }
+              conv.session.contextSnapshot = snapshot
+            }
+            shouldAttachImage = false
+            addDegradedReason('visionFallback')
+            this.logger?.warn('requests', {
+              requestId: record.requestId,
+              baseRequestId: record.baseRequestId,
+              code: 'E_PROVIDER_BAD_REQUEST',
+              message: '视觉请求返回 400/415，已自动降级为 OCR 文字通道重试',
+            })
+
+            passResult = await runSingleProviderPass({
+              passSnapshot: snapshot,
+              attachImage: false,
+              passDegradedReasons: degradedReasons,
+              nativeWebSearch: false,
+              passWebSources: webSources,
+            })
+          }
+        }
       }
 
       if (!passResult) {
@@ -848,7 +1307,7 @@ export class RequestPipelineService {
       } = passResult
 
       // 若上游未上报 usage，使用本地字符估算兜底主请求的输入输出 Token
-      let estimatedUsage = !usageAccumulator.sawProviderUsage
+      let estimatedUsage = !usageAccumulator.sawProviderUsage || mapUsage.estimated
       if (!usageAccumulator.sawProviderUsage) {
         const estimatedPrompt =
           estimateTokens(prompt.system) +
@@ -873,6 +1332,7 @@ export class RequestPipelineService {
         abortController.signal,
         repairUsage,
         shouldAttachImage,
+        skipEvidenceModelRetry,
       )
       if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
         return
@@ -896,11 +1356,20 @@ export class RequestPipelineService {
         }
       }
 
-      const finalPromptTokens = usageAccumulator.promptTokens + repairUsage.promptTokens
-      const finalCompletionTokens = usageAccumulator.completionTokens + repairUsage.completionTokens
+      if (webSources.length > 0) {
+        finalAnswer = {
+          ...finalAnswer,
+          webSources,
+        }
+      }
+
+      const finalPromptTokens =
+        usageAccumulator.promptTokens + mapUsage.promptTokens + repairUsage.promptTokens
+      const finalCompletionTokens =
+        usageAccumulator.completionTokens + mapUsage.completionTokens + repairUsage.completionTokens
       const finalTotalTokens = Math.max(
         finalPromptTokens + finalCompletionTokens,
-        usageAccumulator.totalTokens + repairUsage.totalTokens,
+        usageAccumulator.totalTokens + mapUsage.totalTokens + repairUsage.totalTokens,
       )
       estimatedUsage = estimatedUsage || repairUsage.estimated
 
@@ -980,6 +1449,85 @@ export class RequestPipelineService {
     }
   }
 
+  /**
+   * M3 长文分段 map 阶段：最多 3 路并发提炼各分片摘要，每完成一节发送 progress 进度并支持随时取消。
+   */
+  private async runSegmentedMapPhase(params: {
+    record: ManagedRequestRecord
+    segments: readonly DocumentSegment[]
+    documentTitle: string
+    profile: NonNullable<ReturnType<SettingsService['getActiveProfile']>>
+    translationTargetLanguage: string
+    signal: AbortSignal
+    mapUsage: {
+      promptTokens: number
+      completionTokens: number
+      totalTokens: number
+      estimated: boolean
+    }
+  }): Promise<Array<{ index: number; heading?: string; summary: string }>> {
+    const total = params.segments.length
+    const results: Array<{ index: number; heading?: string; summary: string }> = new Array(total)
+    let nextCursor = 0
+    let completed = 0
+    let concurrency = Math.min(MAX_MAP_CONCURRENCY, total)
+
+    const worker = async (): Promise<void> => {
+      while (!params.signal.aborted && this.isCurrentRequest(params.record.requestId)) {
+        const idx = nextCursor
+        if (idx >= total) break
+        nextCursor += 1
+        const segment = params.segments[idx]!
+        const mapPrompt = buildSegmentMapPrompt({
+          segment,
+          actionId: params.record.actionId,
+          documentTitle: params.documentTitle,
+          translationTargetLanguage: params.translationTargetLanguage,
+        })
+
+        let summary: string
+        try {
+          summary = await this.collectStreamText(
+            {
+              profile: params.profile,
+              system: mapPrompt.system,
+              messages: mapPrompt.messages,
+              maxOutputTokens: Math.min(params.profile.maxOutputTokens, 768),
+              temperature: Math.min(params.profile.temperature, 0.5),
+              jsonMode: false,
+              stream: false,
+            },
+            params.signal,
+            params.mapUsage,
+          )
+        } catch (err) {
+          if (params.signal.aborted || isAbortError(err)) return
+          if (err instanceof GlossaeError && err.appError.code === 'E_PROVIDER_RATE_LIMIT') {
+            concurrency = Math.max(1, concurrency - 1)
+          }
+          throw err
+        }
+
+        if (params.signal.aborted || !this.isCurrentRequest(params.record.requestId)) return
+        results[idx] = {
+          index: segment.index,
+          ...(segment.heading ? { heading: segment.heading } : {}),
+          summary: summary.trim() || sliceByCodePoints(segment.text, 240),
+        }
+        completed += 1
+        this.callbacks.sendAiDelta({
+          requestId: params.record.requestId,
+          type: 'progress',
+          completed,
+          total,
+        })
+      }
+    }
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()))
+    return results.filter(Boolean)
+  }
+
   private async finalizeAndVerifyAnswer(
     record: ManagedRequestRecord,
     snapshot: ContextSnapshot,
@@ -992,6 +1540,7 @@ export class RequestPipelineService {
       estimated: boolean
     },
     usedVisionImage = false,
+    skipEvidenceModelRetry = false,
   ): Promise<AnswerPayload> {
     const fallbackTitle = this.getFallbackTitle(snapshot)
     let modelRetryUsed = false
@@ -1036,8 +1585,11 @@ export class RequestPipelineService {
 
     let answer = parsed.answer
 
-    // AC-41：视觉通道无 OCR 文本时跳过文本证据匹配，直接标 evidenceUnverified = true 且置信度降至 low
-    if (usedVisionImage && snapshot.origin === 'capture' && !snapshot.selection.trim()) {
+    // AC-41：视觉通道无 OCR 文本或页面抓取失败降级时，跳过文本证据匹配与证据模型重试，直接标 low + evidenceUnverified
+    if (
+      skipEvidenceModelRetry ||
+      (usedVisionImage && snapshot.origin === 'capture' && !snapshot.selection.trim())
+    ) {
       return {
         ...answer,
         confidence: 'low',

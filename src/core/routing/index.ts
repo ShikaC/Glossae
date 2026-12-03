@@ -1,6 +1,12 @@
 import { createAppError, type AppError } from '../errors'
 
 export {
+  extractSearchQueryFromContext,
+  extractUrlFromSelection,
+  splitDocumentIntoSegments,
+  type DocumentSegment,
+} from './segmentation'
+export {
   applyUsageFailure,
   applyUsageSuccess,
   createEmptyModelUsageStats,

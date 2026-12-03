@@ -136,6 +136,9 @@ export class OpenAiCompatibleProvider implements ProviderPort {
       if (useJsonMode) {
         body.response_format = { type: 'json_object' }
       }
+      if (request.enableNativeWebSearch) {
+        body.web_search_options = { search_context_size: 'medium' }
+      }
 
       const { response, clearTotalTimeout, controller } = await fetchWithRetryAndTimeout({
         url,

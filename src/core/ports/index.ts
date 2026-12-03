@@ -1,9 +1,10 @@
+import type { WebSourceRef } from '../answer/index'
 import type { CaptureDisplayRect, CaptureSession, DisplayGeometry } from '../capture/index'
 import type { Rect, SelectionSnapshot } from '../context/index'
 import type { AppError } from '../errors'
 import type { GlossaryEntry } from '../glossary/index'
 import type { ModelProfile } from '../routing/index'
-import type { PermissionStatus } from '../settings/index'
+import type { PermissionStatus, WebSearchProvider } from '../settings/index'
 
 /**
  * 平台与外部依赖端口接口集合（12 个端口），对应 PROJECT-SPEC.md 8.2、8.6、8.7、8.8。
@@ -60,6 +61,8 @@ export interface ProviderRequest {
   temperature: number
   jsonMode: boolean
   stream?: boolean
+  /** M3 混合联网：仅当用户选择 native 模式时向支持原生联网的模型端点透传搜索工具声明 */
+  enableNativeWebSearch?: boolean
 }
 
 export interface ProviderTestResult {
@@ -114,4 +117,28 @@ export interface SecretPort {
 export interface PermissionPort {
   getStatus(): PermissionStatus
   request(kind: 'accessibility' | 'screen'): Promise<PermissionStatus>
+}
+
+export interface WebPageExtractResult {
+  title: string
+  url: string
+  text: string
+  siteName?: string
+}
+
+export interface PageFetchPort {
+  fetchUrl(url: string, signal?: AbortSignal): Promise<WebPageExtractResult>
+  extractFromHtml(html: string, url: string, fallbackTitle?: string): WebPageExtractResult
+}
+
+export interface WebSearchOptions {
+  provider: WebSearchProvider
+  maxResults: number
+  searxngBaseUrl?: string
+  apiKey?: string | null
+  signal?: AbortSignal
+}
+
+export interface WebSearchPort {
+  search(query: string, options: WebSearchOptions): Promise<WebSourceRef[]>
 }

@@ -17,6 +17,7 @@ import {
 import {
   CURRENT_CONFIG_VERSION,
   DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
+  DEFAULT_WEB_SEARCH_SETTINGS,
   isValidObsidianFileNameTemplate,
   isValidObsidianRelativeFolder,
   type AppSettings,
@@ -27,6 +28,10 @@ import {
   type RuntimeConfigView,
   type SecretRecord,
   type SettingsPatch,
+  type WebSearchRuntimeView,
+  type WebSearchSettings,
+  type WebSearchSettingsInput,
+  type WebSearchSettingsView,
 } from '../core/settings/index'
 
 /**
@@ -201,9 +206,84 @@ export const shortcutSettingsSchema = z.object({
   closePanel: z.string().trim().min(1),
 })
 
+export const webSearchModeSchema = z.enum(['off', 'builtin', 'native'])
+export const webSearchTriggerSchema = z.enum(['manual', 'auto'])
+export const webSearchProviderSchema = z.enum(['duckduckgo', 'searxng', 'tavily', 'brave'])
+
+const optionalHttpUrlSchema = z
+  .string()
+  .trim()
+  .refine(
+    (value) => {
+      if (!value) return true
+      try {
+        const parsed = new URL(value)
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+      } catch {
+        return false
+      }
+    },
+    { message: 'SearXNG 地址只允许 http 或 https 协议' },
+  )
+
+export const webSearchSettingsInputSchema: z.ZodType<WebSearchSettingsInput> = z.object({
+  mode: webSearchModeSchema.default(DEFAULT_WEB_SEARCH_SETTINGS.mode),
+  trigger: webSearchTriggerSchema.default(DEFAULT_WEB_SEARCH_SETTINGS.trigger),
+  provider: webSearchProviderSchema.default(DEFAULT_WEB_SEARCH_SETTINGS.provider),
+  searxngBaseUrl: optionalHttpUrlSchema.default(DEFAULT_WEB_SEARCH_SETTINGS.searxngBaseUrl),
+  fallbackToBuiltin: z.boolean().default(DEFAULT_WEB_SEARCH_SETTINGS.fallbackToBuiltin),
+  maxResults: z.number().int().min(1).max(8).default(DEFAULT_WEB_SEARCH_SETTINGS.maxResults),
+})
+
+export const webSearchSettingsSchema: z.ZodType<WebSearchSettings> = z.object({
+  mode: webSearchModeSchema.default(DEFAULT_WEB_SEARCH_SETTINGS.mode),
+  trigger: webSearchTriggerSchema.default(DEFAULT_WEB_SEARCH_SETTINGS.trigger),
+  provider: webSearchProviderSchema.default(DEFAULT_WEB_SEARCH_SETTINGS.provider),
+  searxngBaseUrl: optionalHttpUrlSchema.default(DEFAULT_WEB_SEARCH_SETTINGS.searxngBaseUrl),
+  apiKeyRef: z.string().trim().min(1).nullable().default(null),
+  fallbackToBuiltin: z.boolean().default(DEFAULT_WEB_SEARCH_SETTINGS.fallbackToBuiltin),
+  maxResults: z.number().int().min(1).max(8).default(DEFAULT_WEB_SEARCH_SETTINGS.maxResults),
+})
+
+export const webSearchSettingsViewSchema: z.ZodType<WebSearchSettingsView> = z.object({
+  mode: webSearchModeSchema,
+  trigger: webSearchTriggerSchema,
+  provider: webSearchProviderSchema,
+  searxngBaseUrl: optionalHttpUrlSchema,
+  apiKeyLastFour: z.string().nullable(),
+  fallbackToBuiltin: z.boolean(),
+  maxResults: z.number().int().min(1).max(8),
+})
+
+export const webSearchRuntimeViewSchema: z.ZodType<WebSearchRuntimeView> = z.object({
+  mode: webSearchModeSchema,
+  trigger: webSearchTriggerSchema,
+  provider: webSearchProviderSchema,
+  enabled: z.boolean(),
+})
+
 export const searchSettingsSchema = z.object({
   engines: z.array(searchEngineSchema),
   activeEngineId: z.string().trim().min(1).nullable(),
+  webSearch: webSearchSettingsSchema.default({ ...DEFAULT_WEB_SEARCH_SETTINGS }),
+})
+
+export const searchSettingsInputSchema = z.object({
+  engines: z.array(searchEngineSchema),
+  activeEngineId: z.string().trim().min(1).nullable(),
+  webSearch: webSearchSettingsInputSchema.optional(),
+})
+
+export const searchSettingsViewSchema = z.object({
+  engines: z.array(searchEngineSchema),
+  activeEngineId: z.string().trim().min(1).nullable(),
+  webSearch: webSearchSettingsViewSchema,
+})
+
+export const searchRuntimeViewSchema = z.object({
+  engines: z.array(searchEngineSchema),
+  activeEngineId: z.string().trim().min(1).nullable(),
+  webSearch: webSearchRuntimeViewSchema,
 })
 
 export const knowledgeStatusSchema: z.ZodType<KnowledgeStatus> = z.object({
@@ -276,7 +356,7 @@ export const appSettingsViewSchema: z.ZodType<AppSettingsView> = z.object({
   context: contextSettingsSchema,
   knowledge: knowledgeSettingsSchema,
   shortcuts: shortcutSettingsSchema,
-  search: searchSettingsSchema,
+  search: searchSettingsViewSchema,
   excludedApps: z.array(z.string().trim().min(1)),
   knowledgeStatus: knowledgeStatusSchema,
 })
@@ -291,7 +371,7 @@ export const runtimeConfigViewSchema: z.ZodType<RuntimeConfigView> = z.object({
     hasActiveProfile: z.boolean(),
     activeProfileVision: z.boolean(),
   }),
-  search: searchSettingsSchema,
+  search: searchRuntimeViewSchema,
   knowledge: z.object({
     jsonlPath: z.string(),
     obsidian: obsidianSettingsSchema,
@@ -321,9 +401,10 @@ export const settingsPatchSchema: z.ZodType<SettingsPatch> = z
     context: contextSettingsSchema.optional(),
     knowledge: knowledgeSettingsSchema.optional(),
     shortcuts: shortcutSettingsSchema.optional(),
-    search: searchSettingsSchema.optional(),
+    search: searchSettingsInputSchema.optional(),
     excludedApps: z.array(z.string().trim().min(1)).optional(),
     apiKeyWrites: z.array(apiKeyWriteSchema).optional(),
+    webSearchApiKeyWrite: z.object({ apiKey: z.string() }).optional(),
   })
   .strict()
 
@@ -370,6 +451,7 @@ export function createDefaultPersistedSettings(): PersistedSettings {
     search: {
       engines: createDefaultSearchEngines(),
       activeEngineId: null,
+      webSearch: { ...DEFAULT_WEB_SEARCH_SETTINGS },
     },
     excludedApps: [],
     secrets: {},

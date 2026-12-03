@@ -1,7 +1,9 @@
 import path from 'node:path'
 import { app, Menu, nativeTheme, Tray } from 'electron'
-import type { SelectionSnapshot } from '@contracts/types'
-import type { CapturePort, OcrPort } from '@core/ports/index'
+import type { SelectionSnapshot, WebSourceRef } from '@contracts/types'
+import { buildSingleDisplayRectFromDip } from '@core/capture/index'
+import { extractSurroundingFromOcr } from '@core/context/index'
+import type { CapturePort, OcrPort, WebSearchPort } from '@core/ports/index'
 import { bindRouterToElectronIpc, createElectronIpcPlatformHelpers } from './ipc/electron-ipc'
 import { createAppIpcRouter } from './ipc/handlers'
 import {
@@ -11,10 +13,12 @@ import {
 } from './platform/capture'
 import { ElectronHotkeyAdapter } from './platform/hotkey'
 import { GutenOcrAdapter } from './platform/ocr'
+import { SafePageFetchAdapter } from './platform/page-fetch'
 import { ElectronPermissionAdapter } from './platform/permission'
 import { ElectronSecretAdapter } from './platform/secret'
 import { ElectronSelectionAdapter } from './platform/selection'
 import { createTrayNativeImage } from './platform/tray-icon'
+import { HybridWebSearchAdapter } from './platform/web-search'
 import { ElectronWindowAdapter } from './platform/window'
 import { CompositeProviderAdapter } from './providers/registry'
 import { CaptureService } from './services/capture'
@@ -235,6 +239,69 @@ function bootstrapMainProcess(): void {
     }, 450)
   }
 
+  // M2/M3 截图、本地 OCR、安全网页抓取与混合联网搜索适配器
+  const baseCapturePort = new ElectronCaptureAdapter(logger)
+  const baseOcrPort = new GutenOcrAdapter(logger)
+  const pageFetchPort = new SafePageFetchAdapter({
+    allowLoopbackForTest: process.env.GLOSSAE_E2E_HOOKS === '1',
+    logger,
+  })
+  const baseWebSearchPort = new HybridWebSearchAdapter({ logger })
+
+  let e2eMockCapturePng: string | null = null
+  let e2eMockOcrText: string | null = null
+  let e2eMockOcrError: string | null = null
+  let e2eMockWebSearchResults: WebSourceRef[] | null = null
+
+  const capturePort: CapturePort =
+    process.env.GLOSSAE_E2E_HOOKS === '1'
+      ? {
+          getDisplays: () => baseCapturePort.getDisplays(),
+          captureAndCompose: async (session, displayRects) => {
+            if (e2eMockCapturePng) return e2eMockCapturePng
+            return baseCapturePort.captureAndCompose(session, displayRects)
+          },
+        }
+      : baseCapturePort
+
+  const ocrPort: OcrPort =
+    process.env.GLOSSAE_E2E_HOOKS === '1'
+      ? {
+          recognize: async (imageDataUrl, languages) => {
+            if (e2eMockOcrError) {
+              throw new Error(e2eMockOcrError)
+            }
+            if (e2eMockOcrText !== null) {
+              return e2eMockOcrText
+            }
+            return baseOcrPort.recognize(imageDataUrl, languages)
+          },
+        }
+      : baseOcrPort
+
+  const webSearchPort: WebSearchPort =
+    process.env.GLOSSAE_E2E_HOOKS === '1'
+      ? {
+          search: async (query, options) => {
+            if (e2eMockWebSearchResults !== null) {
+              return e2eMockWebSearchResults.slice(0, options.maxResults)
+            }
+            return baseWebSearchPort.search(query, options)
+          },
+        }
+      : baseWebSearchPort
+
+  const effectivePermissionPort =
+    process.env.GLOSSAE_E2E_HOOKS === '1'
+      ? {
+          getStatus: () => ({
+            ...permissionPort.getStatus(),
+            screen: e2eMockCapturePng ? ('granted' as const) : permissionPort.getStatus().screen,
+          }),
+          request: (kind: 'accessibility' | 'screen') => permissionPort.request(kind),
+        }
+      : permissionPort
+
   const selectionService = new SelectionContextService({
     settingsService,
     onSelectionShow: (selection, context) => {
@@ -248,11 +315,71 @@ function bootstrapMainProcess(): void {
       stopToolbarAppWatch()
       windowManager?.hideToolbar(selectionId)
     },
+    captureSurroundingL2: async (selection) => {
+      // E2E 模式下除非显式测试，不跑真实屏幕 L2 抓拍以保持测试稳定快速
+      if (process.env.GLOSSAE_E2E_HOOKS === '1') {
+        return { surrounding: null }
+      }
+      const perm = effectivePermissionPort.getStatus()
+      if (perm.screen === 'denied') {
+        return { surrounding: null, skippedForPermission: true }
+      }
+      if (!selection.bounds) {
+        return { surrounding: null }
+      }
+      try {
+        const displays = capturePort.getDisplays()
+        const primary = displays.find((d) => d.isPrimary) ?? displays[0]
+        if (!primary) return { surrounding: null }
+        const scale = primary.scaleFactor > 0 ? primary.scaleFactor : 1
+        const dispDipW = Math.round(primary.bounds.width / scale)
+        const dispDipH = Math.round(primary.bounds.height / scale)
+        const dispDipX = Math.round(primary.bounds.x / scale)
+        const dispDipY = Math.round(primary.bounds.y / scale)
+
+        // 取选区上下各 180px、左右宽 720px 的轻量条带，避免整屏 OCR 拖慢速度
+        const localCenterX = selection.bounds.x - dispDipX + selection.bounds.width / 2
+        const localCenterY = selection.bounds.y - dispDipY + selection.bounds.height / 2
+        const stripW = Math.min(dispDipW, 760)
+        const stripH = Math.min(dispDipH, 360)
+        const stripRect = buildSingleDisplayRectFromDip(
+          {
+            x: Math.max(0, Math.min(dispDipW - stripW, localCenterX - stripW / 2)),
+            y: Math.max(0, Math.min(dispDipH - stripH, localCenterY - stripH / 2)),
+            width: stripW,
+            height: stripH,
+          },
+          primary,
+        )
+        if (!stripRect) return { surrounding: null }
+
+        const pngDataUrl = await capturePort.captureAndCompose(
+          {
+            sessionId: `l2-${selection.id}`,
+            displays,
+            mode: 'region',
+            sourceApp: selection.sourceApp,
+            sourceAppId: selection.sourceAppId ?? null,
+            sourceTitle: selection.windowTitle ?? null,
+            imageRevision: 1,
+            ocrRevision: 1,
+            createdAt: selection.capturedAt,
+          },
+          [stripRect],
+        )
+        const ocrLangs = settingsService.getSettingsView().context.ocrLanguages
+        const recognized = await ocrPort.recognize(pngDataUrl, ocrLangs)
+        return { surrounding: extractSurroundingFromOcr(recognized, selection.text, 300) }
+      } catch {
+        return { surrounding: null }
+      }
+    },
   })
 
   const platformHelpers = createElectronIpcPlatformHelpers(windowManager)
 
   let searchServiceRef: SearchService | null = null
+  let requestPipelineRef: RequestPipelineService | null = null
   searchViewController = new SearchViewController({
     onStatePatch: (patch) => {
       searchServiceRef?.syncFromView(patch)
@@ -266,6 +393,10 @@ function bootstrapMainProcess(): void {
   const searchService = new SearchService({
     settingsService,
     selectionService,
+    pageFetchPort,
+    onExplainPage: (params) => {
+      requestPipelineRef?.runPageExplain(params)
+    },
     openSettingsWindow: (section) => {
       windowManager?.openSettings(section)
     },
@@ -301,6 +432,15 @@ function bootstrapMainProcess(): void {
         windowManager?.sendToSurface('search', 'search:state', state)
       },
       setPinned: (pinned) => windowManager?.setSearchPinned(pinned) ?? pinned,
+      extractCurrentHtml: async () => {
+        if (!searchViewController) {
+          throw new Error('搜索页面视图尚未初始化')
+        }
+        return searchViewController.extractCurrentHtml()
+      },
+      sendExtracted: (payload) => {
+        windowManager?.sendToSurface('search', 'search:extracted', payload)
+      },
     },
   })
   searchServiceRef = searchService
@@ -310,55 +450,14 @@ function bootstrapMainProcess(): void {
     logger,
   })
 
-  // M2 截图与本地 OCR 适配器（在 E2E 模式下允许注入可编程桩以稳定复现无权限/无模型环境场景）
-  const baseCapturePort = new ElectronCaptureAdapter(logger)
-  const baseOcrPort = new GutenOcrAdapter(logger)
-  let e2eMockCapturePng: string | null = null
-  let e2eMockOcrText: string | null = null
-  let e2eMockOcrError: string | null = null
-
-  const capturePort: CapturePort =
-    process.env.GLOSSAE_E2E_HOOKS === '1'
-      ? {
-          getDisplays: () => baseCapturePort.getDisplays(),
-          captureAndCompose: async (session, displayRects) => {
-            if (e2eMockCapturePng) return e2eMockCapturePng
-            return baseCapturePort.captureAndCompose(session, displayRects)
-          },
-        }
-      : baseCapturePort
-
-  const ocrPort: OcrPort =
-    process.env.GLOSSAE_E2E_HOOKS === '1'
-      ? {
-          recognize: async (imageDataUrl, languages) => {
-            if (e2eMockOcrError) {
-              throw new Error(e2eMockOcrError)
-            }
-            if (e2eMockOcrText !== null) {
-              return e2eMockOcrText
-            }
-            return baseOcrPort.recognize(imageDataUrl, languages)
-          },
-        }
-      : baseOcrPort
-
-  const effectivePermissionPort =
-    process.env.GLOSSAE_E2E_HOOKS === '1'
-      ? {
-          getStatus: () => ({
-            ...permissionPort.getStatus(),
-            screen: e2eMockCapturePng ? ('granted' as const) : permissionPort.getStatus().screen,
-          }),
-          request: (kind: 'accessibility' | 'screen') => permissionPort.request(kind),
-        }
-      : permissionPort
-
   const requestPipeline = new RequestPipelineService({
     settingsService,
     selectionService,
     providerPort,
     windowPort,
+    pageFetchPort,
+    webSearchPort,
+    getWebSearchApiKey: () => settingsService.getDecryptedWebSearchApiKey(),
     usageService,
     logger,
     callbacks: {
@@ -394,6 +493,7 @@ function bootstrapMainProcess(): void {
         (await captureServiceRef?.resolveOcrForVisionFallback(sessionId)) ?? null,
     },
   })
+  requestPipelineRef = requestPipeline
 
   const captureService = new CaptureService({
     settingsService,
@@ -467,6 +567,7 @@ function bootstrapMainProcess(): void {
     settingsService,
     permissionPort: effectivePermissionPort,
     providerPort,
+    webSearchPort,
     selectionService,
     requestPipeline,
     searchService,
@@ -532,6 +633,7 @@ function bootstrapMainProcess(): void {
           startCapture: () => Promise<{ sessionId: string; displayCount: number }>
           setMockCapturePng: (dataUrl: string | null) => void
           setMockOcrResult: (opts: { text?: string | null; error?: string | null }) => void
+          setMockWebSearchResults: (results: WebSourceRef[] | null) => void
           hasActiveCaptureSession: (sessionId: string) => boolean
         }
       }
@@ -575,6 +677,9 @@ function bootstrapMainProcess(): void {
         e2eMockOcrText = opts.text ?? null
         e2eMockOcrError = opts.error ?? null
       },
+      setMockWebSearchResults: (results) => {
+        e2eMockWebSearchResults = results
+      },
       hasActiveCaptureSession: (sessionId) => captureService.hasActiveSession(sessionId),
     }
   }
@@ -593,7 +698,7 @@ function bootstrapMainProcess(): void {
     }, 300)
   }
 
-  logger.info('app', { message: 'Glossae M2 main process ready' })
+  logger.info('app', { message: 'Glossae M3 main process ready' })
 }
 
 function createAppTray(

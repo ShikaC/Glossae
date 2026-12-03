@@ -38,9 +38,12 @@ export {
 } from '../core/review/index'
 export {
   createEmptyModelUsageStats,
+  decideTextRoute,
+  extractUrlFromSelection,
   formatTokenCount,
   MIN_AVAILABLE_CONTEXT_WINDOW,
   MODEL_PROFILE_DEFAULTS,
+  splitDocumentIntoSegments,
   validateModelProfileInput,
 } from '../core/routing/index'
 export {

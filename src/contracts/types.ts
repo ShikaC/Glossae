@@ -19,6 +19,7 @@ export type {
   RequestKind,
   ResultOpenPayload,
   StreamingAnswerPreview,
+  WebSourceRef,
 } from '../core/answer/index'
 export type {
   CaptureCompletion,
@@ -96,7 +97,10 @@ export type {
   PersistedSettings,
   ResolvedUiLanguage,
   RuntimeConfigView,
+  SearchRuntimeView,
   SearchSettings,
+  SearchSettingsInput,
+  SearchSettingsView,
   SecretRecord,
   SelectionTriggerMode,
   SettingsPatch,
@@ -104,4 +108,11 @@ export type {
   ShortcutSettings,
   ThemeSetting,
   UiLanguageSetting,
+  WebSearchMode,
+  WebSearchProvider,
+  WebSearchRuntimeView,
+  WebSearchSettings,
+  WebSearchSettingsInput,
+  WebSearchSettingsView,
+  WebSearchTrigger,
 } from '../core/settings/index'

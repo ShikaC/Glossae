@@ -76,9 +76,66 @@ export interface ShortcutSettings {
   closePanel: string
 }
 
+export type WebSearchMode = 'off' | 'builtin' | 'native'
+export type WebSearchTrigger = 'manual' | 'auto'
+export type WebSearchProvider = 'duckduckgo' | 'searxng' | 'tavily' | 'brave'
+
+export interface WebSearchSettingsInput {
+  mode: WebSearchMode
+  trigger: WebSearchTrigger
+  provider: WebSearchProvider
+  searxngBaseUrl: string
+  fallbackToBuiltin: boolean
+  maxResults: number
+}
+
+export interface WebSearchSettings extends WebSearchSettingsInput {
+  apiKeyRef: string | null
+}
+
+export interface WebSearchSettingsView extends WebSearchSettingsInput {
+  apiKeyLastFour: string | null
+}
+
+export interface WebSearchRuntimeView {
+  mode: WebSearchMode
+  trigger: WebSearchTrigger
+  provider: WebSearchProvider
+  enabled: boolean
+}
+
+export const DEFAULT_WEB_SEARCH_SETTINGS: WebSearchSettings = {
+  mode: 'off',
+  trigger: 'manual',
+  provider: 'duckduckgo',
+  searxngBaseUrl: '',
+  apiKeyRef: null,
+  fallbackToBuiltin: true,
+  maxResults: 5,
+}
+
 export interface SearchSettings {
   engines: SearchEngine[]
   activeEngineId: string | null
+  webSearch: WebSearchSettings
+}
+
+export interface SearchSettingsView {
+  engines: SearchEngine[]
+  activeEngineId: string | null
+  webSearch: WebSearchSettingsView
+}
+
+export interface SearchSettingsInput {
+  engines: SearchEngine[]
+  activeEngineId: string | null
+  webSearch?: WebSearchSettingsInput
+}
+
+export interface SearchRuntimeView {
+  engines: SearchEngine[]
+  activeEngineId: string | null
+  webSearch: WebSearchRuntimeView
 }
 
 export interface AppSettings {
@@ -103,8 +160,9 @@ export interface PersistedSettings extends AppSettings {
   secrets: Record<string, SecretRecord>
 }
 
-export interface AppSettingsView extends Omit<AppSettings, 'profiles'> {
+export interface AppSettingsView extends Omit<AppSettings, 'profiles' | 'search'> {
   profiles: ModelProfileView[]
+  search: SearchSettingsView
   knowledgeStatus: KnowledgeStatus
 }
 
@@ -118,7 +176,7 @@ export interface RuntimeConfigView {
     hasActiveProfile: boolean
     activeProfileVision: boolean
   }
-  search: AppSettings['search']
+  search: SearchRuntimeView
   knowledge: {
     jsonlPath: string
     obsidian: AppSettings['knowledge']['obsidian']
@@ -131,9 +189,11 @@ export interface ApiKeyWrite {
   apiKey: string
 }
 
-export type SettingsPatch = Omit<Partial<AppSettings>, 'profiles' | 'configVersion'> & {
+export type SettingsPatch = Omit<Partial<AppSettings>, 'profiles' | 'search' | 'configVersion'> & {
   profiles?: ModelProfileInput[]
+  search?: SearchSettingsInput
   apiKeyWrites?: ApiKeyWrite[]
+  webSearchApiKeyWrite?: { apiKey: string }
 }
 
 /**

@@ -23,6 +23,7 @@ import { validateModelProfileInput } from '@core/routing/index'
 import {
   CURRENT_CONFIG_VERSION,
   DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
+  DEFAULT_WEB_SEARCH_SETTINGS,
   extractApiKeyLastFour,
   isValidObsidianFileNameTemplate,
   isValidObsidianRelativeFolder,
@@ -98,13 +99,31 @@ export class SettingsService {
       }
     })
 
-    const { secrets: _secrets, profiles: _rawProfiles, ...appFields } = this.state
+    const {
+      secrets: _secrets,
+      profiles: _rawProfiles,
+      search: rawSearch,
+      ...appFields
+    } = this.state
     void _secrets
     void _rawProfiles
+
+    const webSearch = rawSearch.webSearch ?? DEFAULT_WEB_SEARCH_SETTINGS
+    const webSearchSecret = webSearch.apiKeyRef ? this.state.secrets[webSearch.apiKeyRef] : null
+    const { apiKeyRef: _wsRef, ...webSearchPublic } = webSearch
+    void _wsRef
 
     return {
       ...appFields,
       profiles,
+      search: {
+        engines: rawSearch.engines.map((engine) => ({ ...engine })),
+        activeEngineId: rawSearch.activeEngineId,
+        webSearch: {
+          ...webSearchPublic,
+          apiKeyLastFour: webSearchSecret ? webSearchSecret.lastFour : null,
+        },
+      },
       knowledgeStatus: this.knowledgeStatusProvider(),
     }
   }
@@ -116,6 +135,7 @@ export class SettingsService {
     const activeProfile = this.state.activeProfileId
       ? this.state.profiles.find((p) => p.id === this.state.activeProfileId)
       : undefined
+    const webSearch = this.state.search.webSearch ?? DEFAULT_WEB_SEARCH_SETTINGS
 
     return {
       language: this.state.language,
@@ -130,6 +150,12 @@ export class SettingsService {
       search: {
         activeEngineId: this.state.search.activeEngineId,
         engines: this.state.search.engines.map((engine) => ({ ...engine })),
+        webSearch: {
+          mode: webSearch.mode,
+          trigger: webSearch.trigger,
+          provider: webSearch.provider,
+          enabled: webSearch.mode !== 'off',
+        },
       },
       knowledge: {
         jsonlPath: path.join(this.userDataDir, 'glossary.jsonl'),
@@ -146,6 +172,17 @@ export class SettingsService {
     const profile = this.state.profiles.find((p) => p.id === profileId)
     if (!profile) return null
     const record = this.state.secrets[profile.apiKeyRef]
+    if (!record) return null
+    return this.secretPort.decrypt(record.ciphertext)
+  }
+
+  /**
+   * 仅供主进程联网搜索适配器读取解密后的商业搜索 API Key（Tavily / Brave），严禁进入 IPC 或日志。
+   */
+  getDecryptedWebSearchApiKey(): string | null {
+    const ref = this.state.search.webSearch?.apiKeyRef
+    if (!ref) return null
+    const record = this.state.secrets[ref]
     if (!record) return null
     return this.secretPort.decrypt(record.ciphertext)
   }
@@ -252,6 +289,49 @@ export class SettingsService {
       }
     }
 
+    // 2.5 合并 search.webSearch 与 webSearchApiKeyWrite（保留既有 apiKeyRef，清除时同步删除密文）
+    const existingWebSearch = this.state.search.webSearch ?? DEFAULT_WEB_SEARCH_SETTINGS
+    const nextWebSearch = {
+      ...existingWebSearch,
+      ...(patch.search?.webSearch ?? {}),
+      apiKeyRef: existingWebSearch.apiKeyRef,
+    }
+    if (patch.webSearchApiKeyWrite !== undefined) {
+      const trimmedKey = patch.webSearchApiKeyWrite.apiKey.trim()
+      if (!trimmedKey) {
+        if (nextWebSearch.apiKeyRef) {
+          delete nextSecrets[nextWebSearch.apiKeyRef]
+          nextWebSearch.apiKeyRef = null
+        }
+      } else {
+        const lastFour = extractApiKeyLastFour(trimmedKey)
+        if (!lastFour) {
+          if (nextWebSearch.apiKeyRef) {
+            delete nextSecrets[nextWebSearch.apiKeyRef]
+            nextWebSearch.apiKeyRef = null
+          }
+        } else {
+          const ref = nextWebSearch.apiKeyRef ?? `websearch_${randomUUID()}`
+          nextWebSearch.apiKeyRef = ref
+          nextSecrets[ref] = {
+            ciphertext: this.secretPort.encrypt(trimmedKey),
+            lastFour,
+          }
+        }
+      }
+    }
+
+    const nextSearch = patch.search
+      ? {
+          engines: patch.search.engines,
+          activeEngineId: patch.search.activeEngineId,
+          webSearch: nextWebSearch,
+        }
+      : {
+          ...this.state.search,
+          webSearch: nextWebSearch,
+        }
+
     // 3. 校验知识库 Obsidian 路径安全边界（防路径穿越）
     const nextKnowledge = patch.knowledge ?? this.state.knowledge
     if (!isValidObsidianRelativeFolder(nextKnowledge.obsidian.folder)) {
@@ -290,7 +370,7 @@ export class SettingsService {
       context: patch.context ?? this.state.context,
       knowledge: nextKnowledge,
       shortcuts: patch.shortcuts ?? this.state.shortcuts,
-      search: patch.search ?? this.state.search,
+      search: nextSearch,
       excludedApps: patch.excludedApps ?? this.state.excludedApps,
       secrets: nextSecrets,
     }

@@ -97,13 +97,16 @@ export class AnthropicMessagesProvider implements ProviderPort {
       this.httpOptions?.firstTokenTimeoutMs ?? DEFAULT_HTTP_OPTIONS.firstTokenTimeoutMs
 
     const useStream = request.stream ?? true
-    const body = {
+    const body: Record<string, unknown> = {
       model: request.profile.model,
       stream: useStream,
       system: request.system,
       max_tokens: request.maxOutputTokens,
       temperature: request.temperature,
       messages: buildAnthropicMessages(request),
+    }
+    if (request.enableNativeWebSearch) {
+      body.tools = [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }]
     }
 
     const { response, clearTotalTimeout, controller } = await fetchWithRetryAndTimeout({

@@ -108,6 +108,49 @@ export function sliceByCodePoints(text: string, maxLen: number): string {
 }
 
 /**
+ * 从 L2 窗口条带 OCR 文本中按选区定位并截取前后各 radiusChars 字符（M3 6.3）。
+ * 无法定位时返回 null（交由调用方跳过 L2）。
+ */
+export function extractSurroundingFromOcr(
+  ocrText: string,
+  selection: string,
+  radiusChars = 300,
+): string | null {
+  const cleanOcr = ocrText.trim()
+  const cleanSel = selection.trim()
+  if (!cleanOcr || !cleanSel) return null
+
+  let idx = cleanOcr.indexOf(cleanSel)
+  let matchLen = cleanSel.length
+
+  if (idx < 0) {
+    const lowerOcr = cleanOcr.toLowerCase()
+    const lowerSel = cleanSel.toLowerCase()
+    idx = lowerOcr.indexOf(lowerSel)
+  }
+
+  if (idx < 0) {
+    // 尝试按压缩空白后的短锚点匹配
+    const compactSel = cleanSel.replace(/\s+/g, ' ').slice(0, 24)
+    if (compactSel.length >= 2) {
+      idx = cleanOcr.toLowerCase().indexOf(compactSel.toLowerCase())
+      matchLen = compactSel.length
+    }
+  }
+
+  if (idx < 0) return null
+
+  const beforeChars = Array.from(cleanOcr.slice(0, idx))
+  const matchedChars = Array.from(cleanOcr.slice(idx, idx + matchLen))
+  const afterChars = Array.from(cleanOcr.slice(idx + matchLen))
+
+  const left = beforeChars.slice(-radiusChars).join('')
+  const right = afterChars.slice(0, radiusChars).join('')
+  const combined = `${left}${matchedChars.join('')}${right}`.trim()
+  return combined.length > cleanSel.length ? combined : null
+}
+
+/**
  * 估算文本 token 数，严格遵循 PROJECT-SPEC.md 6.3 公式（误差允许在 ±20% 内）。
  */
 export function estimateTokens(text: string): number {

@@ -367,4 +367,23 @@ export class SearchViewController {
       return false
     }
   }
+
+  /**
+   * M3：只读获取当前搜索页 DOM HTML、URL 与标题，供“抓取正文”与“解释当前页面”使用（绝不修改页面）。
+   */
+  async extractCurrentHtml(): Promise<{ html: string; url: string; title: string }> {
+    const wc = this.view?.webContents
+    if (!wc || wc.isDestroyed()) {
+      throw new Error('搜索页面视图尚未就绪')
+    }
+    const payload = (await wc.executeJavaScript(
+      `(() => ({
+        html: document.documentElement ? document.documentElement.outerHTML : '',
+        url: location.href || '',
+        title: document.title || '',
+      }))()`,
+      true,
+    )) as { html: string; url: string; title: string }
+    return payload
+  }
 }

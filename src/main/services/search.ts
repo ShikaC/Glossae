@@ -1,15 +1,16 @@
-import { GlossaeError } from '@contracts/errors'
-import type { Rect, SearchState, SettingsSection } from '@contracts/types'
+import { createAppError, GlossaeError } from '@contracts/errors'
+import type { AppError, Rect, SearchState, SettingsSection } from '@contracts/types'
+import type { PageFetchPort } from '@core/ports/index'
 import { pickEffectiveSearchEngine, resolveSearchUrl } from '@core/search/index'
 import type { StructuredLogger } from './logger'
 import type { SelectionContextService } from './selection'
 import type { SettingsService } from './settings'
 
 /**
- * 主进程搜索会话与引擎调度单一权威（M1b）：
- * - 统一处理 search:open / search:show / search:update / search:navigate / search:openExternal / search:close / search:clearData
+ * 主进程搜索会话与引擎调度单一权威（M1b + M3）：
+ * - 统一处理 search:open / search:show / search:update / search:navigate / search:openExternal / search:extract / search:explainPage / search:close / search:clearData
  * - 严格遵守引擎选择、首次默认持久化、停用回退与全部停用跳转设置页规则（AC-18/19/20/48/64/66）
- * - 维护当前会话 SearchState 与 lastUrl，不直接依赖 Electron 以便纯 Node 集成测试
+ * - M3 支持在当前搜索页执行只读 DOM 正文提取与“解释当前页面”
  */
 
 export interface SearchWindowBridge {
@@ -20,12 +21,22 @@ export interface SearchWindowBridge {
   clearSessionData: () => Promise<void>
   broadcastState: (state: SearchState) => void
   setPinned: (pinned: boolean) => boolean
+  /** M3：从当前搜索 WebContentsView 读取只读 DOM HTML */
+  extractCurrentHtml?: () => Promise<{ html: string; url: string; title: string }>
+  /** M3：向搜索外壳推送 search:extracted 预览或失败状态 */
+  sendExtracted?: (payload: { title: string; url: string; text?: string; error?: AppError }) => void
 }
 
 export interface SearchServiceOptions {
   settingsService: Pick<SettingsService, 'getSettingsView' | 'updateSettings'>
   selectionService: Pick<SelectionContextService, 'getCurrent' | 'dismiss'>
   windowBridge: SearchWindowBridge
+  pageFetchPort?: PageFetchPort
+  onExplainPage?: (params: {
+    url: string
+    title: string
+    extractText: () => Promise<{ title: string; url: string; text: string }>
+  }) => void
   openSettingsWindow: (section: SettingsSection) => void
   openExternalUrl: (url: string) => Promise<void>
   logger?: StructuredLogger
@@ -49,6 +60,8 @@ export class SearchService {
   private readonly settingsService: Pick<SettingsService, 'getSettingsView' | 'updateSettings'>
   private readonly selectionService: Pick<SelectionContextService, 'getCurrent' | 'dismiss'>
   private readonly windowBridge: SearchWindowBridge
+  private readonly pageFetchPort?: PageFetchPort
+  private readonly onExplainPage?: SearchServiceOptions['onExplainPage']
   private readonly openSettingsWindow: (section: SettingsSection) => void
   private readonly openExternalUrl: (url: string) => Promise<void>
   private readonly logger?: StructuredLogger
@@ -58,6 +71,8 @@ export class SearchService {
     this.settingsService = options.settingsService
     this.selectionService = options.selectionService
     this.windowBridge = options.windowBridge
+    this.pageFetchPort = options.pageFetchPort
+    this.onExplainPage = options.onExplainPage
     this.openSettingsWindow = options.openSettingsWindow
     this.openExternalUrl = options.openExternalUrl
     this.logger = options.logger
@@ -101,7 +116,7 @@ export class SearchService {
     if (picked.shouldPersistAsDefault) {
       this.settingsService.updateSettings({
         search: {
-          ...settings.search,
+          engines: settings.search.engines,
           activeEngineId: picked.engine.id,
         },
       })
@@ -208,7 +223,7 @@ export class SearchService {
     if (picked.shouldPersistAsDefault) {
       this.settingsService.updateSettings({
         search: {
-          ...settings.search,
+          engines: settings.search.engines,
           activeEngineId: picked.engine.id,
         },
       })
@@ -285,6 +300,81 @@ export class SearchService {
 
   setPinned(pinned: boolean): boolean {
     return this.windowBridge.setPinned(pinned)
+  }
+
+  /**
+   * M3“抓取正文”：只读提取当前搜索页 DOM 正文并通过 search:extracted 推送给搜索窗口。
+   */
+  async extractCurrentPage(): Promise<void> {
+    const currentUrl = this.state.url || this.state.lastUrl || ''
+    const currentTitle = this.state.title || currentUrl
+    if (!currentUrl || !this.windowBridge.extractCurrentHtml || !this.pageFetchPort) {
+      const err = createAppError('E_SEARCH_EXTRACT_FAILED', '当前没有可提取正文的搜索页面')
+      this.windowBridge.sendExtracted?.({ title: currentTitle, url: currentUrl, error: err })
+      throw new GlossaeError(err.code, err.message)
+    }
+
+    try {
+      const snap = await this.windowBridge.extractCurrentHtml()
+      const extracted = this.pageFetchPort.extractFromHtml(
+        snap.html,
+        snap.url || currentUrl,
+        snap.title || currentTitle,
+      )
+      this.windowBridge.sendExtracted?.({
+        title: extracted.title,
+        url: extracted.url,
+        text: extracted.text,
+      })
+    } catch (err) {
+      const appErr =
+        err instanceof GlossaeError
+          ? err.appError
+          : createAppError('E_SEARCH_EXTRACT_FAILED', '未能从当前页面提取到有效正文')
+      this.windowBridge.sendExtracted?.({
+        title: currentTitle,
+        url: currentUrl,
+        error: appErr,
+      })
+      throw new GlossaeError(appErr.code, appErr.message, { retryable: appErr.retryable })
+    }
+  }
+
+  /**
+   * M3“解释当前页面”：立即打开结果面板并异步抓取当前页正文进入文档解释管线（6.6 / AC-36）。
+   */
+  explainCurrentPage(): void {
+    const currentUrl = this.state.url || this.state.lastUrl || ''
+    const currentTitle = this.state.title || currentUrl
+    if (!currentUrl) {
+      throw new GlossaeError('E_SEARCH_EXTRACT_FAILED', '当前没有可解释的搜索页面')
+    }
+    if (!this.onExplainPage) {
+      throw new GlossaeError('E_REQUEST_STATE', '页面解释管线尚未初始化')
+    }
+    const extractHtml = this.windowBridge.extractCurrentHtml
+    const pageFetchPort = this.pageFetchPort
+
+    this.onExplainPage({
+      url: currentUrl,
+      title: currentTitle,
+      extractText: async () => {
+        if (!extractHtml || !pageFetchPort) {
+          throw new GlossaeError('E_SEARCH_EXTRACT_FAILED', '页面正文提取器不可用')
+        }
+        const snap = await extractHtml()
+        const extracted = pageFetchPort.extractFromHtml(
+          snap.html,
+          snap.url || currentUrl,
+          snap.title || currentTitle,
+        )
+        return {
+          title: extracted.title,
+          url: extracted.url,
+          text: extracted.text,
+        }
+      },
+    })
   }
 
   /**

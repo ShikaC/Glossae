@@ -2,7 +2,7 @@ import path from 'node:path'
 import { type InvokeChannel } from '@contracts/channels'
 import { createAppError, GlossaeError } from '@contracts/errors'
 import type { SettingsSection } from '@contracts/types'
-import type { PermissionPort, ProviderPort } from '@core/ports/index'
+import type { PermissionPort, ProviderPort, WebSearchPort } from '@core/ports/index'
 import { validateSearchTemplate } from '@core/search/index'
 import type { CaptureService } from '../services/capture'
 import type { StructuredLogger } from '../services/logger'
@@ -15,7 +15,7 @@ import { createEmptyModelUsageStats } from '@core/routing/index'
 import { IpcRouter } from './router'
 
 /**
- * M0 + M1a + M1b + M2 阶段全部 60 个 invoke 通道的业务路由装配（不直接依赖 Electron，便于纯 Node 集成测试）。
+ * M0–M3 阶段全部 invoke 通道的业务路由装配（不直接依赖 Electron，便于纯 Node 集成测试）。
  */
 
 export interface MainIpcDependencies {
@@ -23,6 +23,7 @@ export interface MainIpcDependencies {
   settingsService: SettingsService
   permissionPort: PermissionPort
   providerPort?: ProviderPort
+  webSearchPort?: WebSearchPort
   selectionService?: SelectionContextService
   requestPipeline?: RequestPipelineService
   searchService?: SearchService
@@ -110,6 +111,56 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
     return { ok: true, resolvedUrl: check.resolvedUrl }
   })
 
+  router.register('search:testWebSearch', async (payload) => {
+    const startedAt = Date.now()
+    if (!deps.webSearchPort) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        resultCount: 0,
+        error: createAppError('E_PROVIDER_TIMEOUT', '联网搜索适配器尚未初始化'),
+      }
+    }
+    const settings = deps.settingsService.getSettingsView()
+    const ws = settings.search.webSearch
+    const query = payload?.query?.trim() || 'Electron desktop framework'
+    try {
+      const results = await deps.webSearchPort.search(query, {
+        provider: ws.provider,
+        maxResults: Math.min(3, ws.maxResults),
+        searxngBaseUrl: ws.searxngBaseUrl,
+        apiKey: deps.settingsService.getDecryptedWebSearchApiKey(),
+      })
+      return {
+        ok: results.length > 0,
+        latencyMs: Date.now() - startedAt,
+        resultCount: results.length,
+        ...(results.length === 0
+          ? {
+              error: createAppError(
+                'E_PROVIDER_TIMEOUT',
+                '搜索服务未返回有效结果，请检查配置或网络',
+              ),
+            }
+          : {}),
+      }
+    } catch (err) {
+      const appErr =
+        err instanceof GlossaeError
+          ? err.appError
+          : createAppError(
+              'E_PROVIDER_TIMEOUT',
+              err instanceof Error ? err.message : '联网测试失败',
+            )
+      return {
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        resultCount: 0,
+        error: appErr,
+      }
+    }
+  })
+
   // === M1a 模型连接、选区语境与统一请求管线通道 ===
 
   router.register('model:test', async ({ profileId }) => {
@@ -189,11 +240,11 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
     return null
   })
 
-  router.register('result:retry', ({ requestId }) => {
+  router.register('result:retry', (payload) => {
     if (!deps.requestPipeline) {
       throw new GlossaeError('E_REQUEST_STATE', '请求管线尚未初始化')
     }
-    deps.requestPipeline.retryRequest(requestId)
+    deps.requestPipeline.retryRequest(payload)
     return null
   })
 
@@ -304,6 +355,22 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
     return { pinned: nextPinned }
   })
 
+  router.register('search:extract', async () => {
+    if (!deps.searchService) {
+      throw new GlossaeError('E_REQUEST_STATE', '搜索服务尚未初始化')
+    }
+    await deps.searchService.extractCurrentPage()
+    return null
+  })
+
+  router.register('search:explainPage', () => {
+    if (!deps.searchService) {
+      throw new GlossaeError('E_REQUEST_STATE', '搜索服务尚未初始化')
+    }
+    deps.searchService.explainCurrentPage()
+    return null
+  })
+
   // === M2 截图与本地 OCR 通道 ===
 
   router.register('capture:complete', async (selection, ctx) => {
@@ -351,15 +418,13 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
     return null
   })
 
-  // === M3–M4 预留通道（保持全部 60 通道完整注册与契约校验） ===
+  // === M4 预留通道（保持全部通道完整注册与契约校验） ===
 
   const deferredChannels: Array<{
     channel: InvokeChannel
     code: 'E_REQUEST_STATE' | 'E_CAPTURE_NOT_READY' | 'E_DRAFT_STATE' | 'E_SINK_STATE'
     milestone: string
   }> = [
-    { channel: 'search:extract', code: 'E_REQUEST_STATE', milestone: 'M3' },
-    { channel: 'search:explainPage', code: 'E_REQUEST_STATE', milestone: 'M3' },
     { channel: 'draft:list', code: 'E_DRAFT_STATE', milestone: 'M4' },
     { channel: 'draft:get', code: 'E_DRAFT_STATE', milestone: 'M4' },
     { channel: 'draft:update', code: 'E_DRAFT_STATE', milestone: 'M4' },

@@ -39,6 +39,7 @@ export const INVOKE_CHANNELS = [
   'search:close',
   'search:setPinned',
   'search:test',
+  'search:testWebSearch',
   'search:clearData',
   'clipboard:writeText',
   'ai:cancel',
@@ -159,6 +160,7 @@ export const SURFACE_ALLOWED_INVOKES: Readonly<Record<WindowSurface, readonly In
     'knowledge:getSinkStatus',
     'ai:cancel',
     'settings:open',
+    'shell:openExternal',
     'clipboard:writeText',
   ],
   search: [
@@ -186,6 +188,7 @@ export const SURFACE_ALLOWED_INVOKES: Readonly<Record<WindowSurface, readonly In
     'permission:request',
     'dialog:pickDirectory',
     'search:test',
+    'search:testWebSearch',
     'search:clearData',
     'knowledge:rebuild',
     'system:openPath',

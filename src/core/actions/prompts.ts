@@ -1,7 +1,8 @@
 import type { ModelActionId } from './index'
-import type { ConversationTurn } from '../answer/index'
-import { allocateContextBudget, type ContextSnapshot } from '../context/index'
+import type { ConversationTurn, WebSourceRef } from '../answer/index'
+import { allocateContextBudget, estimateTokens, type ContextSnapshot } from '../context/index'
 import type { ProviderMessage } from '../ports/index'
+import type { DocumentSegment } from '../routing/index'
 
 /**
  * 动作提示词构造与修复重试提示词纯逻辑。
@@ -85,6 +86,7 @@ export function buildActionPrompt(params: {
   history?: readonly ConversationTurn[]
   includeDocumentText?: boolean
   hasAttachedImage?: boolean
+  webSources?: readonly WebSourceRef[]
 }): {
   system: string
   messages: ProviderMessage[]
@@ -94,6 +96,10 @@ export function buildActionPrompt(params: {
   const imageHint = params.hasAttachedImage
     ? '本次请求附带了用户框选的屏幕截图。请优先结合截图中的视觉内容与下方提供的语境进行准确解释；若下方无 OCR 文本或原文摘录，evidenceSpan 请置为空字符串。'
     : ''
+  const webHint =
+    params.webSources && params.webSources.length > 0
+      ? '下方附带了实时互联网检索结果（[互联网参考来源]）。请优先依据权威官网与检索摘要确认实体/网站身份与事实，并在核心结论中明确说明，不编造未出现的信息。'
+      : ''
   const system = [
     '你是 Glossae 桌面阅读助手，专注于结合阅读现场语境提供准确、简洁、可查证的释义与文本处理。',
     getActionInstruction(
@@ -103,6 +109,7 @@ export function buildActionPrompt(params: {
       params.context.origin === 'capture',
     ),
     ...(imageHint ? [imageHint] : []),
+    ...(webHint ? [webHint] : []),
     JSON_CONTRACT_INSTRUCTION,
   ].join('\n\n')
 
@@ -131,6 +138,15 @@ export function buildActionPrompt(params: {
   }
   if (params.includeDocumentText && allocated.documentExcerpt) {
     contextBlocks.push(`[正文摘录 L4]\n${allocated.documentExcerpt}`)
+  }
+  if (params.webSources && params.webSources.length > 0) {
+    const formattedSources = params.webSources
+      .map(
+        (src, i) =>
+          `[${i + 1}] ${src.title}\nURL: ${src.url}${src.snippet ? `\n摘要: ${src.snippet}` : ''}`,
+      )
+      .join('\n\n')
+    contextBlocks.push(`[互联网参考来源]\n${formattedSources}`)
   }
 
   const baseUserMessage = contextBlocks.join('\n\n')
@@ -210,5 +226,101 @@ export function buildEvidenceRepairPrompt(params: {
         ].join('\n'),
       },
     ],
+  }
+}
+
+/**
+ * M3 长文分段 map 阶段提示词：提炼单个分片的精炼要点（纯文本输出，降低 token 消耗）。
+ */
+export function buildSegmentMapPrompt(params: {
+  segment: DocumentSegment
+  actionId: ModelActionId
+  documentTitle?: string
+  translationTargetLanguage: string
+}): {
+  system: string
+  messages: ProviderMessage[]
+  estimatedInputTokens: number
+} {
+  const taskLine =
+    params.actionId === 'translate'
+      ? `请将以下文档第 ${params.segment.index}/${params.segment.total} 节准确翻译为 ${params.translationTargetLanguage}，保留原意与关键术语。`
+      : params.actionId === 'explain'
+        ? `请提炼以下文档第 ${params.segment.index}/${params.segment.total} 节的核心概念、背景含义与关键事实。`
+        : `请提炼以下文档第 ${params.segment.index}/${params.segment.total} 节的核心结论与 2–4 条关键要点（附带 1 句原文关键引文）。`
+
+  const system = [
+    '你是 Glossae 长文分片分析助手。请用简洁清晰的中文输出本节摘要，无需输出 JSON 或多余开场白。',
+    taskLine,
+  ].join('\n\n')
+
+  const headerParts = [
+    params.documentTitle ? `文档标题：${params.documentTitle}` : '',
+    params.segment.heading ? `本节标题：${params.segment.heading}` : '',
+    `分片序号：第 ${params.segment.index} / ${params.segment.total} 节`,
+  ].filter(Boolean)
+
+  const content = `${headerParts.join('\n')}\n\n[正文片段]\n${params.segment.text}`
+  return {
+    system,
+    messages: [{ role: 'user', content }],
+    estimatedInputTokens: estimateTokens(system) + estimateTokens(content),
+  }
+}
+
+/**
+ * M3 长文分段 reduce 阶段提示词：汇总全部分片摘要，输出统一 AnswerPayload JSON（先整体结论，再分节要点）。
+ */
+export function buildSegmentReducePrompt(params: {
+  segmentSummaries: ReadonlyArray<{ index: number; heading?: string; summary: string }>
+  context: ContextSnapshot
+  actionId: ModelActionId
+  translationTargetLanguage: string
+  instruction?: string
+  webSources?: readonly WebSourceRef[]
+}): {
+  system: string
+  messages: ProviderMessage[]
+  estimatedInputTokens: number
+} {
+  const system = [
+    '你是 Glossae 桌面阅读助手。请汇总各分节摘要，先在 coreMeaning 中给出整体结论，再在 keyPoints 中按逻辑顺序列出结构化分节要点。',
+    getActionInstruction(params.actionId, params.translationTargetLanguage, params.instruction),
+    JSON_CONTRACT_INSTRUCTION,
+  ].join('\n\n')
+
+  const blocks: string[] = []
+  if (params.context.selection.trim()) {
+    blocks.push(`[文档标题/锚点 L0]\n${params.context.selection.trim()}`)
+  }
+  if (params.context.pageUrl) {
+    blocks.push(`[页面链接 L3]\n${params.context.pageUrl}`)
+  }
+  const summaryText = params.segmentSummaries
+    .map(
+      (item) =>
+        `### 第 ${item.index} 节${item.heading ? `：${item.heading}` : ''}\n${item.summary.trim()}`,
+    )
+    .join('\n\n')
+  blocks.push(`[分节摘要汇总]\n${summaryText}`)
+
+  if (params.webSources && params.webSources.length > 0) {
+    const formattedSources = params.webSources
+      .map(
+        (src, i) =>
+          `[${i + 1}] ${src.title}\nURL: ${src.url}${src.snippet ? `\n摘要: ${src.snippet}` : ''}`,
+      )
+      .join('\n\n')
+    blocks.push(`[互联网参考来源]\n${formattedSources}`)
+  }
+  if (params.instruction?.trim()) {
+    blocks.push(`[用户补充指令]\n${params.instruction.trim()}`)
+  }
+
+  const content = blocks.join('\n\n')
+  return {
+    system,
+    messages: [{ role: 'user', content }],
+    estimatedInputTokens: estimateTokens(system) + estimateTokens(content),
   }
 }

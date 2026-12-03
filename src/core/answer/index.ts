@@ -9,7 +9,15 @@ import type { AppError } from '../errors'
 
 export type Confidence = 'high' | 'medium' | 'low'
 export type RequestKind = 'first' | 'followUp'
-export type DegradationReason = 'visionFallback' | 'contextTimeout' | 'pageFetchFailed'
+export type DegradationReason =
+  'visionFallback' | 'contextTimeout' | 'pageFetchFailed' | 'webSearchFailed'
+
+export interface WebSourceRef {
+  title: string
+  url: string
+  snippet: string
+  siteName?: string
+}
 
 export interface ConversationTurn {
   role: 'user' | 'assistant'
@@ -35,6 +43,7 @@ export interface FollowUpRequest {
   history?: ConversationTurn[]
   includeDocumentText?: boolean
   includeImage?: boolean
+  enableWebSearch?: boolean
 }
 
 export interface FollowUpInput {
@@ -42,6 +51,7 @@ export interface FollowUpInput {
   instruction?: string
   includeDocumentText?: boolean
   includeImage?: boolean
+  enableWebSearch?: boolean
 }
 
 export interface AnswerPayload {
@@ -58,6 +68,7 @@ export interface AnswerPayload {
   evidenceUnverified?: boolean
   interrupted?: boolean
   ocrText?: string
+  webSources?: WebSourceRef[]
 }
 
 export interface ConversationSession {

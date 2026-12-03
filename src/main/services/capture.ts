@@ -30,6 +30,8 @@ export interface CaptureExplainLaunchPayload {
   includeImage: boolean
   /** 用户基于图片主动输入的首轮提问（可选） */
   instruction?: string
+  /** M3：显式开启/关闭本次联网搜索增强 */
+  enableWebSearch?: boolean
   sourceWindowHandle?: unknown
   anchorBounds?: Rect
 }
@@ -406,7 +408,12 @@ export class CaptureService {
    * - 视觉模型（vision: true）：直接关闭覆盖层并启动视觉请求，同时尝试本地 OCR 作为可选证据源（失败不阻断）
    */
   async explainCapture(
-    params: { sessionId: string; ocrText?: string; instruction?: string },
+    params: {
+      sessionId: string
+      ocrText?: string
+      instruction?: string
+      enableWebSearch?: boolean
+    },
     senderId: number,
   ): Promise<void> {
     const rec = this.requireActiveRecord(params.sessionId)
@@ -455,6 +462,9 @@ export class CaptureService {
         ocrText: confirmed,
         includeImage: false,
         ...(normalizedInstruction ? { instruction: normalizedInstruction } : {}),
+        ...(params.enableWebSearch !== undefined
+          ? { enableWebSearch: params.enableWebSearch }
+          : {}),
         sourceWindowHandle: rec.sourceWindowHandle,
       })
       return
@@ -503,6 +513,7 @@ export class CaptureService {
       ocrText: resolvedOcr,
       includeImage: true,
       ...(normalizedInstruction ? { instruction: normalizedInstruction } : {}),
+      ...(params.enableWebSearch !== undefined ? { enableWebSearch: params.enableWebSearch } : {}),
       sourceWindowHandle: rec.sourceWindowHandle,
     })
   }

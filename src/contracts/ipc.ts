@@ -55,10 +55,12 @@ const modelActionIdSchema = z.enum(MODEL_ACTION_IDS)
 const draftStatusSchema = z.enum(DRAFT_STATUSES)
 const answerKindSchema = z.enum(['term', 'phrase', 'sentence', 'passage', 'document'])
 const confidenceSchema = z.enum(['high', 'medium', 'low'])
-const degradationReasonSchema = z.enum(['visionFallback', 'contextTimeout', 'pageFetchFailed'])
-const sinkTargetSchema = z.enum(['jsonl', 'obsidian', 'sqlite'])
-const sinkTargetStatusSchema = z.enum(['pending', 'ok', 'failed', 'blocked'])
-const sinkTargetErrorCodeSchema = z.enum(['E_SINK_WRITE_FAILED', 'E_SINK_BLOCKED'])
+const degradationReasonSchema = z.enum([
+  'visionFallback',
+  'contextTimeout',
+  'pageFetchFailed',
+  'webSearchFailed',
+])
 
 const httpOrHttpsUrlSchema = z
   .string()
@@ -74,6 +76,16 @@ const httpOrHttpsUrlSchema = z
     },
     { message: '只允许 http 或 https 协议 URL' },
   )
+
+export const webSourceRefSchema = z.object({
+  title: z.string(),
+  url: httpOrHttpsUrlSchema,
+  snippet: z.string(),
+  siteName: z.string().optional(),
+})
+const sinkTargetSchema = z.enum(['jsonl', 'obsidian', 'sqlite'])
+const sinkTargetStatusSchema = z.enum(['pending', 'ok', 'failed', 'blocked'])
+const sinkTargetErrorCodeSchema = z.enum(['E_SINK_WRITE_FAILED', 'E_SINK_BLOCKED'])
 
 export const rectSchema = z.object({
   x: z.number().finite(),
@@ -291,6 +303,7 @@ export const answerPayloadSchema = z.object({
   evidenceUnverified: z.boolean().optional(),
   interrupted: z.boolean().optional(),
   ocrText: z.string().optional(),
+  webSources: z.array(webSourceRefSchema).optional(),
 })
 
 export const aiStartedPayloadSchema: z.ZodType<AiStartedPayload> = z.object({
@@ -414,7 +427,13 @@ const draftIdsSchema = z.array(nonEmptyString).max(DRAFT_BATCH_LIMIT)
  */
 export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTypeAny>> = {
   'context:update': contextUpdatePayloadSchema,
-  'toolbar:run': z.object({ actionId: modelActionIdSchema, selectionId: nonEmptyString }).strict(),
+  'toolbar:run': z
+    .object({
+      actionId: modelActionIdSchema,
+      selectionId: nonEmptyString,
+      enableWebSearch: z.boolean().optional(),
+    })
+    .strict(),
   'toolbar:dismiss': z.object({ selectionId: nonEmptyString }).strict(),
   'capture:complete': captureSelectionSchema,
   'capture:cancel': z.object({ sessionId: nonEmptyString }).strict(),
@@ -424,6 +443,7 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
       sessionId: nonEmptyString,
       ocrText: z.string().optional(),
       instruction: z.string().optional(),
+      enableWebSearch: z.boolean().optional(),
     })
     .strict(),
   'capture:copyImage': z.object({ sessionId: nonEmptyString }).strict(),
@@ -449,18 +469,25 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
   'search:close': voidPayloadSchema,
   'search:setPinned': z.object({ pinned: z.boolean() }).strict(),
   'search:test': z.object({ template: z.string() }).strict(),
+  'search:testWebSearch': z.object({ query: z.string().optional() }).strict().optional(),
   'search:clearData': voidPayloadSchema,
   'clipboard:writeText': z.object({ text: z.string() }).strict(),
   'ai:cancel': z.object({ requestId: nonEmptyString }).strict(),
   'result:ready': z.object({ requestId: nonEmptyString }).strict(),
   'result:close': z.object({ requestId: nonEmptyString }).strict(),
-  'result:retry': z.object({ requestId: nonEmptyString }).strict(),
+  'result:retry': z
+    .object({
+      requestId: nonEmptyString,
+      enableWebSearch: z.boolean().optional(),
+    })
+    .strict(),
   'result:followUp': z
     .object({
       baseRequestId: nonEmptyString,
       instruction: z.string().optional(),
       includeDocumentText: z.boolean().optional(),
       includeImage: z.boolean().optional(),
+      enableWebSearch: z.boolean().optional(),
     })
     .strict(),
   'result:copy': z.object({ requestId: nonEmptyString }).strict(),
@@ -564,13 +591,16 @@ export const IPC_SEND_PAYLOAD_SCHEMAS: Readonly<Record<SendChannel, z.ZodTypeAny
  */
 export interface IpcInvokeMap {
   'context:update': { req: ContextUpdatePayload; res: null }
-  'toolbar:run': { req: { actionId: ModelActionId; selectionId: string }; res: null }
+  'toolbar:run': {
+    req: { actionId: ModelActionId; selectionId: string; enableWebSearch?: boolean }
+    res: null
+  }
   'toolbar:dismiss': { req: { selectionId: string }; res: null }
   'capture:complete': { req: CaptureSelection; res: null }
   'capture:cancel': { req: { sessionId: string }; res: null }
   'capture:ocr': { req: { sessionId: string }; res: null }
   'capture:explain': {
-    req: { sessionId: string; ocrText?: string; instruction?: string }
+    req: { sessionId: string; ocrText?: string; instruction?: string; enableWebSearch?: boolean }
     res: null
   }
   'capture:copyImage': { req: { sessionId: string }; res: null }
@@ -591,12 +621,16 @@ export interface IpcInvokeMap {
     req: { template: string }
     res: { ok: boolean; resolvedUrl?: string; error?: AppError }
   }
+  'search:testWebSearch': {
+    req: { query?: string } | undefined
+    res: { ok: boolean; latencyMs: number; resultCount: number; error?: AppError }
+  }
   'search:clearData': { req: undefined; res: null }
   'clipboard:writeText': { req: { text: string }; res: null }
   'ai:cancel': { req: { requestId: string }; res: null }
   'result:ready': { req: { requestId: string }; res: null }
   'result:close': { req: { requestId: string }; res: null }
-  'result:retry': { req: { requestId: string }; res: null }
+  'result:retry': { req: { requestId: string; enableWebSearch?: boolean }; res: null }
   'result:followUp': { req: FollowUpInput; res: null }
   'result:copy': { req: { requestId: string }; res: null }
   'result:copyImage': { req: { requestId: string }; res: null }

@@ -7,21 +7,29 @@ import {
   LONG_SELECTION_THRESHOLD,
   sliceByCodePoints,
 } from '@core/context/index'
+import { extractUrlFromSelection } from '@core/routing/index'
 import type { SettingsService } from './settings'
 
 /**
  * 选区与未冻结语境快照管理器（主进程单一权威）：
  * - 过滤空选区、Glossae 自身外壳窗口与用户排除应用列表
+ * - 自动识别 URL 选区（L3）、长选区文档模式（L4）与异步 L2 选区前后文采集（1.5s 超时配合）
  * - 维护当前 selectionId 对应的可编辑 ContextSnapshot 及原始 sourceWindowHandle（仅驻留主进程内存）
  * - 在 toolbar:run 后冻结当前选区语境，后续 context:update 返回 E_CONTEXT_FROZEN
- * 遵循 PROJECT-SPEC.md 6.1.1、6.3、8.5 与 9.1。
+ * 遵循 PROJECT-SPEC.md 6.1.1、6.1.3、6.3、8.5 与 9.1。
  */
+
+export interface PendingL2Task {
+  promise: Promise<string | null>
+  settled: boolean
+}
 
 export interface ActiveSelectionRecord {
   selection: SelectionSnapshot
   context: ContextSnapshot
   sourceWindowHandle: unknown
   frozen: boolean
+  l2Task?: PendingL2Task
 }
 
 export interface SelectionContextServiceOptions {
@@ -29,6 +37,10 @@ export interface SelectionContextServiceOptions {
   onSelectionShow: (selection: SelectionSnapshot, context: ContextSnapshot) => void
   onContextChanged: (context: ContextSnapshot) => void
   onToolbarHide: (selectionId: string) => void
+  /** M3：仅普通外部文字选区触发的异步 L2 窗体条带 OCR 采集（权限缺失返回 { skippedForPermission: true }） */
+  captureSurroundingL2?: (
+    selection: SelectionSnapshot,
+  ) => Promise<{ surrounding: string | null; skippedForPermission?: boolean }>
   isOwnWindowFocused?: () => boolean
   ownAppNames?: readonly string[]
 }
@@ -41,6 +53,7 @@ export class SelectionContextService {
   private readonly onSelectionShow: (selection: SelectionSnapshot, context: ContextSnapshot) => void
   private readonly onContextChanged: (context: ContextSnapshot) => void
   private readonly onToolbarHide: (selectionId: string) => void
+  private readonly captureSurroundingL2?: SelectionContextServiceOptions['captureSurroundingL2']
   private readonly isOwnWindowFocused: () => boolean
   private readonly ownAppNames: Set<string>
   private current: ActiveSelectionRecord | null = null
@@ -51,6 +64,7 @@ export class SelectionContextService {
     this.onSelectionShow = options.onSelectionShow
     this.onContextChanged = options.onContextChanged
     this.onToolbarHide = options.onToolbarHide
+    this.captureSurroundingL2 = options.captureSurroundingL2
     this.isOwnWindowFocused = options.isOwnWindowFocused ?? (() => false)
     this.ownAppNames = new Set(
       (options.ownAppNames ?? DEFAULT_OWN_APP_NAMES).map((name) => name.toLowerCase()),
@@ -93,7 +107,13 @@ export class SelectionContextService {
     }
 
     const isLongSelection = codePointLength(selection.text) >= LONG_SELECTION_THRESHOLD
-    const hasSearchPageUrl = Boolean(selection.surface === 'search' && options?.pageUrl)
+    const selectionUrl = extractUrlFromSelection(selection.text)
+    const effectivePageUrl =
+      selection.surface === 'search' && options?.pageUrl
+        ? options.pageUrl
+        : (selectionUrl ?? undefined)
+    const hasPageUrl = Boolean(effectivePageUrl)
+
     const context: ContextSnapshot = {
       id: randomUUID(),
       selection: isLongSelection
@@ -104,28 +124,106 @@ export class SelectionContextService {
       ...(selection.sourceApp ? { sourceApp: selection.sourceApp } : {}),
       ...(selection.sourceAppId ? { sourceAppId: selection.sourceAppId } : {}),
       ...(selection.windowTitle ? { windowTitle: selection.windowTitle } : {}),
-      ...(hasSearchPageUrl && options?.pageUrl ? { pageUrl: options.pageUrl } : {}),
+      ...(effectivePageUrl ? { pageUrl: effectivePageUrl } : {}),
       ...(isLongSelection ? { documentText: selection.text } : {}),
       budgetTokens: settings.context.budgetTokens,
       layers: {
         l1: settings.context.enableWindowTitle,
         l2: false,
-        l3: hasSearchPageUrl && settings.context.enableUrl,
+        l3: hasPageUrl && settings.context.enableUrl,
         l4: isLongSelection,
       },
       capturedAt: selection.capturedAt,
     }
 
-    this.current = {
+    const record: ActiveSelectionRecord = {
       selection,
       context,
       sourceWindowHandle: sourceWindowHandle ?? null,
       frozen: false,
     }
+
+    // M3：普通外部文字选区且开启 L2 开关时，后台异步采集选区前后文（链接与长文跳过）
+    if (
+      this.captureSurroundingL2 &&
+      selection.surface === 'external' &&
+      !isLongSelection &&
+      !selectionUrl &&
+      settings.context.enableSurrounding
+    ) {
+      const task: PendingL2Task = {
+        settled: false,
+        promise: this.captureSurroundingL2(selection)
+          .then((res) => {
+            task.settled = true
+            if (res.skippedForPermission || !res.surrounding) {
+              return null
+            }
+            // 若选区仍活跃且未冻结，直接回填语境卡片并推送 context:changed
+            if (this.current === record && !record.frozen) {
+              record.context = {
+                ...record.context,
+                id: randomUUID(),
+                surrounding: res.surrounding,
+                layers: {
+                  ...record.context.layers,
+                  l2: true,
+                },
+              }
+              this.onContextChanged(record.context)
+            }
+            return res.surrounding
+          })
+          .catch(() => {
+            task.settled = true
+            return null
+          }),
+      }
+      record.l2Task = task
+    }
+
+    this.current = record
     this.lastShownAt = Date.now()
 
     this.onSelectionShow(selection, context)
     return true
+  }
+
+  /**
+   * M3 AC-56：判断指定选区是否存在尚未完成的后台 L2 采集任务。
+   */
+  hasPendingL2(selectionId: string): boolean {
+    if (!this.current || this.current.selection.id !== selectionId) return false
+    return Boolean(this.current.l2Task && !this.current.l2Task.settled)
+  }
+
+  /**
+   * M3 AC-56：最多等待 timeoutMs（默认 1.5s）让在途 L2 完成，超时返回 timedOut = true。
+   */
+  async waitForPendingL2(
+    selectionId: string,
+    timeoutMs = 1500,
+  ): Promise<{ surrounding: string | null; timedOut: boolean }> {
+    const rec = this.current
+    if (!rec || rec.selection.id !== selectionId || !rec.l2Task) {
+      return { surrounding: rec?.context.surrounding ?? null, timedOut: false }
+    }
+    if (rec.l2Task.settled) {
+      return { surrounding: rec.context.surrounding ?? null, timedOut: false }
+    }
+
+    let timer: ReturnType<typeof setTimeout> | null = null
+    try {
+      const result = await Promise.race([
+        rec.l2Task.promise.then((surrounding) => ({ surrounding, timedOut: false })),
+        new Promise<{ surrounding: null; timedOut: true }>((resolve) => {
+          timer = setTimeout(() => resolve({ surrounding: null, timedOut: true }), timeoutMs)
+        }),
+      ])
+      return result
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
   }
 
   /**
