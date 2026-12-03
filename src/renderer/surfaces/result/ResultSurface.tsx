@@ -28,6 +28,7 @@ interface ConversationTurnItem {
   startedMeta: AiStartedPayload | null
   rawTextBuffer: string
   reasoningBuffer: string
+  progress: { completed: number; total: number } | null
   hadStreamDeltas: boolean
   revealedChars: number
   answer: AnswerPayload | null
@@ -151,11 +152,17 @@ export function ResultSurface() {
   const [pinned, setPinned] = useState(false)
   const [expandedCaptureImage, setExpandedCaptureImage] = useState(false)
   const [followUpText, setFollowUpText] = useState('')
+  const [followUpWebSearch, setFollowUpWebSearch] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
 
   const currentRequestIdRef = useRef<string | null>(null)
   const pendingFollowUpTextRef = useRef<string | null>(null)
   const threadEndRef = useRef<HTMLDivElement | null>(null)
+  const configRef = useRef<RuntimeConfigView | null>(null)
+
+  useEffect(() => {
+    configRef.current = config
+  }, [config])
 
   const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
   const isZh = locale === 'zh-CN'
@@ -190,6 +197,10 @@ export function ResultSurface() {
         setBaseRequestId(payload.requestId)
         setExpandedCaptureImage(false)
         setFollowUpText('')
+        const curCfg = configRef.current
+        setFollowUpWebSearch(
+          Boolean(curCfg?.search.webSearch.enabled && curCfg.search.webSearch.trigger === 'auto'),
+        )
         pendingFollowUpTextRef.current = null
         setTurns([
           {
@@ -200,6 +211,7 @@ export function ResultSurface() {
             startedMeta: null,
             rawTextBuffer: '',
             reasoningBuffer: '',
+            progress: null,
             hadStreamDeltas: false,
             revealedChars: 0,
             answer: null,
@@ -220,6 +232,7 @@ export function ResultSurface() {
                     startedMeta: null,
                     rawTextBuffer: '',
                     reasoningBuffer: '',
+                    progress: null,
                     hadStreamDeltas: false,
                     revealedChars: 0,
                     answer: null,
@@ -239,6 +252,7 @@ export function ResultSurface() {
               startedMeta: null,
               rawTextBuffer: '',
               reasoningBuffer: '',
+              progress: null,
               hadStreamDeltas: false,
               revealedChars: 0,
               answer: null,
@@ -267,6 +281,10 @@ export function ResultSurface() {
                 answer: null,
                 rawTextBuffer: '',
                 reasoningBuffer: '',
+                progress:
+                  payload.segmentCount && payload.segmentCount > 1
+                    ? { completed: 0, total: payload.segmentCount }
+                    : null,
                 hadStreamDeltas: false,
                 revealedChars: 0,
               }
@@ -292,6 +310,12 @@ export function ResultSurface() {
               ...item,
               hadStreamDeltas: true,
               reasoningBuffer: item.reasoningBuffer + payload.text,
+            }
+          }
+          if (payload.type === 'progress') {
+            return {
+              ...item,
+              progress: { completed: payload.completed, total: payload.total },
             }
           }
           return item
@@ -418,6 +442,8 @@ export function ResultSurface() {
   }
 
   const isCaptureOrigin = openPayload.view.origin === 'capture'
+  const isLinkOrigin = openPayload.view.origin === 'link'
+  const isPageOrigin = openPayload.view.origin === 'page'
   const captureQuestion = openPayload.view.promptInstruction?.trim() || ''
   const headerLabels = getActionLabels(openPayload.actionId, isZh)
   const headerActionText = isCaptureOrigin
@@ -428,7 +454,15 @@ export function ResultSurface() {
       : isZh
         ? '解释图片'
         : 'Explain Image'
-    : headerLabels.action
+    : isLinkOrigin
+      ? isZh
+        ? '总结链接'
+        : 'Summarize Link'
+      : isPageOrigin
+        ? isZh
+          ? '解释页面'
+          : 'Explain Page'
+        : headerLabels.action
   const displayTitle =
     firstTurn.answer?.title ||
     captureQuestion ||
@@ -448,7 +482,7 @@ export function ResultSurface() {
     await window.glossae.invoke('ai:cancel', { requestId: openPayload.requestId })
   }
 
-  async function handleRetry(): Promise<void> {
+  async function handleRetry(options?: { enableWebSearch?: boolean }): Promise<void> {
     if (!openPayload) return
     const targetId = openPayload.requestId
     setTurns((prev) =>
@@ -458,6 +492,7 @@ export function ResultSurface() {
               ...item,
               rawTextBuffer: '',
               reasoningBuffer: '',
+              progress: null,
               hadStreamDeltas: false,
               revealedChars: 0,
               answer: null,
@@ -468,7 +503,12 @@ export function ResultSurface() {
       ),
     )
     try {
-      await window.glossae.invoke('result:retry', { requestId: targetId })
+      await window.glossae.invoke('result:retry', {
+        requestId: targetId,
+        ...(options?.enableWebSearch !== undefined
+          ? { enableWebSearch: options.enableWebSearch }
+          : {}),
+      })
     } catch (err) {
       const appErr = err as AppError
       setTurns((prev) =>
@@ -476,6 +516,15 @@ export function ResultSurface() {
           item.requestId === targetId ? { ...item, error: appErr, streaming: false } : item,
         ),
       )
+    }
+  }
+
+  async function handleOpenWebSource(url: string): Promise<void> {
+    try {
+      await window.glossae.invoke('shell:openExternal', { url })
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '打开外部链接失败' : 'Failed to open link'))
     }
   }
 
@@ -488,6 +537,7 @@ export function ResultSurface() {
       await window.glossae.invoke('result:followUp', {
         baseRequestId,
         instruction,
+        enableWebSearch: followUpWebSearch,
       })
       setFollowUpText('')
     } catch (err) {
@@ -653,10 +703,34 @@ export function ResultSurface() {
               turn.answer?.ocrText ||
               (turn.requestKind === 'first' ? openPayload.view.ocrText : undefined) ||
               ''
-            const isVisionFallback = Boolean(
-              turn.answer?.degradedReasons?.includes('visionFallback') ||
-              turn.startedMeta?.degradedReasons?.includes('visionFallback'),
+            const mergedDegraded = Array.from(
+              new Set([
+                ...(turn.startedMeta?.degradedReasons ?? []),
+                ...(turn.answer?.degradedReasons ?? []),
+              ]),
             )
+            const isVisionFallback = mergedDegraded.includes('visionFallback')
+            const isContextTimeout = mergedDegraded.includes('contextTimeout')
+            const isPageFetchFailed = mergedDegraded.includes('pageFetchFailed')
+            const isWebSearchFailed = mergedDegraded.includes('webSearchFailed')
+            const prepReason =
+              turn.requestKind === 'first' && openPayload.view.preparation === 'fetching'
+                ? openPayload.view.preparationReason
+                : undefined
+            const prepLabel =
+              prepReason === 'linkFetch'
+                ? isZh
+                  ? '正在安全抓取目标链接正文…'
+                  : 'Fetching target link content…'
+                : prepReason === 'pageFetch'
+                  ? isZh
+                    ? '正在提取当前页面正文…'
+                    : 'Extracting page content…'
+                  : prepReason === 'contextL2'
+                    ? isZh
+                      ? '正在补充上下文语境…'
+                      : 'Gathering surrounding context…'
+                    : null
             const userBubbleText =
               turn.requestKind === 'first'
                 ? formatFirstUserMessage(
@@ -740,6 +814,33 @@ export function ResultSurface() {
                     className={styles.assistantBubble}
                     aria-label={isZh ? '助手回答' : 'Assistant reply'}
                   >
+                    {turn.streaming && turn.progress && turn.progress.total > 1 && (
+                      <div
+                        className={styles.progressBox}
+                        role="progressbar"
+                        aria-valuenow={turn.progress.completed}
+                        aria-valuemax={turn.progress.total}
+                      >
+                        <div className={styles.progressText}>
+                          {turn.progress.completed < turn.progress.total
+                            ? isZh
+                              ? `长文分段总结中：已完成 ${turn.progress.completed} / ${turn.progress.total} 节`
+                              : `Summarizing segments: ${turn.progress.completed} / ${turn.progress.total}`
+                            : isZh
+                              ? `全部分段已完成（${turn.progress.total} / ${turn.progress.total} 节），正在合并最终结论…`
+                              : `All ${turn.progress.total} segments completed, synthesizing final summary…`}
+                        </div>
+                        <div className={styles.progressTrack}>
+                          <div
+                            className={styles.progressFill}
+                            style={{
+                              width: `${Math.min(100, Math.round((turn.progress.completed / turn.progress.total) * 100))}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
                     {turn.reasoningBuffer && (
                       <details className={styles.reasoningBox}>
                         <summary>
@@ -794,7 +895,11 @@ export function ResultSurface() {
                             </>
                           ) : (
                             <>
-                              {isZh ? '生成中…' : 'Generating…'}
+                              {!turn.startedMeta && prepLabel
+                                ? prepLabel
+                                : isZh
+                                  ? '生成中…'
+                                  : 'Generating…'}
                               {turn.streaming && (
                                 <span className={styles.streamingCursor} aria-hidden="true" />
                               )}
@@ -868,6 +973,28 @@ export function ResultSurface() {
                             {isZh ? '已降级（OCR 文字通道）' : 'Degraded (OCR Text)'}
                           </span>
                         )}
+                        {isContextTimeout && (
+                          <span className={`${styles.badge} ${styles.badgeWarn}`}>
+                            {isZh ? '上下文超时已降级' : 'Context Timed Out'}
+                          </span>
+                        )}
+                        {isPageFetchFailed && (
+                          <span className={`${styles.badge} ${styles.badgeWarn}`}>
+                            {isZh ? '正文抓取失败（已基于元信息解释）' : 'Page Fetch Failed'}
+                          </span>
+                        )}
+                        {isWebSearchFailed && (
+                          <span className={`${styles.badge} ${styles.badgeWarn}`}>
+                            {isZh ? '联网检索失败（已直接回答）' : 'Web Search Failed'}
+                          </span>
+                        )}
+                        {turn.answer.webSources && turn.answer.webSources.length > 0 && (
+                          <span className={styles.badge}>
+                            {isZh
+                              ? `已联网查证（${turn.answer.webSources.length} 条来源）`
+                              : `Web Verified (${turn.answer.webSources.length})`}
+                          </span>
+                        )}
                         {turn.answer.interrupted && (
                           <span className={`${styles.badge} ${styles.badgeWarn}`}>
                             {isZh ? '已中断' : 'Interrupted'}
@@ -896,6 +1023,39 @@ export function ResultSurface() {
                         )}
                       </div>
                     )}
+
+                    {showCompletedMeta &&
+                      turn.answer?.webSources &&
+                      turn.answer.webSources.length > 0 && (
+                        <div
+                          className={styles.webSourcesBox}
+                          aria-label={isZh ? '联网参考来源' : 'Web Reference Sources'}
+                        >
+                          <div className={styles.sectionLabel}>
+                            {isZh ? '参考来源' : 'Reference Sources'}
+                          </div>
+                          <ul className={styles.webSourcesList}>
+                            {turn.answer.webSources.map((source) => (
+                              <li key={source.url} className={styles.webSourceItem}>
+                                <button
+                                  type="button"
+                                  className={styles.webSourceLink}
+                                  title={source.url}
+                                  onClick={() => void handleOpenWebSource(source.url)}
+                                >
+                                  <span className={styles.webSourceTitle}>{source.title}</span>
+                                  {source.siteName && (
+                                    <span className={styles.webSourceSite}>{source.siteName}</span>
+                                  )}
+                                </button>
+                                {source.snippet && (
+                                  <div className={styles.webSourceSnippet}>{source.snippet}</div>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
 
                     {resolvedOcrText && (
                       <details className={styles.ocrBox}>
@@ -931,6 +1091,26 @@ export function ResultSurface() {
         </div>
 
         <div className={styles.followUpBar}>
+          <button
+            type="button"
+            className={`${styles.btn} ${followUpWebSearch ? styles.btnWebActive : ''}`}
+            aria-pressed={followUpWebSearch}
+            disabled={!canFollowUp}
+            title={
+              isZh
+                ? '开启后追问将先联网查证相关来源'
+                : 'Enable web search for this follow-up question'
+            }
+            onClick={() => setFollowUpWebSearch((prev) => !prev)}
+          >
+            {isZh
+              ? followUpWebSearch
+                ? '联网：开'
+                : '联网'
+              : followUpWebSearch
+                ? 'Web: On'
+                : 'Web'}
+          </button>
           <input
             className={styles.followUpInput}
             aria-label={isZh ? '追问输入框' : 'Follow-up input'}
@@ -963,7 +1143,7 @@ export function ResultSurface() {
           </button>
         </div>
 
-        {(streaming || canRetry) && (
+        {(streaming || canRetry || Boolean(activeAnswer)) && (
           <footer className={styles.footer}>
             <div className={styles.actions}>
               {streaming ? (
@@ -975,15 +1155,24 @@ export function ResultSurface() {
                   {isZh ? '取消' : 'Cancel'}
                 </button>
               ) : (
-                canRetry && (
+                <>
+                  {canRetry && (
+                    <button
+                      type="button"
+                      className={`${styles.btn} ${styles.btnPrimary}`}
+                      onClick={() => void handleRetry()}
+                    >
+                      {isZh ? '重试' : 'Retry'}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className={`${styles.btn} ${styles.btnPrimary}`}
-                    onClick={() => void handleRetry()}
+                    className={styles.btn}
+                    onClick={() => void handleRetry({ enableWebSearch: true })}
                   >
-                    {isZh ? '重试' : 'Retry'}
+                    {isZh ? '联网查证' : 'Verify on Web'}
                   </button>
-                )
+                </>
               )}
             </div>
           </footer>

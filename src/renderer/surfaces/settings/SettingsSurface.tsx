@@ -141,6 +141,8 @@ export function SettingsSurface() {
   const [showAddEngineForm, setShowAddEngineForm] = useState(false)
   const [customEngineName, setCustomEngineName] = useState('')
   const [customEngineTemplate, setCustomEngineTemplate] = useState('')
+  const [webSearchApiKeyInput, setWebSearchApiKeyInput] = useState('')
+  const [testingWebSearch, setTestingWebSearch] = useState(false)
   const [recordingShortcut, setRecordingShortcut] = useState<ShortcutField | null>(null)
 
   const isMac = window.glossae.getMeta().platform === 'darwin'
@@ -509,8 +511,8 @@ export function SettingsSurface() {
     ]
     const ok = await savePatch({
       search: {
-        ...settings.search,
         engines: nextEngines,
+        activeEngineId: settings.search.activeEngineId,
       },
     })
     if (ok) {
@@ -1242,149 +1244,454 @@ export function SettingsSurface() {
         )}
 
         {section === 'search' && (
-          <section className={styles.card}>
-            <div className={styles.profileHeader}>
-              <h2 className={styles.sectionTitle}>{t.search.enginesTitle}</h2>
-              <button
-                type="button"
-                className={`${styles.btn} ${styles.btnSm}`}
-                onClick={() => setShowAddEngineForm((prev) => !prev)}
-              >
-                {showAddEngineForm ? t.app.cancel : t.search.addEngine}
-              </button>
-            </div>
-
-            <label className={styles.field}>
-              <span className={styles.label}>{t.search.defaultEngine}</span>
-              <select
-                className={styles.select}
-                aria-label={t.search.defaultEngine}
-                value={settings.search.activeEngineId ?? ''}
-                onChange={(e) =>
-                  void savePatch({
-                    search: {
-                      ...settings.search,
-                      activeEngineId: e.target.value ? e.target.value : null,
-                    },
-                  })
-                }
-              >
-                <option value="">{t.search.unsetDefault}</option>
-                {settings.search.engines.map((engine) => (
-                  <option key={engine.id} value={engine.id}>
-                    {engine.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            {showAddEngineForm && (
-              <div className={styles.subCard}>
-                <div className={styles.fieldRow}>
-                  <label className={styles.field}>
-                    <span className={styles.label}>{t.search.customName}</span>
-                    <input
-                      className={styles.input}
-                      value={customEngineName}
-                      onChange={(e) => setCustomEngineName(e.target.value)}
-                    />
-                  </label>
-                  <label className={styles.field}>
-                    <span className={styles.label}>{t.search.customTemplate}</span>
-                    <input
-                      className={styles.input}
-                      placeholder="https://example.com/search?q={query}"
-                      value={customEngineTemplate}
-                      onChange={(e) => setCustomEngineTemplate(e.target.value)}
-                    />
-                  </label>
-                </div>
-
-                <div className={styles.actions}>
-                  <button
-                    type="button"
-                    className={`${styles.btn} ${styles.btnSm}`}
-                    onClick={() => void handleTestSearchTemplate()}
-                  >
-                    {t.search.testTemplate}
-                  </button>
-                  <button
-                    type="button"
-                    className={`${styles.btn} ${styles.btnSm} ${styles.btnPrimary}`}
-                    disabled={saving}
-                    onClick={() => void handleAddCustomEngine()}
-                  >
-                    {t.app.add}
-                  </button>
-                </div>
+          <>
+            <section className={styles.card}>
+              <div className={styles.profileHeader}>
+                <h2 className={styles.sectionTitle}>
+                  {isZh ? 'AI 联网搜索增强（混合模式）' : 'AI Web Search (Hybrid)'}
+                </h2>
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnSm}`}
+                  disabled={testingWebSearch || settings.search.webSearch.mode === 'off'}
+                  onClick={async () => {
+                    setTestingWebSearch(true)
+                    try {
+                      const res = await window.glossae.invoke('search:testWebSearch', {})
+                      if (res.ok) {
+                        showToast(
+                          'success',
+                          isZh
+                            ? `联网搜索正常（${res.resultCount} 条结果 · ${res.latencyMs}ms）`
+                            : `Web search OK (${res.resultCount} results · ${res.latencyMs}ms)`,
+                        )
+                      } else {
+                        showToast(
+                          'error',
+                          res.error?.message || (isZh ? '联网搜索测试失败' : 'Web search failed'),
+                        )
+                      }
+                    } catch (err) {
+                      const appErr = err as AppError
+                      showToast('error', appErr.message || (isZh ? '联网测试失败' : 'Test failed'))
+                    } finally {
+                      setTestingWebSearch(false)
+                    }
+                  }}
+                >
+                  {testingWebSearch
+                    ? isZh
+                      ? '测试中…'
+                      : 'Testing…'
+                    : isZh
+                      ? '测试联网搜索'
+                      : 'Test Web Search'}
+                </button>
               </div>
-            )}
+              <span className={styles.hint}>
+                {isZh
+                  ? '为大模型补充实时网页与官网检索能力，适用于陌生网站截图、新开源项目与报错排查。'
+                  : 'Augments AI answers with live web search and official site snippets.'}
+              </span>
 
-            {settings.search.engines.map((engine) => (
-              <div key={engine.id} className={styles.engineRow}>
-                <input
-                  type="checkbox"
-                  checked={engine.enabled}
-                  aria-label={engine.name}
+              <div className={styles.fieldRow}>
+                <label className={styles.field}>
+                  <span className={styles.label}>{isZh ? '联网方式' : 'Web Search Mode'}</span>
+                  <select
+                    className={styles.select}
+                    aria-label={isZh ? '联网方式' : 'Web Search Mode'}
+                    value={settings.search.webSearch.mode}
+                    onChange={(e) => {
+                      const mode = e.target.value as 'off' | 'builtin' | 'native'
+                      const { apiKeyLastFour: _last, ...restWs } = settings.search.webSearch
+                      void _last
+                      void savePatch({
+                        search: {
+                          engines: settings.search.engines,
+                          activeEngineId: settings.search.activeEngineId,
+                          webSearch: { ...restWs, mode },
+                        },
+                      })
+                    }}
+                  >
+                    <option value="off">
+                      {isZh ? '关闭（纯本地语境）' : 'Off (Local Context Only)'}
+                    </option>
+                    <option value="builtin">
+                      {isZh
+                        ? '内置搜索服务（全模型通用，推荐）'
+                        : 'Built-in Search (All Models, Recommended)'}
+                    </option>
+                    <option value="native">
+                      {isZh ? '模型原生联网（Provider Native）' : 'Provider Native Web Search'}
+                    </option>
+                  </select>
+                </label>
+
+                <label className={styles.field}>
+                  <span className={styles.label}>{isZh ? '触发时机' : 'Trigger Policy'}</span>
+                  <select
+                    className={styles.select}
+                    aria-label={isZh ? '触发时机' : 'Trigger Policy'}
+                    disabled={settings.search.webSearch.mode === 'off'}
+                    value={settings.search.webSearch.trigger}
+                    onChange={(e) => {
+                      const trigger = e.target.value as 'manual' | 'auto'
+                      const { apiKeyLastFour: _last, ...restWs } = settings.search.webSearch
+                      void _last
+                      void savePatch({
+                        search: {
+                          engines: settings.search.engines,
+                          activeEngineId: settings.search.activeEngineId,
+                          webSearch: { ...restWs, trigger },
+                        },
+                      })
+                    }}
+                  >
+                    <option value="manual">
+                      {isZh ? '手动按需（联网开关 / 联网查证）' : 'Manual (Toggle / Verify Button)'}
+                    </option>
+                    <option value="auto">
+                      {isZh ? '自动联网（每次解释与提问）' : 'Automatic on Every Request'}
+                    </option>
+                  </select>
+                </label>
+              </div>
+
+              {settings.search.webSearch.mode === 'native' && (
+                <label className={styles.checkboxRow}>
+                  <input
+                    type="checkbox"
+                    checked={settings.search.webSearch.fallbackToBuiltin}
+                    onChange={(e) => {
+                      const { apiKeyLastFour: _last, ...restWs } = settings.search.webSearch
+                      void _last
+                      void savePatch({
+                        search: {
+                          engines: settings.search.engines,
+                          activeEngineId: settings.search.activeEngineId,
+                          webSearch: { ...restWs, fallbackToBuiltin: e.target.checked },
+                        },
+                      })
+                    }}
+                  />
+                  <span>
+                    {isZh
+                      ? '上游端点不支持原生联网参数时，自动回退至下方内置搜索服务'
+                      : 'Automatically fall back to built-in search if provider rejects native web search'}
+                  </span>
+                </label>
+              )}
+
+              {(settings.search.webSearch.mode === 'builtin' ||
+                (settings.search.webSearch.mode === 'native' &&
+                  settings.search.webSearch.fallbackToBuiltin)) && (
+                <>
+                  <div className={styles.fieldRow}>
+                    <label className={styles.field}>
+                      <span className={styles.label}>
+                        {isZh ? '内置搜索源' : 'Search Provider'}
+                      </span>
+                      <select
+                        className={styles.select}
+                        aria-label={isZh ? '内置搜索源' : 'Search Provider'}
+                        value={settings.search.webSearch.provider}
+                        onChange={(e) => {
+                          const provider = e.target.value as
+                            'duckduckgo' | 'searxng' | 'tavily' | 'brave'
+                          const { apiKeyLastFour: _last, ...restWs } = settings.search.webSearch
+                          void _last
+                          void savePatch({
+                            search: {
+                              engines: settings.search.engines,
+                              activeEngineId: settings.search.activeEngineId,
+                              webSearch: { ...restWs, provider },
+                            },
+                          })
+                        }}
+                      >
+                        <option value="duckduckgo">
+                          {isZh ? 'DuckDuckGo（免 API Key，开箱即用）' : 'DuckDuckGo (No API Key)'}
+                        </option>
+                        <option value="searxng">
+                          {isZh ? 'SearXNG（自建实例）' : 'SearXNG (Self-hosted)'}
+                        </option>
+                        <option value="tavily">
+                          {isZh
+                            ? 'Tavily Search API（自带密钥，高稳定）'
+                            : 'Tavily Search API (BYOK)'}
+                        </option>
+                        <option value="brave">
+                          {isZh ? 'Brave Search API（自带密钥）' : 'Brave Search API (BYOK)'}
+                        </option>
+                      </select>
+                    </label>
+
+                    <label className={styles.field}>
+                      <span className={styles.label}>{isZh ? '参考来源条数' : 'Max Results'}</span>
+                      <select
+                        className={styles.select}
+                        aria-label={isZh ? '参考来源条数' : 'Max Results'}
+                        value={String(settings.search.webSearch.maxResults)}
+                        onChange={(e) => {
+                          const maxResults = Number(e.target.value)
+                          const { apiKeyLastFour: _last, ...restWs } = settings.search.webSearch
+                          void _last
+                          void savePatch({
+                            search: {
+                              engines: settings.search.engines,
+                              activeEngineId: settings.search.activeEngineId,
+                              webSearch: { ...restWs, maxResults },
+                            },
+                          })
+                        }}
+                      >
+                        <option value="3">3</option>
+                        <option value="5">5</option>
+                        <option value="8">8</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  {settings.search.webSearch.provider === 'searxng' && (
+                    <label className={styles.field}>
+                      <span className={styles.label}>
+                        {isZh ? 'SearXNG 实例地址' : 'SearXNG Instance URL'}
+                      </span>
+                      <input
+                        className={styles.input}
+                        placeholder="https://searx.example.com"
+                        value={settings.search.webSearch.searxngBaseUrl}
+                        onChange={(e) => {
+                          setSettings({
+                            ...settings,
+                            search: {
+                              ...settings.search,
+                              webSearch: {
+                                ...settings.search.webSearch,
+                                searxngBaseUrl: e.target.value,
+                              },
+                            },
+                          })
+                        }}
+                        onBlur={(e) => {
+                          const { apiKeyLastFour: _last, ...restWs } = settings.search.webSearch
+                          void _last
+                          void savePatch({
+                            search: {
+                              engines: settings.search.engines,
+                              activeEngineId: settings.search.activeEngineId,
+                              webSearch: { ...restWs, searxngBaseUrl: e.target.value.trim() },
+                            },
+                          })
+                        }}
+                      />
+                    </label>
+                  )}
+
+                  {(settings.search.webSearch.provider === 'tavily' ||
+                    settings.search.webSearch.provider === 'brave') && (
+                    <div className={styles.field}>
+                      <span className={styles.label}>
+                        {isZh ? '搜索服务 API Key' : 'Search API Key'}{' '}
+                        {settings.search.webSearch.apiKeyLastFour && (
+                          <span className={styles.badge}>
+                            ••••{settings.search.webSearch.apiKeyLastFour}
+                          </span>
+                        )}
+                      </span>
+                      <div className={styles.inlineRow}>
+                        <input
+                          type="password"
+                          className={styles.input}
+                          placeholder={
+                            settings.search.webSearch.apiKeyLastFour
+                              ? isZh
+                                ? '输入新密钥覆盖，或点击右侧清除'
+                                : 'Enter new key to replace'
+                              : isZh
+                                ? '请输入 API Key（本地加密存储）'
+                                : 'Enter API Key (encrypted locally)'
+                          }
+                          value={webSearchApiKeyInput}
+                          onChange={(e) => setWebSearchApiKeyInput(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className={`${styles.btn} ${styles.btnSm} ${styles.btnPrimary}`}
+                          disabled={saving || !webSearchApiKeyInput.trim()}
+                          onClick={async () => {
+                            await savePatch({
+                              webSearchApiKeyWrite: { apiKey: webSearchApiKeyInput.trim() },
+                            })
+                            setWebSearchApiKeyInput('')
+                          }}
+                        >
+                          {t.app.save}
+                        </button>
+                        {settings.search.webSearch.apiKeyLastFour && (
+                          <button
+                            type="button"
+                            className={`${styles.btn} ${styles.btnSm}`}
+                            disabled={saving}
+                            onClick={() => void savePatch({ webSearchApiKeyWrite: { apiKey: '' } })}
+                          >
+                            {isZh ? '清除密钥' : 'Clear Key'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </section>
+
+            <section className={styles.card}>
+              <div className={styles.profileHeader}>
+                <h2 className={styles.sectionTitle}>{t.search.enginesTitle}</h2>
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnSm}`}
+                  onClick={() => setShowAddEngineForm((prev) => !prev)}
+                >
+                  {showAddEngineForm ? t.app.cancel : t.search.addEngine}
+                </button>
+              </div>
+
+              <label className={styles.field}>
+                <span className={styles.label}>{t.search.defaultEngine}</span>
+                <select
+                  className={styles.select}
+                  aria-label={t.search.defaultEngine}
+                  value={settings.search.activeEngineId ?? ''}
                   onChange={(e) =>
                     void savePatch({
                       search: {
-                        ...settings.search,
-                        engines: settings.search.engines.map((item) =>
-                          item.id === engine.id ? { ...item, enabled: e.target.checked } : item,
-                        ),
+                        engines: settings.search.engines,
+                        activeEngineId: e.target.value ? e.target.value : null,
                       },
                     })
                   }
-                />
-                <div>
-                  <strong>{engine.name}</strong>
-                  <div className={styles.hint}>{engine.template}</div>
+                >
+                  <option value="">{t.search.unsetDefault}</option>
+                  {settings.search.engines.map((engine) => (
+                    <option key={engine.id} value={engine.id}>
+                      {engine.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {showAddEngineForm && (
+                <div className={styles.subCard}>
+                  <div className={styles.fieldRow}>
+                    <label className={styles.field}>
+                      <span className={styles.label}>{t.search.customName}</span>
+                      <input
+                        className={styles.input}
+                        value={customEngineName}
+                        onChange={(e) => setCustomEngineName(e.target.value)}
+                      />
+                    </label>
+                    <label className={styles.field}>
+                      <span className={styles.label}>{t.search.customTemplate}</span>
+                      <input
+                        className={styles.input}
+                        placeholder="https://example.com/search?q={query}"
+                        value={customEngineTemplate}
+                        onChange={(e) => setCustomEngineTemplate(e.target.value)}
+                      />
+                    </label>
+                  </div>
+
+                  <div className={styles.actions}>
+                    <button
+                      type="button"
+                      className={`${styles.btn} ${styles.btnSm}`}
+                      onClick={() => void handleTestSearchTemplate()}
+                    >
+                      {t.search.testTemplate}
+                    </button>
+                    <button
+                      type="button"
+                      className={`${styles.btn} ${styles.btnSm} ${styles.btnPrimary}`}
+                      disabled={saving}
+                      onClick={() => void handleAddCustomEngine()}
+                    >
+                      {t.app.add}
+                    </button>
+                  </div>
                 </div>
-                <span className={styles.badge}>#{engine.order}</span>
-                {!engine.builtin && (
-                  <button
-                    type="button"
-                    className={`${styles.btn} ${styles.btnSm} ${styles.btnDanger}`}
-                    onClick={() =>
+              )}
+
+              {settings.search.engines.map((engine) => (
+                <div key={engine.id} className={styles.engineRow}>
+                  <input
+                    type="checkbox"
+                    checked={engine.enabled}
+                    aria-label={engine.name}
+                    onChange={(e) =>
                       void savePatch({
                         search: {
-                          ...settings.search,
-                          engines: settings.search.engines.filter((item) => item.id !== engine.id),
+                          engines: settings.search.engines.map((item) =>
+                            item.id === engine.id ? { ...item, enabled: e.target.checked } : item,
+                          ),
+                          activeEngineId: settings.search.activeEngineId,
                         },
                       })
                     }
-                  >
-                    {t.app.delete}
-                  </button>
-                )}
-              </div>
-            ))}
+                  />
+                  <div>
+                    <strong>{engine.name}</strong>
+                    <div className={styles.hint}>{engine.template}</div>
+                  </div>
+                  <span className={styles.badge}>#{engine.order}</span>
+                  {!engine.builtin && (
+                    <button
+                      type="button"
+                      className={`${styles.btn} ${styles.btnSm} ${styles.btnDanger}`}
+                      onClick={() =>
+                        void savePatch({
+                          search: {
+                            engines: settings.search.engines.filter(
+                              (item) => item.id !== engine.id,
+                            ),
+                            activeEngineId: settings.search.activeEngineId,
+                          },
+                        })
+                      }
+                    >
+                      {t.app.delete}
+                    </button>
+                  )}
+                </div>
+              ))}
 
-            <div className={styles.actions}>
-              <button
-                type="button"
-                className={styles.btn}
-                disabled={saving}
-                onClick={async () => {
-                  try {
-                    await window.glossae.invoke('search:clearData')
-                    showToast(
-                      'success',
-                      isZh
-                        ? '已清除独立搜索会话数据（保留引擎列表与默认引擎）'
-                        : 'Search session data cleared',
-                    )
-                  } catch (err) {
-                    const appErr = err as AppError
-                    showToast('error', appErr.message ?? '清除失败')
-                  }
-                }}
-              >
-                {t.search.clearData}
-              </button>
-            </div>
-          </section>
+              <div className={styles.actions}>
+                <button
+                  type="button"
+                  className={styles.btn}
+                  disabled={saving}
+                  onClick={async () => {
+                    try {
+                      await window.glossae.invoke('search:clearData')
+                      showToast(
+                        'success',
+                        isZh
+                          ? '已清除独立搜索会话数据（保留引擎列表与默认引擎）'
+                          : 'Search session data cleared',
+                      )
+                    } catch (err) {
+                      const appErr = err as AppError
+                      showToast('error', appErr.message ?? '清除失败')
+                    }
+                  }}
+                >
+                  {t.search.clearData}
+                </button>
+              </div>
+            </section>
+          </>
         )}
 
         {section === 'knowledge' && (

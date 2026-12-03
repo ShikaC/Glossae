@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { pickEffectiveSearchEngine } from '@contracts/facade'
+import { extractUrlFromSelection, pickEffectiveSearchEngine } from '@contracts/facade'
 import type {
   AppError,
   ContextSnapshot,
@@ -232,9 +232,92 @@ export function ToolbarSurface() {
     }
   }
 
+  async function handleUpdateL2(patch: { enabled?: boolean; surrounding?: string }): Promise<void> {
+    if (!selection || !context) return
+    setContext({
+      ...context,
+      ...(patch.surrounding !== undefined ? { surrounding: patch.surrounding } : {}),
+      layers: {
+        ...context.layers,
+        ...(patch.enabled !== undefined ? { l2: patch.enabled } : {}),
+      },
+    })
+    try {
+      await window.glossae.invoke('context:update', {
+        selectionId: selection.id,
+        layer: 'l2',
+        ...patch,
+      })
+    } catch (err) {
+      const appErr = err as AppError
+      setErrorText(appErr.message)
+    }
+  }
+
+  async function handleUpdateL3(patch: { enabled?: boolean; pageUrl?: string }): Promise<void> {
+    if (!selection || !context) return
+    setContext({
+      ...context,
+      ...(patch.pageUrl !== undefined ? { pageUrl: patch.pageUrl } : {}),
+      layers: {
+        ...context.layers,
+        ...(patch.enabled !== undefined ? { l3: patch.enabled } : {}),
+      },
+    })
+    try {
+      await window.glossae.invoke('context:update', {
+        selectionId: selection.id,
+        layer: 'l3',
+        ...patch,
+      })
+    } catch (err) {
+      const appErr = err as AppError
+      setErrorText(appErr.message)
+    }
+  }
+
+  async function handleUpdateL4(patch: {
+    enabled?: boolean
+    documentText?: string
+  }): Promise<void> {
+    if (!selection || !context) return
+    try {
+      await window.glossae.invoke('context:update', {
+        selectionId: selection.id,
+        layer: 'l4',
+        ...patch,
+      })
+      setContext({
+        ...context,
+        ...(patch.documentText !== undefined ? { documentText: patch.documentText } : {}),
+        layers: {
+          ...context.layers,
+          ...(patch.enabled !== undefined ? { l4: patch.enabled } : {}),
+        },
+      })
+    } catch (err) {
+      const appErr = err as AppError
+      setErrorText(appErr.message)
+    }
+  }
+
   if (!selection) {
     return null
   }
+
+  const isDocumentMode = context?.mode === 'document'
+  const isUrlSelection = Boolean(extractUrlFromSelection(l0Text))
+  const summarizeLabel = isDocumentMode
+    ? isZh
+      ? '总结全文'
+      : 'Summarize Doc'
+    : isUrlSelection
+      ? isZh
+        ? '总结链接'
+        : 'Summarize Link'
+      : isZh
+        ? '总结'
+        : 'Summarize'
 
   return (
     <div
@@ -279,11 +362,11 @@ export function ToolbarSurface() {
         <button
           type="button"
           className={styles.actionBtn}
-          disabled
-          title={isZh ? 'M3 启用' : 'Available in M3'}
-          aria-label={isZh ? '总结' : 'Summarize'}
+          disabled={!l0Ready || !hasModel}
+          aria-label={summarizeLabel}
+          onClick={() => void handleRunAction('summarize')}
         >
-          {isZh ? '总结' : 'Summarize'}
+          {summarizeLabel}
         </button>
 
         <div className={styles.splitGroup}>
@@ -462,10 +545,74 @@ export function ToolbarSurface() {
             />
           </div>
 
-          <div className={styles.mutedRow}>
-            {isZh
-              ? 'L2 选区前后文 / L3 页面链接 / L4 正文将在 M3 里程碑启用'
-              : 'L2 Surrounding / L3 URL / L4 Document will be enabled in M3'}
+          <div className={styles.layerBlock}>
+            <label className={styles.layerHeader}>
+              <span>
+                <input
+                  type="checkbox"
+                  checked={context.layers.l2}
+                  onChange={(e) => void handleUpdateL2({ enabled: e.target.checked })}
+                />{' '}
+                {isZh ? 'L2 选区前后文' : 'L2 Surrounding Context'}
+              </span>
+            </label>
+            <textarea
+              className={styles.textarea}
+              aria-label="L2 Surrounding"
+              disabled={!context.layers.l2}
+              value={context.surrounding ?? ''}
+              placeholder={isZh ? '自动采集或手动补充前后文…' : 'Auto-captured or manual context…'}
+              onChange={(e) => void handleUpdateL2({ surrounding: e.target.value })}
+            />
+          </div>
+
+          <div className={styles.layerBlock}>
+            <label className={styles.layerHeader}>
+              <span>
+                <input
+                  type="checkbox"
+                  checked={context.layers.l3}
+                  onChange={(e) => void handleUpdateL3({ enabled: e.target.checked })}
+                />{' '}
+                {isZh ? 'L3 页面链接' : 'L3 Page URL'}
+              </span>
+            </label>
+            <input
+              className={styles.input}
+              aria-label="L3 Page URL"
+              disabled={!context.layers.l3}
+              value={context.pageUrl ?? ''}
+              placeholder="https://..."
+              onChange={(e) => void handleUpdateL3({ pageUrl: e.target.value })}
+            />
+          </div>
+
+          <div className={styles.layerBlock}>
+            <label className={styles.layerHeader}>
+              <span>
+                <input
+                  type="checkbox"
+                  checked={context.layers.l4}
+                  disabled={context.mode === 'document'}
+                  onChange={(e) => void handleUpdateL4({ enabled: e.target.checked })}
+                />{' '}
+                {context.mode === 'document'
+                  ? isZh
+                    ? 'L4 文档正文（文档模式已锁定）'
+                    : 'L4 Document (Locked in Document Mode)'
+                  : isZh
+                    ? 'L4 正文摘录'
+                    : 'L4 Document Text'}
+              </span>
+            </label>
+            <textarea
+              className={styles.textarea}
+              aria-label="L4 Document"
+              disabled={!context.layers.l4}
+              value={context.documentText ?? ''}
+              placeholder={isZh ? '长文或网页正文内容…' : 'Long text or extracted page body…'}
+              onChange={(e) => void handleUpdateL4({ documentText: e.target.value })}
+            />
           </div>
         </section>
       )}

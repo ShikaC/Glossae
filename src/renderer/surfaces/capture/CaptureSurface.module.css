@@ -167,9 +167,27 @@
   outline-offset: 1px;
 }
 
+.askFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .askHint {
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.webToggleLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
 }
 
 .ocrCard {

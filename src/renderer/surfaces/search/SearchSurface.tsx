@@ -27,6 +27,13 @@ export function SearchSurface() {
   const [state, setState] = useState<SearchState>(EMPTY_STATE)
   const [queryInput, setQueryInput] = useState('')
   const [pinned, setPinned] = useState(false)
+  const [extracting, setExtracting] = useState(false)
+  const [extractedPreview, setExtractedPreview] = useState<{
+    title: string
+    url: string
+    text?: string
+    error?: AppError
+  } | null>(null)
   const [toast, setToast] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
 
@@ -55,10 +62,16 @@ export function SearchSurface() {
       setQueryInput(next.query)
     })
 
+    const unsubExtracted = window.glossae.on('search:extracted', (payload) => {
+      setExtracting(false)
+      setExtractedPreview(payload)
+    })
+
     return () => {
       active = false
       unsubConfig()
       unsubState()
+      unsubExtracted()
     }
   }, [])
 
@@ -157,6 +170,26 @@ export function SearchSurface() {
     }
   }
 
+  async function handleExtractPage(): Promise<void> {
+    setExtracting(true)
+    try {
+      await window.glossae.invoke('search:extract')
+    } catch (err) {
+      setExtracting(false)
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '正文提取失败' : 'Failed to extract page'))
+    }
+  }
+
+  async function handleExplainPage(): Promise<void> {
+    try {
+      await window.glossae.invoke('search:explainPage')
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '解释当前页面失败' : 'Failed to explain page'))
+    }
+  }
+
   const effectiveEngineId = state.engineId ?? config?.search.activeEngineId ?? ''
 
   return (
@@ -241,19 +274,29 @@ export function SearchSurface() {
         <button
           type="button"
           className={styles.iconBtn}
-          disabled
-          title={isZh ? 'M3 启用' : 'Available in M3'}
+          disabled={extracting || (!state.url && !state.lastUrl)}
+          title={isZh ? '只读提取当前页面正文' : 'Extract readable page text'}
           aria-label={isZh ? '抓取正文' : 'Extract Page'}
+          onClick={() => void handleExtractPage()}
         >
-          {isZh ? '抓取' : 'Extract'}
+          {extracting ? (isZh ? '抓取中…' : 'Extracting…') : isZh ? '抓取' : 'Extract'}
         </button>
 
         <button
           type="button"
           className={styles.iconBtn}
-          disabled
-          title={isZh ? 'M3 启用' : 'Available in M3'}
+          disabled={(!state.url && !state.lastUrl) || !config?.model.hasActiveProfile}
+          title={
+            config?.model.hasActiveProfile
+              ? isZh
+                ? '抓取当前页面正文并交给模型解释总结'
+                : 'Extract and explain current page'
+              : isZh
+                ? '请先在设置中配置模型'
+                : 'Configure a model first'
+          }
           aria-label={isZh ? '解释当前页面' : 'Explain Page'}
+          onClick={() => void handleExplainPage()}
         >
           {isZh ? '解释页面' : 'Explain'}
         </button>
@@ -347,6 +390,45 @@ export function SearchSurface() {
           </div>
         ) : null}
       </main>
+
+      {extractedPreview && (
+        <div
+          className={styles.extractBanner}
+          role="dialog"
+          aria-label={isZh ? '页面正文预览' : 'Extracted Page Preview'}
+        >
+          <div className={styles.extractHeader}>
+            <strong>{extractedPreview.title || extractedPreview.url}</strong>
+            <div className={styles.extractActions}>
+              {extractedPreview.text && (
+                <button
+                  type="button"
+                  className={styles.btn}
+                  onClick={() => {
+                    void window.glossae
+                      .invoke('clipboard:writeText', { text: extractedPreview.text ?? '' })
+                      .then(() => showToast(isZh ? '已复制页面正文' : 'Page text copied'))
+                  }}
+                >
+                  {isZh ? '复制正文' : 'Copy Text'}
+                </button>
+              )}
+              <button
+                type="button"
+                className={styles.btn}
+                onClick={() => setExtractedPreview(null)}
+              >
+                {isZh ? '关闭预览' : 'Close'}
+              </button>
+            </div>
+          </div>
+          {extractedPreview.error ? (
+            <div className={styles.overlayDesc}>{extractedPreview.error.message}</div>
+          ) : (
+            <pre className={styles.extractPre}>{extractedPreview.text}</pre>
+          )}
+        </div>
+      )}
 
       {toast && (
         <div className={styles.toast} role="status">

@@ -58,10 +58,16 @@ export function CaptureSurface() {
   const [ocrText, setOcrText] = useState('')
   const [ocrError, setOcrError] = useState<AppError | null>(null)
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
+  const [webSearchOn, setWebSearchOn] = useState(false)
 
   const sessionRef = useRef<CaptureSession | null>(null)
   const completionRef = useRef<CaptureCompletion | null>(null)
   const askInputRef = useRef<HTMLInputElement | null>(null)
+  const configRef = useRef<RuntimeConfigView | null>(null)
+
+  useEffect(() => {
+    configRef.current = config
+  }, [config])
 
   useEffect(() => {
     sessionRef.current = session
@@ -118,6 +124,10 @@ export function CaptureSurface() {
     const unsubStart = window.glossae.on('capture:start', ({ session: nextSession }) => {
       sessionRef.current = nextSession
       completionRef.current = null
+      const curCfg = configRef.current
+      setWebSearchOn(
+        Boolean(curCfg?.search.webSearch.enabled && curCfg.search.webSearch.trigger === 'auto'),
+      )
       setSession(nextSession)
       setDragStart(null)
       setSelectionRect(null)
@@ -269,13 +279,16 @@ export function CaptureSurface() {
       setBusyAction('explaining')
     }
     try {
-      await window.glossae.invoke('capture:explain', { sessionId: curSession.sessionId })
+      await window.glossae.invoke('capture:explain', {
+        sessionId: curSession.sessionId,
+        enableWebSearch: webSearchOn,
+      })
     } catch (err) {
       setBusyAction(null)
       const appErr = err as AppError
       showTempStatus(appErr.message || (isZh ? '发起解释失败' : 'Failed to explain'))
     }
-  }, [config?.model.activeProfileVision, isZh, showTempStatus])
+  }, [config?.model.activeProfileVision, webSearchOn, isZh, showTempStatus])
 
   const handleOpenAsk = useCallback(async () => {
     const curSession = sessionRef.current
@@ -314,13 +327,14 @@ export function CaptureSurface() {
       await window.glossae.invoke('capture:explain', {
         sessionId: curSession.sessionId,
         instruction: q,
+        enableWebSearch: webSearchOn,
       })
     } catch (err) {
       setBusyAction(null)
       const appErr = err as AppError
       showTempStatus(appErr.message || (isZh ? '发送提问失败' : 'Failed to send question'))
     }
-  }, [questionText, isZh, showTempStatus])
+  }, [questionText, webSearchOn, isZh, showTempStatus])
 
   const handleConfirmExplainWithOcr = useCallback(async () => {
     const curSession = sessionRef.current
@@ -341,13 +355,14 @@ export function CaptureSurface() {
         sessionId: curSession.sessionId,
         ocrText: trimmed,
         ...(q ? { instruction: q } : {}),
+        enableWebSearch: webSearchOn,
       })
     } catch (err) {
       setBusyAction(null)
       const appErr = err as AppError
       showTempStatus(appErr.message || (isZh ? '发起解释失败' : 'Failed to explain'))
     }
-  }, [ocrText, questionText, ocrPanelMode, isZh, showTempStatus])
+  }, [ocrText, questionText, ocrPanelMode, webSearchOn, isZh, showTempStatus])
 
   const handleExtractText = useCallback(async () => {
     const curSession = sessionRef.current
@@ -622,6 +637,20 @@ export function CaptureSurface() {
             >
               {isZh ? '复制图片' : 'Copy Image'}
             </button>
+            <button
+              type="button"
+              className={`${styles.barBtn} ${webSearchOn ? styles.barBtnActive : ''}`}
+              aria-pressed={webSearchOn}
+              disabled={busyAction !== null}
+              title={
+                isZh
+                  ? '开启后将在回答前联网查证截图中出现的网站、术语或专有名词'
+                  : 'Search the web for sites or terms in this screenshot'
+              }
+              onClick={() => setWebSearchOn((prev) => !prev)}
+            >
+              {isZh ? (webSearchOn ? '联网：开' : '联网') : webSearchOn ? 'Web: On' : 'Web'}
+            </button>
             <span className={styles.divider} />
             <button
               type="button"
@@ -677,10 +706,20 @@ export function CaptureSurface() {
                       : 'Send'}
                 </button>
               </div>
-              <div className={styles.askHint}>
-                {isZh
-                  ? '将连同当前截图发往视觉模型回答，可在结果面板继续多轮追问。'
-                  : 'Sends your question with the captured image; continue chatting in the Result panel.'}
+              <div className={styles.askFooter}>
+                <span className={styles.askHint}>
+                  {isZh
+                    ? '将连同当前截图发往视觉模型回答，可在结果面板继续多轮追问。'
+                    : 'Sends your question with the captured image; continue chatting in the Result panel.'}
+                </span>
+                <label className={styles.webToggleLabel}>
+                  <input
+                    type="checkbox"
+                    checked={webSearchOn}
+                    onChange={(e) => setWebSearchOn(e.target.checked)}
+                  />
+                  <span>{isZh ? '联网查证' : 'Web Search'}</span>
+                </label>
               </div>
             </div>
           )}
@@ -780,6 +819,14 @@ export function CaptureSurface() {
           )}
 
           <div className={styles.ocrActions}>
+            <label className={styles.webToggleLabel} style={{ marginRight: 'auto' }}>
+              <input
+                type="checkbox"
+                checked={webSearchOn}
+                onChange={(e) => setWebSearchOn(e.target.checked)}
+              />
+              <span>{isZh ? '发送前联网查证' : 'Search Web'}</span>
+            </label>
             <button type="button" className={styles.cardBtn} onClick={handleReselect}>
               {isZh ? '重新框选' : 'Reselect'}
             </button>
