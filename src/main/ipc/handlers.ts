@@ -362,11 +362,11 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
     return { pinned: nextPinned }
   })
 
-  router.register('search:extract', async () => {
+  router.register('search:extract', async (payload) => {
     if (!deps.searchService) {
       throw new GlossaeError('E_REQUEST_STATE', '搜索服务尚未初始化')
     }
-    await deps.searchService.extractCurrentPage()
+    await deps.searchService.extractCurrentPage(payload?.action)
     return null
   })
 

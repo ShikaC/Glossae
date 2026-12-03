@@ -28,6 +28,7 @@ export function SearchSurface() {
   const [queryInput, setQueryInput] = useState('')
   const [pinned, setPinned] = useState(false)
   const [extracting, setExtracting] = useState(false)
+  const [extractedForUrl, setExtractedForUrl] = useState<string | null>(null)
   const [extractedPreview, setExtractedPreview] = useState<{
     title: string
     url: string
@@ -36,6 +37,8 @@ export function SearchSurface() {
   } | null>(null)
   const [toast, setToast] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
+  const lastStateUrlRef = useRef<string>('')
+  const lastStateQueryRef = useRef<string>('')
 
   function showToast(text: string): void {
     setToast(text)
@@ -58,6 +61,14 @@ export function SearchSurface() {
     })
 
     const unsubState = window.glossae.on('search:state', (next) => {
+      const urlChanged = Boolean(next.url && next.url !== lastStateUrlRef.current)
+      const queryChanged = Boolean(next.query !== lastStateQueryRef.current)
+      if (urlChanged || queryChanged) {
+        setExtractedForUrl(null)
+        setExtractedPreview(null)
+      }
+      lastStateUrlRef.current = next.url
+      lastStateQueryRef.current = next.query
       setState(next)
       setQueryInput(next.query)
     })
@@ -65,6 +76,9 @@ export function SearchSurface() {
     const unsubExtracted = window.glossae.on('search:extracted', (payload) => {
       setExtracting(false)
       setExtractedPreview(payload)
+      if (!payload.error && payload.text) {
+        setExtractedForUrl(payload.url || lastStateUrlRef.current || '__extracted__')
+      }
     })
 
     return () => {
@@ -128,6 +142,8 @@ export function SearchSurface() {
   async function handleSubmitQuery(overrideEngineId?: string): Promise<void> {
     const trimmed = queryInput.trim()
     if (!trimmed) return
+    setExtractedForUrl(null)
+    setExtractedPreview(null)
     try {
       await window.glossae.invoke('search:update', {
         query: trimmed,
@@ -141,6 +157,8 @@ export function SearchSurface() {
 
   async function handleEngineChange(nextEngineId: string): Promise<void> {
     if (!nextEngineId) return
+    setExtractedForUrl(null)
+    setExtractedPreview(null)
     try {
       await window.glossae.invoke('search:update', {
         engineId: nextEngineId,
@@ -173,12 +191,17 @@ export function SearchSurface() {
   async function handleExtractPage(): Promise<void> {
     setExtracting(true)
     try {
-      await window.glossae.invoke('search:extract')
+      await window.glossae.invoke('search:extract', { action: 'extract' })
     } catch (err) {
       setExtracting(false)
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '正文提取失败' : 'Failed to extract page'))
     }
+  }
+
+  function handleCloseExtractPreview(): void {
+    setExtractedPreview(null)
+    void window.glossae.invoke('search:extract', { action: 'closePreview' }).catch(() => undefined)
   }
 
   async function handleExplainPage(): Promise<void> {
@@ -191,6 +214,10 @@ export function SearchSurface() {
   }
 
   const effectiveEngineId = state.engineId ?? config?.search.activeEngineId ?? ''
+  const isCurrentPageExtracted = Boolean(
+    extractedForUrl &&
+    (!state.url || extractedForUrl === state.url || extractedForUrl === '__extracted__'),
+  )
 
   return (
     <div className={styles.shell}>
@@ -273,13 +300,31 @@ export function SearchSurface() {
 
         <button
           type="button"
-          className={styles.iconBtn}
+          className={`${styles.iconBtn} ${isCurrentPageExtracted ? styles.pinActive : ''}`}
           disabled={extracting || (!state.url && !state.lastUrl)}
-          title={isZh ? '只读提取当前页面正文' : 'Extract readable page text'}
+          title={
+            isCurrentPageExtracted
+              ? isZh
+                ? '已提取当前页面干净正文（不消耗模型 Token），点击可重新查看或复制'
+                : 'Page text extracted (no model tokens used); click to reopen preview'
+              : isZh
+                ? '只读提取当前页面干净正文供预览与复制（不消耗模型 Token）'
+                : 'Extract clean page text for preview & copy (no model tokens)'
+          }
           aria-label={isZh ? '抓取正文' : 'Extract Page'}
           onClick={() => void handleExtractPage()}
         >
-          {extracting ? (isZh ? '抓取中…' : 'Extracting…') : isZh ? '抓取' : 'Extract'}
+          {extracting
+            ? isZh
+              ? '抓取中…'
+              : 'Extracting…'
+            : isCurrentPageExtracted
+              ? isZh
+                ? '已抓取'
+                : 'Extracted'
+              : isZh
+                ? '抓取'
+                : 'Extract'}
         </button>
 
         <button
@@ -413,11 +458,7 @@ export function SearchSurface() {
                   {isZh ? '复制正文' : 'Copy Text'}
                 </button>
               )}
-              <button
-                type="button"
-                className={styles.btn}
-                onClick={() => setExtractedPreview(null)}
-              >
+              <button type="button" className={styles.btn} onClick={handleCloseExtractPreview}>
                 {isZh ? '关闭预览' : 'Close'}
               </button>
             </div>

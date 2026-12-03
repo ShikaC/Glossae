@@ -137,6 +137,7 @@ export class ConversationArchiveService {
     windowTitle?: string
     pageUrl?: string
     selectionText?: string
+    documentText?: string
     ocrText?: string | null
     captureImageDataUrl?: string | null
     turn: ArchivedConversationTurn
@@ -171,6 +172,7 @@ export class ConversationArchiveService {
         ...(params.windowTitle ? { windowTitle: params.windowTitle } : {}),
         ...(params.pageUrl ? { pageUrl: params.pageUrl } : {}),
         ...(params.selectionText ? { selectionText: params.selectionText } : {}),
+        ...(params.documentText ? { documentText: params.documentText } : {}),
         ...(params.ocrText ? { ocrText: params.ocrText } : {}),
         ...(assetName ? { captureImageAsset: assetName } : {}),
         turnCount: 1,
@@ -217,6 +219,9 @@ export class ConversationArchiveService {
       }
       if (!existing.ocrText && params.ocrText) {
         existing.ocrText = params.ocrText
+      }
+      if (!existing.documentText && params.documentText) {
+        existing.documentText = params.documentText
       }
       existing.turnCount = existing.turns.length
       existing.updatedAt = now

@@ -25,6 +25,8 @@ export interface SearchWindowBridge {
   extractCurrentHtml?: () => Promise<{ html: string; url: string; title: string }>
   /** M3：向搜索外壳推送 search:extracted 预览或失败状态 */
   sendExtracted?: (payload: { title: string; url: string; text?: string; error?: AppError }) => void
+  /** M3：为底部抓取正文预览抽屉预留可见空间，避免被原生 WebContentsView 遮挡 */
+  setExtractPreviewInset?: (px: number) => void
 }
 
 export interface SearchServiceOptions {
@@ -304,12 +306,18 @@ export class SearchService {
 
   /**
    * M3“抓取正文”：只读提取当前搜索页 DOM 正文并通过 search:extracted 推送给搜索窗口。
+   * 同步预留底部 240px 空间，确保预览抽屉不被原生 WebContentsView 遮挡。
    */
-  async extractCurrentPage(): Promise<void> {
+  async extractCurrentPage(action: 'extract' | 'closePreview' = 'extract'): Promise<void> {
+    if (action === 'closePreview') {
+      this.windowBridge.setExtractPreviewInset?.(0)
+      return
+    }
     const currentUrl = this.state.url || this.state.lastUrl || ''
     const currentTitle = this.state.title || currentUrl
     if (!currentUrl || !this.windowBridge.extractCurrentHtml || !this.pageFetchPort) {
       const err = createAppError('E_SEARCH_EXTRACT_FAILED', '当前没有可提取正文的搜索页面')
+      this.windowBridge.setExtractPreviewInset?.(180)
       this.windowBridge.sendExtracted?.({ title: currentTitle, url: currentUrl, error: err })
       throw new GlossaeError(err.code, err.message)
     }
@@ -321,6 +329,7 @@ export class SearchService {
         snap.url || currentUrl,
         snap.title || currentTitle,
       )
+      this.windowBridge.setExtractPreviewInset?.(240)
       this.windowBridge.sendExtracted?.({
         title: extracted.title,
         url: extracted.url,
@@ -331,6 +340,7 @@ export class SearchService {
         err instanceof GlossaeError
           ? err.appError
           : createAppError('E_SEARCH_EXTRACT_FAILED', '未能从当前页面提取到有效正文')
+      this.windowBridge.setExtractPreviewInset?.(180)
       this.windowBridge.sendExtracted?.({
         title: currentTitle,
         url: currentUrl,

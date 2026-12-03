@@ -95,6 +95,9 @@ export interface AiStartedPayload {
   estimatedInputTokens: number
   segmentCount?: number
   degradedReasons: DegradationReason[]
+  /** 链接抓取或页面解释完成后回传完整正文，供结果面板展示文档附件卡片与全文预览 */
+  documentText?: string
+  documentTitle?: string
 }
 
 export type AiDeltaPayload =

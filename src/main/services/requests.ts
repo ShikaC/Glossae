@@ -34,6 +34,7 @@ import { buildInterruptedAnswerPlaceholder, extractStreamingCoreMeaning } from '
 import { collectEnabledEvidenceCorpus, verifyEvidenceAgainstContext } from '@core/answer/evidence'
 import { buildSchemaFallbackAnswer, parseModelAnswerJson } from '@core/answer/parser'
 import {
+  codePointLength,
   estimateTokens,
   SELECTION_PREVIEW_MAX_LENGTH,
   sliceByCodePoints,
@@ -180,6 +181,11 @@ function buildResultContextView(
     snapshot.origin === 'capture' && capturePreviewDataUrl?.startsWith('data:image/')
       ? capturePreviewDataUrl
       : ''
+  const fullDocText =
+    snapshot.documentText?.trim() ||
+    (codePointLength(snapshot.selection) > SELECTION_PREVIEW_MAX_LENGTH
+      ? snapshot.selection.trim()
+      : '')
   return {
     mode: snapshot.mode,
     origin: snapshot.origin,
@@ -192,6 +198,7 @@ function buildResultContextView(
     ...(normalizedOcr.length > 0 ? { ocrText: normalizedOcr } : {}),
     ...(normalizedInstruction.length > 0 ? { promptInstruction: normalizedInstruction } : {}),
     ...(normalizedPreview.length > 0 ? { capturePreviewDataUrl: normalizedPreview } : {}),
+    ...(fullDocText.length > 0 ? { documentText: fullDocText } : {}),
     selectionPreview: sliceByCodePoints(snapshot.selection, SELECTION_PREVIEW_MAX_LENGTH),
     preparation,
     ...(preparationReason ? { preparationReason } : {}),
@@ -1058,12 +1065,21 @@ export class RequestPipelineService {
 
         record.rawStreamBuffer = ''
         if (!passParams.overridePrompt) {
+          const startedDocText = passParams.passSnapshot.documentText?.trim()
           this.callbacks.sendAiStarted({
             requestId: record.requestId,
             actionId: record.actionId,
             estimatedInputTokens: prompt.estimatedInputTokens,
             ...(passParams.segmentCount ? { segmentCount: passParams.segmentCount } : {}),
             degradedReasons: passParams.passDegradedReasons,
+            ...(startedDocText
+              ? {
+                  documentText: startedDocText,
+                  documentTitle:
+                    passParams.passSnapshot.windowTitle?.trim() ||
+                    sliceByCodePoints(passParams.passSnapshot.selection, 60),
+                }
+              : {}),
           })
         }
 
@@ -1180,6 +1196,13 @@ export class RequestPipelineService {
           estimatedInputTokens: routeTokens,
           segmentCount: segments.length,
           degradedReasons,
+          ...(docText
+            ? {
+                documentText: docText,
+                documentTitle:
+                  snapshot.windowTitle?.trim() || sliceByCodePoints(snapshot.selection, 60),
+              }
+            : {}),
         })
         const segmentSummaries = await this.runSegmentedMapPhase({
           record,
@@ -1441,6 +1464,12 @@ export class RequestPipelineService {
             snapshot.windowTitle?.trim() ||
             '截图内容'
 
+      const archivedDocText =
+        snapshot.documentText?.trim() ||
+        (codePointLength(snapshot.selection) > SELECTION_PREVIEW_MAX_LENGTH
+          ? snapshot.selection.trim()
+          : undefined)
+
       this.conversationArchive?.upsertTurn({
         conversationId: conv.session.baseRequestId,
         origin: snapshot.origin === 'clipboard' ? 'selection' : snapshot.origin,
@@ -1449,6 +1478,7 @@ export class RequestPipelineService {
         windowTitle: snapshot.windowTitle,
         pageUrl: snapshot.pageUrl,
         selectionText: snapshot.selection,
+        ...(archivedDocText ? { documentText: archivedDocText } : {}),
         ocrText: conv.captureOcrText,
         captureImageDataUrl: conv.captureImageDataUrl,
         turn: {

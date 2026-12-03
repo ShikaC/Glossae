@@ -278,14 +278,24 @@ test('M3 语境采集、页面抓取、长文分片与混合联网搜索真机�
     const searchPage = await searchWinPromise
     await searchPage.waitForLoadState('domcontentloaded')
 
-    // 等待文章加载完成后点击“抓取”按钮
+    // 等待文章加载完成后点击“抓取”按钮，验证按钮文案变为“已抓取”且展示预览；重新搜索后重置回“抓取”
     const extractBtn = searchPage.getByRole('button', { name: '抓取正文' })
     await expect(extractBtn).toBeEnabled({ timeout: 10000 })
+    await expect(extractBtn).toHaveText('抓取')
     await extractBtn.click()
+    await expect(extractBtn).toHaveText('已抓取', { timeout: 10000 })
     await expect(searchPage.getByRole('dialog', { name: '页面正文预览' })).toContainText(
       'Glossae M3 Architecture',
       { timeout: 10000 },
     )
+    await searchPage.getByRole('button', { name: '关闭预览' }).click()
+    await expect(extractBtn).toHaveText('已抓取')
+
+    // 重新输入关键词并回车搜索，验证“已抓取”立即重置回“抓取”
+    const searchInput = searchPage.getByLabel('搜索关键词')
+    await searchInput.fill('Glossae Reload')
+    await searchInput.press('Enter')
+    await expect(extractBtn).toHaveText('抓取', { timeout: 10000 })
 
     // 点击“解释页面”打开结果面板并收到流式结构化回答
     const resultWinPromise = electronApp.waitForEvent('window', (w) =>
@@ -344,6 +354,15 @@ test('M3 语境采集、页面抓取、长文分片与混合联网搜索真机�
       { timeout: 15000 },
     )
     expect(mapCallCount).toBeGreaterThanOrEqual(2)
+
+    // 验证长文以文档附件卡片形式呈现，并支持点击弹出全文预览看到末尾章节
+    const docCard = resultPage.getByRole('button', { name: /长文文档：/ })
+    await expect(docCard).toBeVisible()
+    await docCard.click()
+    const docPreviewDialog = resultPage.getByRole('dialog', { name: '文档全文预览' })
+    await expect(docPreviewDialog).toContainText('第三章 长文总结与联网查证')
+    await docPreviewDialog.getByRole('button', { name: '关闭' }).click()
+    await expect(docPreviewDialog).toHaveCount(0)
 
     // 4. 点击结果面板底部“联网查证”按钮，验证不覆盖此前摘要而是追加新轮次，并展示可点击的“参考来源”
     await resultPage.getByRole('button', { name: '联网查证' }).click()

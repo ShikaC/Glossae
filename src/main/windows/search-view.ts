@@ -31,6 +31,7 @@ export class SearchViewController {
   private view: WebContentsView | null = null
   private attachedWindow: BrowserWindow | null = null
   private overlayMode = true
+  private bottomInset = 0
   private lastAttemptedUrl: string | null = null
   private selectionTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -88,6 +89,7 @@ export class SearchViewController {
     const view = this.attachToWindow(win)
     this.lastAttemptedUrl = url
     this.overlayMode = false
+    this.bottomInset = 0
     this.syncBounds()
 
     try {
@@ -148,6 +150,11 @@ export class SearchViewController {
     }
   }
 
+  setBottomInset(px: number): void {
+    this.bottomInset = Math.max(0, Math.round(px))
+    this.syncBounds()
+  }
+
   syncBounds(): void {
     if (!this.view || !this.attachedWindow || this.attachedWindow.isDestroyed()) return
     if (this.overlayMode) {
@@ -155,11 +162,13 @@ export class SearchViewController {
       return
     }
     const [width, height] = this.attachedWindow.getContentSize()
+    const available = Math.max(0, (height ?? 0) - SEARCH_TOP_BAR_HEIGHT)
+    const effectiveInset = Math.min(this.bottomInset, Math.max(0, available - 120))
     this.view.setBounds({
       x: 0,
       y: SEARCH_TOP_BAR_HEIGHT,
       width: Math.max(0, width ?? 0),
-      height: Math.max(0, (height ?? 0) - SEARCH_TOP_BAR_HEIGHT),
+      height: Math.max(0, available - effectiveInset),
     })
   }
 
@@ -189,6 +198,7 @@ export class SearchViewController {
     this.view = null
     this.attachedWindow = null
     this.overlayMode = true
+    this.bottomInset = 0
   }
 
   async clearSessionData(): Promise<void> {

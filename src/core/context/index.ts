@@ -76,6 +76,8 @@ export interface ResultContextView {
   promptInstruction?: string
   /** M2 截图原图内存预览 data URL（仅结果面板展示，不落盘，随面板关闭释放） */
   capturePreviewDataUrl?: string
+  /** M3 长文/链接/页面正文全文（供结果面板以文档附件卡片形式预览） */
+  documentText?: string
 }
 
 export type ContextLayerPatch =

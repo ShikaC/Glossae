@@ -442,6 +442,9 @@ function bootstrapMainProcess(): void {
       sendExtracted: (payload) => {
         windowManager?.sendToSurface('search', 'search:extracted', payload)
       },
+      setExtractPreviewInset: (px) => {
+        searchViewController?.setBottomInset(px)
+      },
     },
   })
   searchServiceRef = searchService

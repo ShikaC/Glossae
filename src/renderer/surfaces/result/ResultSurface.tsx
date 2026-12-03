@@ -8,6 +8,7 @@ import type {
   ResultOpenPayload,
   RuntimeConfigView,
 } from '@contracts/types'
+import { DocumentAttachmentCard } from '@renderer/components/DocumentAttachmentCard'
 import { getMessages } from '@renderer/i18n/index'
 import styles from './ResultSurface.module.css'
 
@@ -770,8 +771,38 @@ export function ResultSurface() {
                       ? '正在补充上下文语境…'
                       : 'Gathering surrounding context…'
                     : null
-            const userBubbleText =
+            const attachedDocText =
               turn.requestKind === 'first'
+                ? turn.startedMeta?.documentText || openPayload.view.documentText || ''
+                : turn.promptText.length > 260
+                  ? turn.promptText
+                  : ''
+            const hasAttachedDoc = attachedDocText.length > 0 && !isCaptureOrigin
+            const attachedDocTitle =
+              turn.requestKind === 'first'
+                ? turn.startedMeta?.documentTitle ||
+                  openPayload.view.windowTitle ||
+                  openPayload.view.selectionPreview
+                : undefined
+            const userBubbleText = hasAttachedDoc
+              ? turn.requestKind === 'first'
+                ? isLinkOrigin
+                  ? isZh
+                    ? '总结链接内容'
+                    : 'Summarize Link'
+                  : isPageOrigin
+                    ? isZh
+                      ? '解释当前页面'
+                      : 'Explain Current Page'
+                    : turn.actionId === 'summarize'
+                      ? isZh
+                        ? '总结全文'
+                        : 'Summarize Full Text'
+                      : headerLabels.action
+                : isZh
+                  ? '基于以上长文提问'
+                  : 'Question about attached text'
+              : turn.requestKind === 'first'
                 ? formatFirstUserMessage(
                     turn.actionId,
                     turn.promptText,
@@ -784,6 +815,16 @@ export function ResultSurface() {
               <div key={turn.requestId} className={styles.turnGroup}>
                 <div className={styles.messageRowUser}>
                   <div className={styles.userColumn}>
+                    {hasAttachedDoc && (
+                      <DocumentAttachmentCard
+                        title={attachedDocTitle}
+                        text={attachedDocText}
+                        isZh={isZh}
+                        onCopied={() =>
+                          showToast(isZh ? '已复制完整原文到剪贴板' : 'Full document copied')
+                        }
+                      />
+                    )}
                     {turn.requestKind === 'first' &&
                       isCaptureOrigin &&
                       openPayload.view.capturePreviewDataUrl && (

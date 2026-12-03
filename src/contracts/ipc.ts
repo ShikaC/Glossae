@@ -283,6 +283,7 @@ export const resultContextViewSchema = z.object({
   ocrText: z.string().optional(),
   promptInstruction: z.string().optional(),
   capturePreviewDataUrl: z.string().optional(),
+  documentText: z.string().optional(),
 })
 
 export const resultOpenPayloadSchema: z.ZodType<ResultOpenPayload> = z.object({
@@ -316,6 +317,8 @@ export const aiStartedPayloadSchema: z.ZodType<AiStartedPayload> = z.object({
   estimatedInputTokens: z.number().int().nonnegative(),
   segmentCount: z.number().int().positive().optional(),
   degradedReasons: z.array(degradationReasonSchema),
+  documentText: z.string().optional(),
+  documentTitle: z.string().optional(),
 })
 
 export const aiDeltaPayloadSchema: z.ZodType<AiDeltaPayload> = z.discriminatedUnion('type', [
@@ -468,7 +471,10 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
     .strict(),
   'search:navigate': z.object({ action: z.enum(['back', 'forward', 'reload', 'stop']) }).strict(),
   'search:openExternal': voidPayloadSchema,
-  'search:extract': voidPayloadSchema,
+  'search:extract': z
+    .object({ action: z.enum(['extract', 'closePreview']).optional() })
+    .strict()
+    .optional(),
   'search:explainPage': voidPayloadSchema,
   'search:close': voidPayloadSchema,
   'search:setPinned': z.object({ pinned: z.boolean() }).strict(),
@@ -673,6 +679,7 @@ export const IPC_SEND_PAYLOAD_SCHEMAS: Readonly<Record<SendChannel, z.ZodTypeAny
         createdAt: z.string(),
         updatedAt: z.string(),
         selectionText: z.string().optional(),
+        documentText: z.string().optional(),
         ocrText: z.string().optional(),
         captureImageAsset: z.string().optional(),
         captureImageDataUrl: z.string().optional(),
@@ -716,7 +723,7 @@ export interface IpcInvokeMap {
   'search:update': { req: { query?: string; engineId?: string }; res: null }
   'search:navigate': { req: { action: 'back' | 'forward' | 'reload' | 'stop' }; res: null }
   'search:openExternal': { req: undefined; res: null }
-  'search:extract': { req: undefined; res: null }
+  'search:extract': { req: { action?: 'extract' | 'closePreview' } | undefined; res: null }
   'search:explainPage': { req: undefined; res: null }
   'search:close': { req: undefined; res: null }
   'search:setPinned': { req: { pinned: boolean }; res: { pinned: boolean } }

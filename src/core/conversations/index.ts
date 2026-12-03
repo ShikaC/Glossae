@@ -38,6 +38,7 @@ export interface ArchivedConversationSummary {
 
 export interface ArchivedConversationRecord extends ArchivedConversationSummary {
   selectionText?: string
+  documentText?: string
   ocrText?: string
   captureImageAsset?: string
   /** 仅返回给渲染层展示时按需填充，绝不写入 conversations.json */

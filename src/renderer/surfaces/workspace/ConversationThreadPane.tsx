@@ -5,6 +5,7 @@ import type {
   ArchivedConversationOrigin,
   ArchivedConversationRecord,
 } from '@contracts/types'
+import { DocumentAttachmentCard } from '@renderer/components/DocumentAttachmentCard'
 import styles from './WorkspaceSurface.module.css'
 
 export interface WorkspaceStreamingState {
@@ -60,6 +61,7 @@ export function ConversationThreadPane({
   onOpenModelSettings,
 }: ConversationThreadPaneProps) {
   const [draft, setDraft] = useState('')
+  const [attachedLongText, setAttachedLongText] = useState<string | null>(null)
   const [webSearchOverride, setWebSearchOverride] = useState<{
     convId: string | null
     value: boolean
@@ -82,14 +84,21 @@ export function ConversationThreadPane({
   }, [conversation?.turns.length, activeStreaming?.rawTextBuffer, activeStreaming?.reasoningBuffer])
 
   async function handleSubmit(customInstruction?: string, forceWebSearch?: boolean): Promise<void> {
-    const text = (customInstruction ?? draft).trim()
-    if (!text) return
+    const baseText = (customInstruction ?? draft).trim()
+    const combined =
+      !customInstruction && attachedLongText
+        ? baseText
+          ? `${baseText}\n\n${attachedLongText}`
+          : attachedLongText
+        : baseText
+    if (!combined) return
     if (!customInstruction) {
       setDraft('')
+      setAttachedLongText(null)
     }
     await onSendMessage({
       ...(conversation ? { conversationId: conversation.id } : {}),
-      instruction: text,
+      instruction: combined,
       enableWebSearch: forceWebSearch ?? webSearchOn,
     })
   }
@@ -192,134 +201,173 @@ export function ConversationThreadPane({
             </div>
           )}
 
-          {conversation?.turns.map((turn, idx) => (
-            <div key={turn.requestId} className={styles.turnGroup}>
-              <div className={styles.userRow}>
-                <div className={styles.userCol}>
-                  {idx === 0 && conversation.captureImageDataUrl && (
-                    <div className={styles.captureCard}>
-                      <img
-                        src={conversation.captureImageDataUrl}
-                        alt={isZh ? '会话留档截图' : 'Archived screenshot'}
-                        className={expandedImage ? styles.captureImgExpanded : styles.captureImg}
-                        onClick={() =>
-                          setExpandedImageConvId((prev) =>
-                            prev === currentConvId ? null : currentConvId,
-                          )
-                        }
+          {conversation?.turns.map((turn, idx) => {
+            const turnDocText =
+              idx === 0 && conversation.documentText
+                ? conversation.documentText
+                : turn.promptText.length > 260
+                  ? turn.promptText
+                  : ''
+            const showDocCard = turnDocText.length > 0 && conversation.origin !== 'capture'
+            const concisePrompt = showDocCard
+              ? idx === 0
+                ? conversation.origin === 'link'
+                  ? isZh
+                    ? '总结链接内容'
+                    : 'Summarize Link'
+                  : conversation.origin === 'page'
+                    ? isZh
+                      ? '解释当前页面'
+                      : 'Explain Current Page'
+                    : turn.actionId === 'summarize'
+                      ? isZh
+                        ? '总结全文'
+                        : 'Summarize Full Text'
+                      : isZh
+                        ? '处理长文文档'
+                        : 'Process Document'
+                : isZh
+                  ? '发送了长文本内容'
+                  : 'Sent long text document'
+              : turn.promptText
+            return (
+              <div key={turn.requestId} className={styles.turnGroup}>
+                <div className={styles.userRow}>
+                  <div className={styles.userCol}>
+                    {showDocCard && (
+                      <DocumentAttachmentCard
+                        title={idx === 0 ? conversation.title : undefined}
+                        text={turnDocText}
+                        isZh={isZh}
                       />
+                    )}
+                    {idx === 0 && conversation.captureImageDataUrl && (
+                      <div className={styles.captureCard}>
+                        <img
+                          src={conversation.captureImageDataUrl}
+                          alt={isZh ? '会话留档截图' : 'Archived screenshot'}
+                          className={expandedImage ? styles.captureImgExpanded : styles.captureImg}
+                          onClick={() =>
+                            setExpandedImageConvId((prev) =>
+                              prev === currentConvId ? null : currentConvId,
+                            )
+                          }
+                        />
+                      </div>
+                    )}
+                    <div className={styles.userBubble}>{concisePrompt}</div>
+                  </div>
+                </div>
+
+                <div className={styles.assistantBubble}>
+                  {turn.error && (
+                    <div className={styles.errorBox} role="alert">
+                      <strong>{turn.error.code}</strong>: {turn.error.message}
                     </div>
                   )}
-                  <div className={styles.userBubble}>{turn.promptText}</div>
-                </div>
-              </div>
 
-              <div className={styles.assistantBubble}>
-                {turn.error && (
-                  <div className={styles.errorBox} role="alert">
-                    <strong>{turn.error.code}</strong>: {turn.error.message}
-                  </div>
-                )}
-
-                {turn.answer && (
-                  <>
-                    <div>
-                      <div className={styles.sectionLabel}>
-                        {turn.requestKind === 'followUp'
-                          ? isZh
-                            ? '回复'
-                            : 'Answer'
-                          : isZh
-                            ? '核心含义'
-                            : 'Core Meaning'}
-                      </div>
-                      <div className={styles.coreText}>{turn.answer.coreMeaning}</div>
-                    </div>
-
-                    {turn.answer.keyPoints.length > 0 && (
+                  {turn.answer && (
+                    <>
                       <div>
                         <div className={styles.sectionLabel}>
-                          {isZh ? '要点补充' : 'Key Points'}
+                          {turn.requestKind === 'followUp'
+                            ? isZh
+                              ? '回复'
+                              : 'Answer'
+                            : isZh
+                              ? '核心含义'
+                              : 'Core Meaning'}
                         </div>
-                        <ul className={styles.keyPoints}>
-                          {turn.answer.keyPoints.map((pt, i) => (
-                            <li key={`${i}-${pt.slice(0, 12)}`}>{pt}</li>
-                          ))}
-                        </ul>
+                        <div className={styles.coreText}>{turn.answer.coreMeaning}</div>
                       </div>
-                    )}
 
-                    {turn.answer.evidenceSpan && (
-                      <div className={styles.evidenceBox}>
-                        <div className={styles.sectionLabel}>{isZh ? '证据片段' : 'Evidence'}</div>
-                        <p className={styles.evidenceQuote}>{turn.answer.evidenceSpan}</p>
-                      </div>
-                    )}
-
-                    {turn.answer.webSources && turn.answer.webSources.length > 0 && (
-                      <div
-                        className={styles.webSourcesBox}
-                        aria-label={isZh ? '联网参考来源' : 'Web Reference Sources'}
-                      >
-                        <div className={styles.sectionLabel}>
-                          {isZh ? '参考来源' : 'Reference Sources'}
+                      {turn.answer.keyPoints.length > 0 && (
+                        <div>
+                          <div className={styles.sectionLabel}>
+                            {isZh ? '要点补充' : 'Key Points'}
+                          </div>
+                          <ul className={styles.keyPoints}>
+                            {turn.answer.keyPoints.map((pt, i) => (
+                              <li key={`${i}-${pt.slice(0, 12)}`}>{pt}</li>
+                            ))}
+                          </ul>
                         </div>
-                        <ul className={styles.webSourcesList}>
-                          {turn.answer.webSources.map((src) => (
-                            <li key={src.url}>
-                              <button
-                                type="button"
-                                className={styles.webSourceLink}
-                                onClick={() => void handleOpenSource(src.url)}
-                              >
-                                <span>{src.title}</span>
-                                {src.siteName && (
-                                  <span className={styles.webSourceSite}>{src.siteName}</span>
-                                )}
-                              </button>
-                              {src.snippet && (
-                                <div className={styles.webSourceSnippet}>{src.snippet}</div>
-                              )}
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-
-                    <div className={styles.metaRow}>
-                      <span className={styles.badge}>
-                        {isZh ? '置信度' : 'Confidence'}: {turn.answer.confidence}
-                      </span>
-                      {turn.answer.domain && (
-                        <span className={styles.badge}>
-                          {isZh ? '领域' : 'Domain'}: {turn.answer.domain}
-                        </span>
                       )}
+
+                      {turn.answer.evidenceSpan && (
+                        <div className={styles.evidenceBox}>
+                          <div className={styles.sectionLabel}>
+                            {isZh ? '证据片段' : 'Evidence'}
+                          </div>
+                          <p className={styles.evidenceQuote}>{turn.answer.evidenceSpan}</p>
+                        </div>
+                      )}
+
                       {turn.answer.webSources && turn.answer.webSources.length > 0 && (
-                        <span className={styles.badge}>
-                          {isZh
-                            ? `已联网查证（${turn.answer.webSources.length} 条）`
-                            : `Web Verified (${turn.answer.webSources.length})`}
-                        </span>
+                        <div
+                          className={styles.webSourcesBox}
+                          aria-label={isZh ? '联网参考来源' : 'Web Reference Sources'}
+                        >
+                          <div className={styles.sectionLabel}>
+                            {isZh ? '参考来源' : 'Reference Sources'}
+                          </div>
+                          <ul className={styles.webSourcesList}>
+                            {turn.answer.webSources.map((src) => (
+                              <li key={src.url}>
+                                <button
+                                  type="button"
+                                  className={styles.webSourceLink}
+                                  onClick={() => void handleOpenSource(src.url)}
+                                >
+                                  <span>{src.title}</span>
+                                  {src.siteName && (
+                                    <span className={styles.webSourceSite}>{src.siteName}</span>
+                                  )}
+                                </button>
+                                {src.snippet && (
+                                  <div className={styles.webSourceSnippet}>{src.snippet}</div>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
                       )}
-                      {turn.answer.degradedReasons?.includes('webSearchFailed') && (
-                        <span className={`${styles.badge} ${styles.badgeWarn}`}>
-                          {isZh ? '联网检索失败' : 'Web Search Failed'}
-                        </span>
-                      )}
-                    </div>
-                  </>
-                )}
 
-                {idx === 0 && conversation.ocrText && (
-                  <details className={styles.ocrBox}>
-                    <summary>{isZh ? '查看留档 OCR 文本' : 'View Archived OCR Text'}</summary>
-                    <pre className={styles.ocrPre}>{conversation.ocrText}</pre>
-                  </details>
-                )}
+                      <div className={styles.metaRow}>
+                        <span className={styles.badge}>
+                          {isZh ? '置信度' : 'Confidence'}: {turn.answer.confidence}
+                        </span>
+                        {turn.answer.domain && (
+                          <span className={styles.badge}>
+                            {isZh ? '领域' : 'Domain'}: {turn.answer.domain}
+                          </span>
+                        )}
+                        {turn.answer.webSources && turn.answer.webSources.length > 0 && (
+                          <span className={styles.badge}>
+                            {isZh
+                              ? `已联网查证（${turn.answer.webSources.length} 条）`
+                              : `Web Verified (${turn.answer.webSources.length})`}
+                          </span>
+                        )}
+                        {turn.answer.degradedReasons?.includes('webSearchFailed') && (
+                          <span className={`${styles.badge} ${styles.badgeWarn}`}>
+                            {isZh ? '联网检索失败' : 'Web Search Failed'}
+                          </span>
+                        )}
+                      </div>
+                    </>
+                  )}
+
+                  {idx === 0 && conversation.ocrText && (
+                    <details className={styles.ocrBox}>
+                      <summary>{isZh ? '查看留档 OCR 文本' : 'View Archived OCR Text'}</summary>
+                      <pre className={styles.ocrPre}>{conversation.ocrText}</pre>
+                    </details>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
 
           {activeStreaming && (
             <div className={styles.turnGroup}>
@@ -361,6 +409,17 @@ export function ConversationThreadPane({
 
       <div className={styles.composerWrap}>
         <div className={styles.composerBox}>
+          {attachedLongText && (
+            <DocumentAttachmentCard
+              text={attachedLongText}
+              isZh={isZh}
+              onPasteIntoInput={() => {
+                setDraft((prev) => (prev ? `${prev}\n${attachedLongText}` : attachedLongText))
+                setAttachedLongText(null)
+              }}
+              onRemove={() => setAttachedLongText(null)}
+            />
+          )}
           <textarea
             className={styles.composerInput}
             aria-label={isZh ? '会话输入框' : 'Conversation input'}
@@ -371,11 +430,18 @@ export function ConversationThreadPane({
                   ? '请先点击左侧底部“设置”配置模型档案…'
                   : 'Configure a model in Settings first…'
                 : isZh
-                  ? '输入任意问题或继续追问（Enter 发送，Shift+Enter 换行）'
-                  : 'Ask anything or continue chatting (Enter to send, Shift+Enter for newline)'
+                  ? '输入任意问题或继续追问（粘贴长文自动转为文档卡片，Enter 发送）'
+                  : 'Ask anything or paste long text (Enter to send, Shift+Enter for newline)'
             }
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
+            onPaste={(e) => {
+              const pasted = e.clipboardData.getData('text/plain')
+              if (pasted && Array.from(pasted).length >= 600 && !attachedLongText) {
+                e.preventDefault()
+                setAttachedLongText(pasted)
+              }
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault()
@@ -424,7 +490,7 @@ export function ConversationThreadPane({
                 <button
                   type="button"
                   className={`${styles.btn} ${styles.btnPrimary}`}
-                  disabled={!hasActiveModel || !draft.trim()}
+                  disabled={!hasActiveModel || (!draft.trim() && !attachedLongText)}
                   onClick={() => void handleSubmit()}
                 >
                   {isZh ? '发送' : 'Send'}
