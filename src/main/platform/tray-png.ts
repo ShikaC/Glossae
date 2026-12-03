@@ -54,7 +54,10 @@ function encodeRgbaPng(width: number, height: number, rgba: Uint8Array): Buffer 
   ])
 }
 
-export function buildTrayIconPngBuffer(size = 32): Buffer {
+export function buildTrayIconPngBuffer(
+  size = 32,
+  color: readonly [number, number, number] = [0, 0, 0],
+): Buffer {
   const rgba = new Uint8Array(size * size * 4)
   const cx = size / 2
   const cy = size / 2
@@ -111,9 +114,9 @@ export function buildTrayIconPngBuffer(size = 32): Buffer {
       }
       if (hits > 0) {
         const idx = (py * size + px) * 4
-        rgba[idx] = 0
-        rgba[idx + 1] = 0
-        rgba[idx + 2] = 0
+        rgba[idx] = color[0]
+        rgba[idx + 1] = color[1]
+        rgba[idx + 2] = color[2]
         rgba[idx + 3] = Math.round((hits / (samples * samples)) * 255)
       }
     }

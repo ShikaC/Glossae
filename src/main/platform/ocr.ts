@@ -1,3 +1,6 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { createRequire } from 'node:module'
 import { nativeImage } from 'electron'
 import { GlossaeError } from '@contracts/errors'
 import type { OcrPort } from '@core/ports/index'
@@ -6,8 +9,45 @@ import type { StructuredLogger } from '../services/logger'
 /**
  * 基于 @gutenye/ocr-node（PaddleOCR + ONNX Runtime）的纯内存本地 OCR 适配器（M2）：
  * - 通过 Electron nativeImage 解码 PNG data URL 为原始像素并转换 BGRA -> RGBA，全程零磁盘落盘
+ * - 显式将 app.asar 内模型路径映射至 app.asar.unpacked，防止打包后 ONNX C++ 文件 I/O 找不到模型
  * - 懒加载并复用单个 OCR 模型实例，避免每次截图重复初始化 ONNX 会话
  */
+
+/**
+ * 将 Electron 打包态 app.asar 内的路径映射为 app.asar.unpacked 真实磁盘路径，
+ * 供 onnxruntime-node 等原生 C++ 层直接读取模型资产。
+ */
+export function resolveUnpackedAsarPath(filePath: string): string {
+  return filePath.replace(/([/\\]app\.asar)(?=[/\\])/i, '$1.unpacked')
+}
+
+function resolveGutenOcrModelPaths(): {
+  detectionPath: string
+  recognitionPath: string
+  dictionaryPath: string
+} | null {
+  try {
+    const req = createRequire(import.meta.url)
+    const ocrNodeEntry = req.resolve('@gutenye/ocr-node')
+    const ocrModelsEntry = req.resolve('@gutenye/ocr-models', {
+      paths: [path.dirname(ocrNodeEntry), process.cwd()],
+    })
+    const assetsDir = resolveUnpackedAsarPath(path.join(path.dirname(ocrModelsEntry), 'assets'))
+    const detectionPath = path.join(assetsDir, 'ch_PP-OCRv4_det_infer.onnx')
+    const recognitionPath = path.join(assetsDir, 'ch_PP-OCRv4_rec_infer.onnx')
+    const dictionaryPath = path.join(assetsDir, 'ppocr_keys_v1.txt')
+    if (
+      fs.existsSync(detectionPath) &&
+      fs.existsSync(recognitionPath) &&
+      fs.existsSync(dictionaryPath)
+    ) {
+      return { detectionPath, recognitionPath, dictionaryPath }
+    }
+  } catch {
+    // 回退到默认模型定位
+  }
+  return null
+}
 
 interface GutenOcrLine {
   text?: string
@@ -36,7 +76,10 @@ export class GutenOcrAdapter implements OcrPort {
         const mod = (await import('@gutenye/ocr-node')) as unknown as {
           default: { create: (opts?: Record<string, unknown>) => Promise<GutenOcrInstance> }
         }
-        return mod.default.create()
+        const unpackedModels = resolveGutenOcrModelPaths()
+        return unpackedModels
+          ? mod.default.create({ models: unpackedModels })
+          : mod.default.create()
       })().catch((err) => {
         this.ocrPromise = null
         throw err

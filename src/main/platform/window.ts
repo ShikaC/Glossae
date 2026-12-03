@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { app, clipboard } from 'electron'
 import type { WindowInfo, WindowPort } from '@core/ports/index'
 
 const execFileAsync = promisify(execFile)
@@ -101,60 +102,71 @@ export class ElectronWindowAdapter implements WindowPort {
   }
 
   async locateInActiveWindow(text: string): Promise<boolean> {
-    if (process.env.GLOSSAE_E2E_HOOKS === '1') {
+    if (!app.isPackaged && process.env.GLOSSAE_E2E_HOOKS === '1') {
       return true
     }
     const query = text
       .split(/\r?\n/)
       .map((line) => line.trim())
       .find((line) => line.length > 0)
+      ?.slice(0, 160)
     if (!query) return false
 
-    if (process.platform === 'darwin') {
-      // 等待目标应用激活稳定后，触发 Cmd+F -> Cmd+V -> Return 在页内定位证据文本
-      const script = [
-        'delay 0.14',
-        'tell application "System Events"',
-        '  keystroke "f" using command down',
-        '  delay 0.09',
-        '  keystroke "v" using command down',
-        '  delay 0.07',
-        '  key code 36',
-        'end tell',
-      ].join('\n')
-      try {
+    // 自管剪贴板写入与恢复，仅发送查找 + 粘贴（不盲目发送回车，防止终端或聊天窗口误执行/误发）
+    const previousItems = await clipboard.read().catch(() => [])
+    const previousText = await clipboard.readText().catch(() => '')
+    await clipboard.writeText(query)
+
+    try {
+      if (process.platform === 'darwin') {
+        const script = [
+          'delay 0.14',
+          'tell application "System Events"',
+          '  keystroke "f" using command down',
+          '  delay 0.09',
+          '  keystroke "v" using command down',
+          'end tell',
+        ].join('\n')
         await execFileAsync('osascript', ['-e', script], { timeout: 2500 })
         return true
-      } catch {
-        return false
       }
-    }
 
-    if (process.platform === 'win32') {
-      const psScript = [
-        'Start-Sleep -Milliseconds 140',
-        'Add-Type -AssemblyName System.Windows.Forms',
-        '[System.Windows.Forms.SendKeys]::SendWait("^f")',
-        'Start-Sleep -Milliseconds 90',
-        '[System.Windows.Forms.SendKeys]::SendWait("^v")',
-        'Start-Sleep -Milliseconds 70',
-        '[System.Windows.Forms.SendKeys]::SendWait("{ENTER}")',
-      ].join('; ')
-      try {
+      if (process.platform === 'win32') {
+        const psScript = [
+          'Start-Sleep -Milliseconds 140',
+          'Add-Type -AssemblyName System.Windows.Forms',
+          '[System.Windows.Forms.SendKeys]::SendWait("^f")',
+          'Start-Sleep -Milliseconds 90',
+          '[System.Windows.Forms.SendKeys]::SendWait("^v")',
+        ].join('; ')
         await execFileAsync(
           'powershell.exe',
-          ['-NoProfile', '-NonInteractive', '-Command', psScript],
+          ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
           {
-            timeout: 2500,
+            timeout: 3000,
+            windowsHide: true,
           },
         )
         return true
+      }
+      return false
+    } catch {
+      return false
+    } finally {
+      try {
+        if (previousItems.length > 0) {
+          await clipboard.write(previousItems)
+        } else {
+          await clipboard.writeText(previousText)
+        }
       } catch {
-        return false
+        try {
+          await clipboard.writeText(previousText)
+        } catch {
+          // ignore restore error
+        }
       }
     }
-
-    return false
   }
 }
 
@@ -264,8 +276,8 @@ async function activateWin32Window(handle: NativeWindowHandle): Promise<boolean>
   try {
     const { stdout } = await execFileAsync(
       'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', psScript],
-      { timeout: 3000 },
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+      { timeout: 4500, windowsHide: true },
     )
     return stdout.trim() === 'ok'
   } catch {

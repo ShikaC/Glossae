@@ -31,6 +31,12 @@ export class ElectronCaptureAdapter implements CapturePort {
         displayId: d.id,
         scaleFactor: scale,
         isPrimary: d.id === primaryId,
+        dipBounds: {
+          x: Math.round(d.bounds.x),
+          y: Math.round(d.bounds.y),
+          width: Math.round(d.bounds.width),
+          height: Math.round(d.bounds.height),
+        },
         bounds: {
           x: Math.round(d.bounds.x * scale),
           y: Math.round(d.bounds.y * scale),

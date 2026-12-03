@@ -6,6 +6,7 @@ import {
   splitSelectionAcrossDisplays,
   type DisplayGeometry,
 } from '@core/capture/index'
+import { resolveUnpackedAsarPath } from '@main/platform/ocr'
 
 describe('M2 core/capture 多显示器物理坐标与画布拼接布局', () => {
   const displays: DisplayGeometry[] = [
@@ -110,6 +111,73 @@ describe('M2 core/capture 多显示器物理坐标与画布拼接布局', () => 
           height: 400,
         },
       ]),
+    )
+  })
+
+  it('混合 DPI（1x 主屏 + 2x 副屏）带 dipBounds 时无缝拼接不产生黑带间隙', () => {
+    const mixedDisplays: DisplayGeometry[] = [
+      {
+        displayId: 10,
+        dipBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+        bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+        workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+        scaleFactor: 1,
+        isPrimary: true,
+      },
+      {
+        displayId: 20,
+        dipBounds: { x: 1920, y: 0, width: 1440, height: 900 },
+        bounds: { x: 3840, y: 0, width: 2880, height: 1800 },
+        workArea: { x: 3840, y: 0, width: 2880, height: 1800 },
+        scaleFactor: 2,
+        isPrimary: false,
+      },
+    ]
+    const layout = computeCompositeCanvasLayout(
+      [
+        { displayId: 10, scaleFactor: 1, rect: { x: 1720, y: 100, width: 200, height: 300 } },
+        { displayId: 20, scaleFactor: 2, rect: { x: 0, y: 200, width: 400, height: 600 } },
+      ],
+      mixedDisplays,
+    )
+    expect(layout).toEqual({
+      width: 800,
+      height: 600,
+      placements: [
+        {
+          displayId: 10,
+          sourceRect: { x: 1720, y: 100, width: 200, height: 300 },
+          destX: 0,
+          destY: 0,
+          width: 400,
+          height: 600,
+        },
+        {
+          displayId: 20,
+          sourceRect: { x: 0, y: 200, width: 400, height: 600 },
+          destX: 400,
+          destY: 0,
+          width: 400,
+          height: 600,
+        },
+      ],
+    })
+  })
+
+  it('resolveUnpackedAsarPath 正确映射 macOS 与 Windows 的 app.asar 路径至 app.asar.unpacked', () => {
+    expect(
+      resolveUnpackedAsarPath(
+        '/Applications/Glossae.app/Contents/Resources/app.asar/node_modules/@gutenye/ocr-models/assets/ch_PP-OCRv4_det_infer.onnx',
+      ),
+    ).toBe(
+      '/Applications/Glossae.app/Contents/Resources/app.asar.unpacked/node_modules/@gutenye/ocr-models/assets/ch_PP-OCRv4_det_infer.onnx',
+    )
+    expect(
+      resolveUnpackedAsarPath(
+        'C:\\Program Files\\Glossae\\resources\\app.asar\\node_modules\\@gutenye\\ocr-models\\assets\\ppocr_keys_v1.txt',
+      ),
+    ).toBe(
+      'C:\\Program Files\\Glossae\\resources\\app.asar.unpacked\\node_modules\\@gutenye\\ocr-models\\assets\\ppocr_keys_v1.txt',
     )
   })
 })

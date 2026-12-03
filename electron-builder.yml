@@ -16,14 +16,28 @@ asarUnpack:
   - node_modules/better-sqlite3/**/*
   - node_modules/onnxruntime-node/**/*
   - node_modules/@gutenye/ocr-node/**/*
+  - node_modules/@gutenye/ocr-models/**/*
   - node_modules/sharp/**/*
+  - node_modules/@img/**/*
 
 npmRebuild: true
 
 mac:
+  icon: build/icon.icns
   category: public.app-category.productivity
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
   extendInfo:
     LSUIElement: true
+    NSAppleEventsUsageDescription: Glossae 需要自动化权限以读取当前阅读应用标题并在“定位原文”时切回来源窗口。
+    NSScreenCaptureUsageDescription: Glossae 需要屏幕录制权限以完成选区周围语境识别（L2）与截图解释功能。
+  files:
+    - out/**/*
+    - package.json
+    - LICENSE
+    - '!node_modules/onnxruntime-node/bin/napi-v6/win32/**/*'
+    - '!node_modules/onnxruntime-node/bin/napi-v6/linux/**/*'
+    - '!node_modules/onnxruntime-node/bin/napi-v6/darwin/x64/**/*'
   target:
     - target: dmg
       arch:
@@ -34,6 +48,14 @@ mac:
   hardenedRuntime: true
 
 win:
+  icon: build/icon.ico
+  files:
+    - out/**/*
+    - package.json
+    - LICENSE
+    - '!node_modules/onnxruntime-node/bin/napi-v6/darwin/**/*'
+    - '!node_modules/onnxruntime-node/bin/napi-v6/linux/**/*'
+    - '!node_modules/onnxruntime-node/bin/napi-v6/win32/arm64/**/*'
   target:
     - target: nsis
       arch:
@@ -44,9 +66,6 @@ win:
 
 nsis:
   oneClick: false
-  perMachine: false
   allowToChangeInstallationDirectory: true
-  artifactName: ${productName}-Setup-${version}-${arch}.${ext}
-
-portable:
-  artifactName: ${productName}-Portable-${version}-${arch}.${ext}
+  createDesktopShortcut: true
+  createStartMenuShortcut: true

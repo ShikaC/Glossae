@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { app, Menu, nativeTheme, Tray } from 'electron'
+import { app, Menu, nativeTheme, screen, Tray } from 'electron'
 import type { SelectionSnapshot, WebSourceRef } from '@contracts/types'
 import { buildSingleDisplayRectFromDip } from '@core/capture/index'
 import { extractSurroundingFromOcr } from '@core/context/index'
@@ -38,7 +38,9 @@ import { SearchViewController } from './windows/search-view'
  * 双协议模型适配、统一请求管线、IPC 路由、7 窗口管理器与系统托盘。
  */
 
-if (process.env.GLOSSAE_USER_DATA_DIR) {
+const isE2eHooksEnabled = !app.isPackaged && process.env.GLOSSAE_E2E_HOOKS === '1'
+
+if (!app.isPackaged && process.env.GLOSSAE_USER_DATA_DIR) {
   app.setPath('userData', process.env.GLOSSAE_USER_DATA_DIR)
 }
 
@@ -50,6 +52,9 @@ let searchViewController: SearchViewController | null = null
 let captureServiceRef: CaptureService | null = null
 let knowledgeServiceRef: KnowledgeService | null = null
 let toolbarAppWatchTimer: ReturnType<typeof setInterval> | null = null
+let prewarmTimer: ReturnType<typeof setTimeout> | null = null
+let pendingSecondInstanceOpen = false
+let quitCleanupFinished = false
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 
@@ -57,14 +62,24 @@ if (!hasSingleInstanceLock) {
   app.quit()
 } else {
   app.on('second-instance', () => {
-    windowManager?.openWorkspace({ view: 'conversations' })
+    if (windowManager) {
+      windowManager.openWorkspace({ view: 'conversations' })
+    } else {
+      pendingSecondInstanceOpen = true
+    }
   })
 
   app.whenReady().then(() => {
     bootstrapMainProcess()
   })
 
-  app.on('before-quit', () => {
+  app.on('before-quit', (event) => {
+    if (quitCleanupFinished) return
+
+    if (prewarmTimer) {
+      clearTimeout(prewarmTimer)
+      prewarmTimer = null
+    }
     if (toolbarAppWatchTimer) {
       clearInterval(toolbarAppWatchTimer)
       toolbarAppWatchTimer = null
@@ -75,11 +90,26 @@ if (!hasSingleInstanceLock) {
     }
     windowManager?.closeCaptureOverlays()
     searchViewController?.detachAndDestroy()
-    void searchViewController?.clearCacheOnQuit()
     knowledgeServiceRef?.close()
     hotkeyAdapter?.unregisterAll()
     selectionAdapter?.stop()
+    if (tray) {
+      tray.destroy()
+      tray = null
+    }
     windowManager?.markQuitting()
+
+    if (searchViewController) {
+      event.preventDefault()
+      quitCleanupFinished = true
+      const cleanup = searchViewController.clearCacheOnQuit().catch(() => undefined)
+      const timeout = new Promise<void>((resolve) => setTimeout(resolve, 1200))
+      void Promise.race([cleanup, timeout]).finally(() => {
+        app.quit()
+      })
+      return
+    }
+    quitCleanupFinished = true
   })
 
   app.on('window-all-closed', () => {
@@ -192,7 +222,14 @@ function bootstrapMainProcess(): void {
     },
     onLaunchAtLoginChanged: (enabled) => {
       try {
-        app.setLoginItemSettings({ openAtLogin: enabled })
+        if (process.platform === 'win32') {
+          app.setLoginItemSettings({
+            openAtLogin: enabled,
+            path: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath,
+          })
+        } else {
+          app.setLoginItemSettings({ openAtLogin: enabled })
+        }
       } catch {
         logger.warn('app', { message: '同步开机自启设置失败' })
       }
@@ -223,7 +260,7 @@ function bootstrapMainProcess(): void {
   const startToolbarAppWatch = (_selection: SelectionSnapshot) => {
     void _selection
     stopToolbarAppWatch()
-    if (process.env.GLOSSAE_E2E_HOOKS === '1') return
+    if (isE2eHooksEnabled) return
 
     let initialToken: string | null = null
     let checking = false
@@ -261,7 +298,7 @@ function bootstrapMainProcess(): void {
   const baseCapturePort = new ElectronCaptureAdapter(logger)
   const baseOcrPort = new GutenOcrAdapter(logger)
   const pageFetchPort = new SafePageFetchAdapter({
-    allowLoopbackForTest: process.env.GLOSSAE_E2E_HOOKS === '1',
+    allowLoopbackForTest: isE2eHooksEnabled,
     logger,
   })
   const baseWebSearchPort = new HybridWebSearchAdapter({ logger })
@@ -271,54 +308,50 @@ function bootstrapMainProcess(): void {
   let e2eMockOcrError: string | null = null
   let e2eMockWebSearchResults: WebSourceRef[] | null = null
 
-  const capturePort: CapturePort =
-    process.env.GLOSSAE_E2E_HOOKS === '1'
-      ? {
-          getDisplays: () => baseCapturePort.getDisplays(),
-          captureAndCompose: async (session, displayRects) => {
-            if (e2eMockCapturePng) return e2eMockCapturePng
-            return baseCapturePort.captureAndCompose(session, displayRects)
-          },
-        }
-      : baseCapturePort
+  const capturePort: CapturePort = isE2eHooksEnabled
+    ? {
+        getDisplays: () => baseCapturePort.getDisplays(),
+        captureAndCompose: async (session, displayRects) => {
+          if (e2eMockCapturePng) return e2eMockCapturePng
+          return baseCapturePort.captureAndCompose(session, displayRects)
+        },
+      }
+    : baseCapturePort
 
-  const ocrPort: OcrPort =
-    process.env.GLOSSAE_E2E_HOOKS === '1'
-      ? {
-          recognize: async (imageDataUrl, languages) => {
-            if (e2eMockOcrError) {
-              throw new Error(e2eMockOcrError)
-            }
-            if (e2eMockOcrText !== null) {
-              return e2eMockOcrText
-            }
-            return baseOcrPort.recognize(imageDataUrl, languages)
-          },
-        }
-      : baseOcrPort
+  const ocrPort: OcrPort = isE2eHooksEnabled
+    ? {
+        recognize: async (imageDataUrl, languages) => {
+          if (e2eMockOcrError) {
+            throw new Error(e2eMockOcrError)
+          }
+          if (e2eMockOcrText !== null) {
+            return e2eMockOcrText
+          }
+          return baseOcrPort.recognize(imageDataUrl, languages)
+        },
+      }
+    : baseOcrPort
 
-  const webSearchPort: WebSearchPort =
-    process.env.GLOSSAE_E2E_HOOKS === '1'
-      ? {
-          search: async (query, options) => {
-            if (e2eMockWebSearchResults !== null) {
-              return e2eMockWebSearchResults.slice(0, options.maxResults)
-            }
-            return baseWebSearchPort.search(query, options)
-          },
-        }
-      : baseWebSearchPort
+  const webSearchPort: WebSearchPort = isE2eHooksEnabled
+    ? {
+        search: async (query, options) => {
+          if (e2eMockWebSearchResults !== null) {
+            return e2eMockWebSearchResults.slice(0, options.maxResults)
+          }
+          return baseWebSearchPort.search(query, options)
+        },
+      }
+    : baseWebSearchPort
 
-  const effectivePermissionPort =
-    process.env.GLOSSAE_E2E_HOOKS === '1'
-      ? {
-          getStatus: () => ({
-            ...permissionPort.getStatus(),
-            screen: e2eMockCapturePng ? ('granted' as const) : permissionPort.getStatus().screen,
-          }),
-          request: (kind: 'accessibility' | 'screen') => permissionPort.request(kind),
-        }
-      : permissionPort
+  const effectivePermissionPort = isE2eHooksEnabled
+    ? {
+        getStatus: () => ({
+          ...permissionPort.getStatus(),
+          screen: e2eMockCapturePng ? ('granted' as const) : permissionPort.getStatus().screen,
+        }),
+        request: (kind: 'accessibility' | 'screen') => permissionPort.request(kind),
+      }
+    : permissionPort
 
   const selectionService = new SelectionContextService({
     settingsService,
@@ -335,7 +368,7 @@ function bootstrapMainProcess(): void {
     },
     captureSurroundingL2: async (selection) => {
       // E2E 模式下除非显式测试，不跑真实屏幕 L2 抓拍以保持测试稳定快速
-      if (process.env.GLOSSAE_E2E_HOOKS === '1') {
+      if (isE2eHooksEnabled) {
         return { surrounding: null }
       }
       const perm = effectivePermissionPort.getStatus()
@@ -347,13 +380,23 @@ function bootstrapMainProcess(): void {
       }
       try {
         const displays = capturePort.getDisplays()
-        const primary = displays.find((d) => d.isPrimary) ?? displays[0]
-        if (!primary) return { surrounding: null }
-        const scale = primary.scaleFactor > 0 ? primary.scaleFactor : 1
-        const dispDipW = Math.round(primary.bounds.width / scale)
-        const dispDipH = Math.round(primary.bounds.height / scale)
-        const dispDipX = Math.round(primary.bounds.x / scale)
-        const dispDipY = Math.round(primary.bounds.y / scale)
+        const centerPt = {
+          x: Math.round(selection.bounds.x + selection.bounds.width / 2),
+          y: Math.round(selection.bounds.y + selection.bounds.height / 2),
+        }
+        const nearestId = screen.getDisplayNearestPoint(centerPt).id
+        const targetDisplay =
+          displays.find((d) => d.displayId === nearestId) ??
+          displays.find((d) => d.isPrimary) ??
+          displays[0]
+        if (!targetDisplay) return { surrounding: null }
+        const scale = targetDisplay.scaleFactor > 0 ? targetDisplay.scaleFactor : 1
+        const dispDipW =
+          targetDisplay.dipBounds?.width ?? Math.round(targetDisplay.bounds.width / scale)
+        const dispDipH =
+          targetDisplay.dipBounds?.height ?? Math.round(targetDisplay.bounds.height / scale)
+        const dispDipX = targetDisplay.dipBounds?.x ?? Math.round(targetDisplay.bounds.x / scale)
+        const dispDipY = targetDisplay.dipBounds?.y ?? Math.round(targetDisplay.bounds.y / scale)
 
         // 取选区上下各 180px、左右宽 720px 的轻量条带，避免整屏 OCR 拖慢速度
         const localCenterX = selection.bounds.x - dispDipX + selection.bounds.width / 2
@@ -367,7 +410,7 @@ function bootstrapMainProcess(): void {
             width: stripW,
             height: stripH,
           },
-          primary,
+          targetDisplay,
         )
         if (!stripRect) return { surrounding: null }
 
@@ -701,8 +744,8 @@ function bootstrapMainProcess(): void {
   })
   syncCaptureHotkey(currentSettingsForHotkey.shortcuts)
 
-  // 仅在 E2E 测试环境下暴露主进程选区、搜索页与截图测试钩子，不面向 renderer 或生产环境
-  if (process.env.GLOSSAE_E2E_HOOKS === '1') {
+  // 仅在非打包 E2E 测试环境下暴露主进程选区、搜索页与截图测试钩子，不面向 renderer 或生产包
+  if (isE2eHooksEnabled) {
     ;(
       globalThis as unknown as {
         __glossaeE2e?: {
@@ -763,21 +806,25 @@ function bootstrapMainProcess(): void {
     }
   }
 
-  // 首次启动引导或尚未配置模型档案时打开设置窗口；已有配置时静默常驻托盘并隐藏 macOS 程序坞图标
+  // 首次启动引导或尚未配置模型档案时打开设置窗口；若初始化期间收到二次启动唤醒则直接打开主工作台
   const initialView = settingsService.getSettingsView()
-  if (!initialView.onboardingCompleted || !initialView.activeProfileId) {
+  if (pendingSecondInstanceOpen) {
+    pendingSecondInstanceOpen = false
+    windowManager.openWorkspace({ view: 'conversations' })
+  } else if (!initialView.onboardingCompleted || !initialView.activeProfileId) {
     windowManager.openSettings('general')
   }
   windowManager.syncMacDockVisibility({ immediate: true })
 
   // 启动后异步静默预热悬浮工具栏与结果面板，消除首次划词冷启动延迟（不影响首窗顺序）
-  if (process.env.GLOSSAE_E2E_HOOKS !== '1') {
-    setTimeout(() => {
+  if (!isE2eHooksEnabled) {
+    prewarmTimer = setTimeout(() => {
+      prewarmTimer = null
       windowManager?.prewarmFloatingWindows()
     }, 300)
   }
 
-  logger.info('app', { message: 'Glossae M4 main process ready' })
+  logger.info('app', { message: 'Glossae main process ready' })
 }
 
 function createAppTray(
@@ -790,6 +837,14 @@ function createAppTray(
 
   tray = new Tray(icon)
   tray.setToolTip('Glossae')
+
+  if (process.platform !== 'darwin') {
+    nativeTheme.on('updated', () => {
+      if (tray && !tray.isDestroyed()) {
+        tray.setImage(createTrayNativeImage())
+      }
+    })
+  }
 
   const contextMenu = Menu.buildFromTemplate([
     {

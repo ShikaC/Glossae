@@ -11,6 +11,8 @@ export interface DisplayGeometry {
   displayId: number
   bounds: Rect
   workArea: Rect
+  /** 可选原始 DIP 逻辑坐标（用于混合 DPI 多屏拓扑无黑带合成与副屏归属判定） */
+  dipBounds?: Rect
   scaleFactor: number
   isPrimary: boolean
 }
@@ -165,25 +167,48 @@ export function computeCompositeCanvasLayout(
     height: number
   }> = []
 
+  const participatingDisplays = displayRects
+    .map((item) => displayMap.get(item.displayId))
+    .filter((d): d is DisplayGeometry => Boolean(d))
+  const useDipTopology =
+    participatingDisplays.length > 1 && participatingDisplays.every((d) => Boolean(d.dipBounds))
+  const canvasScale = useDipTopology
+    ? Math.max(...participatingDisplays.map((d) => (d.scaleFactor > 0 ? d.scaleFactor : 1)))
+    : 1
+
   for (const item of displayRects) {
     const display = displayMap.get(item.displayId)
     if (!display) continue
     const width = Math.max(0, Math.round(item.rect.width))
     const height = Math.max(0, Math.round(item.rect.height))
     if (width <= 0 || height <= 0) continue
-    globalBoxes.push({
-      displayId: item.displayId,
-      sourceRect: {
-        x: Math.max(0, Math.round(item.rect.x)),
-        y: Math.max(0, Math.round(item.rect.y)),
-        width,
-        height,
-      },
-      globalX: Math.round(display.bounds.x + item.rect.x),
-      globalY: Math.round(display.bounds.y + item.rect.y),
+    const sourceRect: Rect = {
+      x: Math.max(0, Math.round(item.rect.x)),
+      y: Math.max(0, Math.round(item.rect.y)),
       width,
       height,
-    })
+    }
+    if (useDipTopology && display.dipBounds) {
+      const dispScale = display.scaleFactor > 0 ? display.scaleFactor : 1
+      const ratio = canvasScale / dispScale
+      globalBoxes.push({
+        displayId: item.displayId,
+        sourceRect,
+        globalX: Math.round((display.dipBounds.x + sourceRect.x / dispScale) * canvasScale),
+        globalY: Math.round((display.dipBounds.y + sourceRect.y / dispScale) * canvasScale),
+        width: Math.max(1, Math.round(width * ratio)),
+        height: Math.max(1, Math.round(height * ratio)),
+      })
+    } else {
+      globalBoxes.push({
+        displayId: item.displayId,
+        sourceRect,
+        globalX: Math.round(display.bounds.x + sourceRect.x),
+        globalY: Math.round(display.bounds.y + sourceRect.y),
+        width,
+        height,
+      })
+    }
   }
 
   if (globalBoxes.length === 0) return null

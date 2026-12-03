@@ -16,6 +16,8 @@ import type { GlossaeBridgeApi, IpcInvokeMap, IpcSendMap } from '@contracts/ipc'
  * 根治主进程 did-finish-load 推送早于 React useEffect 订阅导致的首次事件丢失问题。
  */
 
+declare const __GLOSSAE_APP_VERSION__: string | undefined
+
 interface WireResult<T> {
   ok: boolean
   data?: T
@@ -31,6 +33,7 @@ const REPLAYABLE_STATE_CHANNELS = new Set<SendChannel>([
   'context:changed',
   'result:open',
   'settings:navigate',
+  'workspace:navigate',
   'draft:init',
   'knowledge:init',
   'search:state',
@@ -99,12 +102,15 @@ const glossaeApi: GlossaeBridgeApi = {
     const typedListener = listener as (payload: unknown) => void
     set.add(typedListener)
 
-    // 若主进程在组件挂载前已推送过状态事件，立即同步回放一次，确保首帧不丢状态
+    // 若主进程在组件挂载前已推送过状态事件，延后至微任务确认监听器仍存活后再投递并清理，
+    // 防止 React 18/19 StrictMode 双挂载首次 cleanup 丢弃预缓冲状态事件。
     if (bufferedBeforeSubscribe.has(channel)) {
       const pending = bufferedBeforeSubscribe.get(channel) as IpcSendMap[C]
-      bufferedBeforeSubscribe.delete(channel)
       queueMicrotask(() => {
         if (set?.has(typedListener)) {
+          if (bufferedBeforeSubscribe.get(channel) === pending) {
+            bufferedBeforeSubscribe.delete(channel)
+          }
           listener(pending)
         }
       })
@@ -118,7 +124,10 @@ const glossaeApi: GlossaeBridgeApi = {
   getMeta() {
     return {
       platform: process.platform,
-      appVersion: '0.1.0',
+      appVersion:
+        typeof __GLOSSAE_APP_VERSION__ === 'string' && __GLOSSAE_APP_VERSION__.length > 0
+          ? __GLOSSAE_APP_VERSION__
+          : '0.1.0',
     }
   },
 }

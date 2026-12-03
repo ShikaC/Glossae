@@ -4,6 +4,7 @@ import {
   BrowserWindow,
   nativeTheme,
   screen,
+  session,
   shell,
   type BrowserWindowConstructorOptions,
 } from 'electron'
@@ -179,6 +180,27 @@ export class WindowManager {
     this.options = options
     this.onResultPanelReloaded = options.onResultPanelReloaded
     this.onToolbarReloaded = options.onToolbarReloaded
+
+    // 生产模式下在共享 defaultSession 上集中注册唯一一次 CSP 拦截器，
+    // 覆盖全部托管外壳窗口，避免每个窗口重复注册相互覆盖导致其余窗口失去 CSP。
+    if (!this.options.isDev) {
+      session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+        if (
+          typeof details.webContentsId !== 'number' ||
+          !this.senderToSurface.has(details.webContentsId)
+        ) {
+          callback({ responseHeaders: details.responseHeaders })
+          return
+        }
+        callback({
+          responseHeaders: {
+            ...details.responseHeaders,
+            'Content-Security-Policy': [SHELL_CSP_PROD],
+          },
+        })
+      })
+    }
+
     nativeTheme.on('updated', () => {
       const bg = nativeTheme.shouldUseDarkColors ? '#11141a' : '#f7f8fa'
       for (const [surface, entry] of this.singleWindows.entries()) {
@@ -997,21 +1019,6 @@ export class WindowManager {
       pendingSends: [],
     }
 
-    if (!this.options.isDev) {
-      win.webContents.session.webRequest.onHeadersReceived((details, callback) => {
-        if (details.webContentsId !== senderId) {
-          callback({ responseHeaders: details.responseHeaders })
-          return
-        }
-        callback({
-          responseHeaders: {
-            ...details.responseHeaders,
-            'Content-Security-Policy': [SHELL_CSP_PROD],
-          },
-        })
-      })
-    }
-
     win.webContents.on('will-navigate', (event, targetUrl) => {
       if (
         this.options.isDev &&
@@ -1101,16 +1108,18 @@ export class WindowManager {
       surface === 'result' || surface === 'search'
         ? Math.min(spec.height, Math.max(spec.minHeight ?? 420, primaryWorkArea.height - 32))
         : spec.height
+    const useTransparent =
+      surface === 'result' && process.platform === 'win32' ? false : (spec.transparent ?? false)
     const constructorOptions: BrowserWindowConstructorOptions = {
       width: initialWidth,
       height: initialHeight,
       minWidth: spec.minWidth,
       minHeight: spec.minHeight,
       frame: spec.frame,
-      transparent: spec.transparent ?? false,
+      transparent: useTransparent,
       // 无边框浮层关闭系统原生窗口阴影，避免 macOS 窗口服务器绘制偏移灰线残影
       hasShadow: spec.frame,
-      ...(spec.transparent
+      ...(useTransparent
         ? {}
         : { backgroundColor: nativeTheme.shouldUseDarkColors ? '#11141a' : '#f7f8fa' }),
       alwaysOnTop: spec.alwaysOnTop ?? false,
@@ -1124,14 +1133,18 @@ export class WindowManager {
         sandbox: true,
         webviewTag: false,
         devTools: this.options.isDev,
+        ...(surface === 'result' ? { backgroundThrottling: false } : {}),
       },
     }
 
-    if (process.platform === 'darwin' && surface === 'toolbar') {
-      // 工具栏作为非激活浮层：点击解释/翻译/润色/复制时不激活应用，避免拉起后台设置窗口
-      constructorOptions.type = 'panel'
-      constructorOptions.hiddenInMissionControl = true
+    if (surface === 'toolbar') {
+      // 工具栏作为非激活浮层：不进入任务栏 / Alt-Tab，点击动作按钮时不抢占原阅读应用焦点
+      constructorOptions.skipTaskbar = true
       constructorOptions.focusable = false
+      if (process.platform === 'darwin') {
+        constructorOptions.type = 'panel'
+        constructorOptions.hiddenInMissionControl = true
+      }
     }
 
     const win = new BrowserWindow(constructorOptions)
@@ -1146,22 +1159,6 @@ export class WindowManager {
       pendingSends: [],
     }
     this.singleWindows.set(surface, entry)
-
-    // 生产模式下强制施加外壳 CSP
-    if (!this.options.isDev) {
-      win.webContents.session.webRequest.onHeadersReceived((details, callback) => {
-        if (details.webContentsId !== senderId) {
-          callback({ responseHeaders: details.responseHeaders })
-          return
-        }
-        callback({
-          responseHeaders: {
-            ...details.responseHeaders,
-            'Content-Security-Policy': [SHELL_CSP_PROD],
-          },
-        })
-      })
-    }
 
     // 外壳窗口严格阻断任意导航，外部 http/https 链接交由默认浏览器打开
     win.webContents.on('will-navigate', (event, targetUrl) => {

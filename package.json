@@ -1,5 +1,6 @@
 {
   "name": "glossae",
+  "productName": "Glossae",
   "version": "0.1.0",
   "private": true,
   "description": "Desktop reading assistant for macOS and Windows with context-bound actions, OCR capture, and local glossary curation",

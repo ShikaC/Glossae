@@ -57,6 +57,8 @@ export class ElectronSelectionAdapter implements SelectionPort {
   private lastCallback: ((snapshot: SelectionSnapshot, handle?: unknown) => void) | null = null
   private running = false
   private trustedAtStart = false
+  private selectionSeq = 0
+  private clipboardFallbackInFlight = false
 
   constructor(options: ElectronSelectionAdapterOptions) {
     this.windowPort = options.windowPort
@@ -234,11 +236,16 @@ export class ElectronSelectionAdapter implements SelectionPort {
   }
 
   private async readSelectionViaClipboardFallback(): Promise<string | null> {
-    const previousText = await clipboard.readText()
+    if (this.clipboardFallbackInFlight) {
+      return null
+    }
+    this.clipboardFallbackInFlight = true
+    const previousItems = await clipboard.read().catch(() => [])
+    const previousText = await clipboard.readText().catch(() => '')
     const sentinel = `__glossae_clip_sentinel_${randomUUID()}__`
 
     try {
-      clipboard.writeText(sentinel)
+      await clipboard.writeText(sentinel)
 
       if (process.platform === 'darwin') {
         await execFileAsync(
@@ -252,10 +259,12 @@ export class ElectronSelectionAdapter implements SelectionPort {
           [
             '-NoProfile',
             '-NonInteractive',
+            '-WindowStyle',
+            'Hidden',
             '-Command',
             'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait("^c")',
           ],
-          { timeout: 1500 },
+          { timeout: 2500, windowsHide: true },
         )
       } else {
         return null
@@ -271,12 +280,22 @@ export class ElectronSelectionAdapter implements SelectionPort {
       return null
     } finally {
       try {
-        clipboard.writeText(previousText)
+        if (previousItems.length > 0) {
+          await clipboard.write(previousItems)
+        } else {
+          await clipboard.writeText(previousText)
+        }
       } catch {
-        this.logger?.warn('selection', {
-          code: 'E_CLIPBOARD_RESTORE',
-          message: '剪贴板兜底后恢复原内容失败',
-        })
+        try {
+          await clipboard.writeText(previousText)
+        } catch {
+          this.logger?.warn('selection', {
+            code: 'E_CLIPBOARD_RESTORE',
+            message: '剪贴板兜底后恢复原内容失败',
+          })
+        }
+      } finally {
+        this.clipboardFallbackInFlight = false
       }
     }
   }
@@ -288,7 +307,11 @@ export class ElectronSelectionAdapter implements SelectionPort {
     const text = (data.text ?? '').trim()
     if (!text) return
 
+    const seq = ++this.selectionSeq
     const activeWin = await this.windowPort.getActiveWindow()
+    if (seq !== this.selectionSeq) {
+      return
+    }
     const bounds = extractSelectionDipBounds(data)
     const activePid =
       typeof activeWin?.handle === 'object' && activeWin.handle !== null
