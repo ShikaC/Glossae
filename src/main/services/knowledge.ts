@@ -1,0 +1,1535 @@
+import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { GlossaeError } from '@contracts/errors'
+import type {
+  AnswerPayload,
+  DraftEntry,
+  DraftEntryView,
+  DraftKind,
+  DraftPatch,
+  DraftSkipReason,
+  DraftStatus,
+  GlossaryEntry,
+  KnowledgeStatus,
+  MergeMode,
+  ModelActionId,
+  ObsidianSettings,
+  ReviewFieldError,
+  SinkReport,
+  SinkReportItem,
+  SinkRetryRecord,
+  SinkRetryTargetState,
+  SinkTarget,
+  SinkTargetErrorCode,
+} from '@contracts/types'
+import { buildDedupeKey, normalizeDomain, normalizeTerm } from '@core/glossary/index'
+import {
+  canPurgeDraft,
+  DRAFT_BATCH_LIMIT,
+  DRAFT_QUEUE_LIMIT,
+  evaluateDraftRejectability,
+  validateDraftReview,
+} from '@core/review/index'
+import {
+  buildGlossaryEntryFromDraft,
+  buildInitialDraftReview,
+  stripOcrTextFromAnswer,
+  toDraftEntryView,
+} from '@core/review/transitions'
+import {
+  appendJsonlLineSync,
+  atomicWriteFileSync,
+  readJsonlLatestWinsSync,
+} from '../storage/jsonl-store'
+import { ObsidianSinkAdapter, ObsidianSinkError } from '../storage/obsidian-sink'
+import { SqliteGlossaryIndex } from '../storage/sqlite-index'
+import type { StructuredLogger } from './logger'
+import type { SettingsService } from './settings'
+
+/**
+ * M4 知识库、草稿审核队列与多目标持久化单一权威服务（PROJECT-SPEC.md 6.7、AC-02..AC-72）：
+ * - 真相源：glossary.jsonl（append-only latest-wins）
+ * - 草稿队列：drafts.jsonl（append-only latest-wins，容量 500 唯一 id，剔除 answer.ocrText）
+ * - 崩溃恢复意图：sink-retry.json（临时文件 + fsync + 原子 rename + 损坏备份与自动重建）
+ * - 派生目标：Obsidian Markdown（托管块保护，绝不覆盖未托管文件）与 SQLite FTS5（可从 JSONL 全量重建）
+ * - 写入门禁：严格按 jsonl → obsidian → sqlite 顺序执行，JSONL 失败立即终止后续派生目标
+ */
+
+const SINK_ORDER: readonly SinkTarget[] = ['jsonl', 'obsidian', 'sqlite']
+
+export interface CreateDraftInput {
+  action: ModelActionId
+  answer: AnswerPayload
+  selectionFallbackTerm: string
+  baseRequestId: string | null
+  sourceRequestId: string | null
+  sourceApp: string | null
+  sourceTitle: string | null
+  sourceUrl: string | null
+  capturedAt: string
+  model: string
+}
+
+export interface KnowledgeServiceOptions {
+  userDataDir: string
+  settingsService: Pick<SettingsService, 'getKnowledgeSettings'>
+  logger?: StructuredLogger
+  now?: () => Date
+  onSinkStatus?: (report: SinkReport) => void
+  onIndexStatus?: (status: KnowledgeStatus) => void
+  /** 可选注入，便于集成测试精准模拟各目标故障与隔离行为 */
+  appendGlossaryEntry?: (entry: GlossaryEntry) => void
+  writeObsidianEntry?: (entry: GlossaryEntry, settings: ObsidianSettings) => void
+  upsertSqliteEntry?: (entry: GlossaryEntry) => void
+}
+
+function isValidGlossaryRecord(raw: unknown): GlossaryEntry | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  if (
+    typeof r.id !== 'string' ||
+    !r.id ||
+    typeof r.term !== 'string' ||
+    typeof r.normalizedTerm !== 'string' ||
+    typeof r.coreMeaning !== 'string' ||
+    !Array.isArray(r.occurrences) ||
+    !Array.isArray(r.revisions)
+  ) {
+    return null
+  }
+  return raw as GlossaryEntry
+}
+
+function isValidDraftRecord(raw: unknown): DraftEntry | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  if (
+    typeof r.id !== 'string' ||
+    !r.id ||
+    typeof r.status !== 'string' ||
+    !r.review ||
+    typeof r.review !== 'object' ||
+    !r.answer ||
+    typeof r.answer !== 'object'
+  ) {
+    return null
+  }
+  return raw as DraftEntry
+}
+
+function deduplicateIdsInOrder(ids: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const id of ids) {
+    if (!seen.has(id)) {
+      seen.add(id)
+      out.push(id)
+    }
+    if (out.length >= DRAFT_BATCH_LIMIT) break
+  }
+  return out
+}
+
+export class KnowledgeService {
+  private readonly userDataDir: string
+  private readonly glossaryPath: string
+  private readonly draftsPath: string
+  private readonly sinkRetryPath: string
+  private readonly sinkRetryBackupPath: string
+  private readonly sqliteIndex: SqliteGlossaryIndex
+  private readonly obsidianSink: ObsidianSinkAdapter
+  private readonly settingsService: Pick<SettingsService, 'getKnowledgeSettings'>
+  private readonly logger?: StructuredLogger
+  private readonly now: () => Date
+  private readonly onSinkStatus?: (report: SinkReport) => void
+  private readonly onIndexStatus?: (status: KnowledgeStatus) => void
+  private readonly appendGlossaryEntryFn: (entry: GlossaryEntry) => void
+  private readonly writeObsidianEntryFn: (entry: GlossaryEntry, settings: ObsidianSettings) => void
+  private readonly upsertSqliteEntryFn: (entry: GlossaryEntry) => void
+
+  private entries = new Map<string, GlossaryEntry>()
+  private drafts = new Map<string, DraftEntry>()
+  private retryRecords = new Map<string, SinkRetryRecord>()
+  /** 正在执行 sink 写入的 entryId 集合（用于保护 approved 草稿与控制 retryQueued） */
+  private readonly writeLocks = new Set<string>()
+
+  private jsonlOk = true
+  private draftStoreOk = true
+  private sinkRetryOk = true
+  private lastRebuiltAt: string | null = null
+  private initialized = false
+
+  constructor(options: KnowledgeServiceOptions) {
+    this.userDataDir = options.userDataDir
+    this.glossaryPath = path.join(options.userDataDir, 'glossary.jsonl')
+    this.draftsPath = path.join(options.userDataDir, 'drafts.jsonl')
+    this.sinkRetryPath = path.join(options.userDataDir, 'sink-retry.json')
+    this.sinkRetryBackupPath = `${this.sinkRetryPath}.bak`
+    this.sqliteIndex = new SqliteGlossaryIndex(path.join(options.userDataDir, 'glossary.db'))
+    this.obsidianSink = new ObsidianSinkAdapter()
+    this.settingsService = options.settingsService
+    this.logger = options.logger
+    this.now = options.now ?? (() => new Date())
+    this.onSinkStatus = options.onSinkStatus
+    this.onIndexStatus = options.onIndexStatus
+
+    this.appendGlossaryEntryFn =
+      options.appendGlossaryEntry ??
+      ((entry) => {
+        appendJsonlLineSync(this.glossaryPath, entry)
+      })
+    this.writeObsidianEntryFn =
+      options.writeObsidianEntry ??
+      ((entry, obsidianSettings) => {
+        this.obsidianSink.writeEntry(entry, obsidianSettings)
+      })
+    this.upsertSqliteEntryFn =
+      options.upsertSqliteEntry ??
+      ((entry) => {
+        this.sqliteIndex.upsert(entry)
+      })
+
+    fs.mkdirSync(this.userDataDir, { recursive: true })
+  }
+
+  /**
+   * 启动加载、存储健康检查、损坏 sink-retry 重建、崩溃恢复重放与过期草稿清理（AC-37 / AC-51 / AC-69）。
+   */
+  initializeAndRecover(): KnowledgeStatus {
+    this.loadGlossaryFromDisk()
+    this.loadDraftsFromDisk()
+    this.initSqliteOnStartup()
+    this.loadAndRecoverSinkRetry()
+    this.replayPendingAndFailedOnStartup()
+    this.runRetentionCleanup()
+    this.initialized = true
+
+    const status = this.getStatus()
+    this.onIndexStatus?.(status)
+    return status
+  }
+
+  close(): void {
+    this.sqliteIndex.close()
+  }
+
+  getStatus(): KnowledgeStatus {
+    const knowledgeSettings = this.settingsService.getKnowledgeSettings()
+    let pendingDraftCount = 0
+    for (const draft of this.drafts.values()) {
+      if (
+        draft.status === 'draft' ||
+        draft.status === 'approved' ||
+        draft.status === 'partial' ||
+        draft.status === 'failed'
+      ) {
+        pendingDraftCount += 1
+      }
+    }
+
+    return {
+      jsonlPath: this.glossaryPath,
+      jsonlOk: this.jsonlOk,
+      draftStoreOk: this.draftStoreOk,
+      sinkRetryOk: this.sinkRetryOk,
+      sqliteEnabled: knowledgeSettings.sqlite.enabled && this.sqliteIndex.isAvailable(),
+      sqlitePath: this.sqliteIndex.getPath(),
+      indexVersion: this.sqliteIndex.getIndexVersion(),
+      entryCount: this.entries.size,
+      draftCount: pendingDraftCount,
+      incompleteSinkCount: this.retryRecords.size,
+      lastRebuiltAt: this.lastRebuiltAt,
+    }
+  }
+
+  // ==================== 草稿生命周期 ====================
+
+  /**
+   * 首轮模型动作完成后自动生成 draftKind = 'auto' 草稿（AC-13 / AC-54 / AC-72）。
+   * 仅写入草稿队列，绝不触碰 JSONL / Obsidian / SQLite。
+   */
+  createAutoDraft(input: CreateDraftInput): DraftEntryView {
+    this.ensureInitialized()
+    this.ensureDraftCapacityForNew()
+
+    const sanitizedAnswer = stripOcrTextFromAnswer(input.answer)
+    const initialTerm = (sanitizedAnswer.title || input.selectionFallbackTerm || '未命名术语')
+      .trim()
+      .slice(0, 80)
+    const initialDomain = normalizeDomain(sanitizedAnswer.domain)
+    const duplicate = this.findEntryByDedupeKey(buildDedupeKey(initialTerm, initialDomain))
+
+    const review = buildInitialDraftReview({
+      answer: sanitizedAnswer,
+      selectionFallbackTerm: input.selectionFallbackTerm,
+      existingDuplicate: duplicate,
+      preferAnswerContent: false,
+    })
+
+    const nowIso = this.now().toISOString()
+    const draft: DraftEntry = {
+      id: randomUUID(),
+      status: 'draft',
+      draftKind: 'auto',
+      baseRequestId: input.baseRequestId,
+      sourceRequestId: input.sourceRequestId,
+      action: input.action,
+      answer: sanitizedAnswer,
+      review,
+      sinkTargets: [],
+      sourceApp: input.sourceApp,
+      sourceTitle: input.sourceTitle,
+      sourceUrl: input.sourceUrl,
+      capturedAt: input.capturedAt,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      model: input.model,
+      duplicateOf: duplicate ? duplicate.id : null,
+      mergeMode: duplicate ? 'merge' : 'create',
+      reviewedAt: null,
+    }
+
+    this.persistDraftAppend(draft)
+    this.notifyIndexStatus()
+    return toDraftEntryView(draft)
+  }
+
+  /**
+   * 结果面板点击“更新术语”创建或复用修订草稿（AC-54 / AC-63）：
+   * 1. 先查 sourceRequestId === requestId 且 status === 'draft' 的草稿
+   * 2. 再查同一 baseRequestId 且 status === 'draft' 的草稿
+   * 3. 命中则复用 id 与 createdAt，刷新 answer/review/duplicateOf/mergeMode，设为 revision
+   * 4. 未命中（如旧草稿已 approved/written/rejected）则新建 revision 草稿
+   */
+  createOrUpdateRevisionDraft(input: CreateDraftInput): { draftId: string; draft: DraftEntryView } {
+    this.ensureInitialized()
+    const sanitizedAnswer = stripOcrTextFromAnswer(input.answer)
+    const nowIso = this.now().toISOString()
+
+    const existing = this.findReusableDraftForRevision(input.sourceRequestId, input.baseRequestId)
+
+    const initialTerm = (sanitizedAnswer.title || input.selectionFallbackTerm || '未命名术语')
+      .trim()
+      .slice(0, 80)
+    const initialDomain = normalizeDomain(sanitizedAnswer.domain)
+    const duplicate = this.findEntryByDedupeKey(buildDedupeKey(initialTerm, initialDomain))
+
+    const review = buildInitialDraftReview({
+      answer: sanitizedAnswer,
+      selectionFallbackTerm: input.selectionFallbackTerm,
+      existingDuplicate: duplicate,
+      preferAnswerContent: true,
+    })
+
+    if (existing) {
+      const updated: DraftEntry = {
+        ...existing,
+        draftKind: 'revision',
+        baseRequestId: input.baseRequestId,
+        sourceRequestId: input.sourceRequestId,
+        action: input.action,
+        answer: sanitizedAnswer,
+        review,
+        sourceApp: input.sourceApp,
+        sourceTitle: input.sourceTitle,
+        sourceUrl: input.sourceUrl,
+        capturedAt: input.capturedAt,
+        updatedAt: nowIso,
+        model: input.model,
+        duplicateOf: duplicate ? duplicate.id : null,
+        mergeMode: duplicate ? 'merge' : 'create',
+      }
+      this.persistDraftAppend(updated)
+      this.notifyIndexStatus()
+      return { draftId: updated.id, draft: toDraftEntryView(updated) }
+    }
+
+    this.ensureDraftCapacityForNew()
+    const created: DraftEntry = {
+      id: randomUUID(),
+      status: 'draft',
+      draftKind: 'revision',
+      baseRequestId: input.baseRequestId,
+      sourceRequestId: input.sourceRequestId,
+      action: input.action,
+      answer: sanitizedAnswer,
+      review,
+      sinkTargets: [],
+      sourceApp: input.sourceApp,
+      sourceTitle: input.sourceTitle,
+      sourceUrl: input.sourceUrl,
+      capturedAt: input.capturedAt,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      model: input.model,
+      duplicateOf: duplicate ? duplicate.id : null,
+      mergeMode: duplicate ? 'merge' : 'create',
+      reviewedAt: null,
+    }
+    this.persistDraftAppend(created)
+    this.notifyIndexStatus()
+    return { draftId: created.id, draft: toDraftEntryView(created) }
+  }
+
+  /**
+   * 已收录术语详情点击“编辑后重新审核”（6.7.1 / AC-42）：
+   * 按原条目快照初始化 review / answer / source，duplicateOf 指向原条目，mergeMode = 'merge'。
+   */
+  createDraftFromEntry(entryId: string): { draftId: string; draft: DraftEntryView } {
+    this.ensureInitialized()
+    const entry = this.entries.get(entryId)
+    if (!entry) {
+      throw new GlossaeError('E_ENTRY_NOT_FOUND', `未找到指定术语条目：${entryId}`)
+    }
+
+    this.ensureDraftCapacityForNew()
+    const nowIso = this.now().toISOString()
+
+    const displayAnswer: Omit<AnswerPayload, 'ocrText'> = {
+      title: entry.term,
+      kind: entry.kind,
+      coreMeaning: entry.coreMeaning,
+      keyPoints: [...entry.keyPoints],
+      evidenceSpan: entry.evidenceQuote,
+      confidence: entry.confidence,
+      alternatives: [...entry.alternatives],
+      domain: entry.domain,
+    }
+
+    const draft: DraftEntry = {
+      id: randomUUID(),
+      status: 'draft',
+      draftKind: 'revision',
+      baseRequestId: null,
+      sourceRequestId: null,
+      action: entry.action,
+      answer: displayAnswer,
+      review: {
+        term: entry.term,
+        domain: entry.domain,
+        coreMeaning: entry.coreMeaning,
+        keyPoints: [...entry.keyPoints],
+        evidenceQuote: entry.evidenceQuote,
+      },
+      sinkTargets: [],
+      sourceApp: entry.sourceApp,
+      sourceTitle: entry.sourceTitle,
+      sourceUrl: entry.sourceUrl,
+      capturedAt: entry.capturedAt,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      model: entry.model,
+      duplicateOf: entry.id,
+      mergeMode: 'merge',
+      reviewedAt: null,
+    }
+
+    this.persistDraftAppend(draft)
+    this.notifyIndexStatus()
+    return { draftId: draft.id, draft: toDraftEntryView(draft) }
+  }
+
+  listDrafts(status?: DraftStatus): DraftEntryView[] {
+    this.ensureInitialized()
+    const list: DraftEntry[] = []
+    for (const draft of this.drafts.values()) {
+      if (!status || draft.status === status) {
+        list.push(draft)
+      }
+    }
+    list.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+    return list.map((item) => toDraftEntryView(item))
+  }
+
+  getDraft(draftId: string): DraftEntryView {
+    this.ensureInitialized()
+    const draft = this.drafts.get(draftId)
+    if (!draft) {
+      throw new GlossaeError('E_DRAFT_NOT_FOUND', `未找到指定草稿：${draftId}`)
+    }
+    return toDraftEntryView(draft)
+  }
+
+  hasDraft(draftId: string): boolean {
+    this.ensureInitialized()
+    return this.drafts.has(draftId)
+  }
+
+  /**
+   * 审核窗口编辑草稿字段并实时重算 duplicateOf 与 mergeMode（AC-54 / AC-68）：
+   * - 仅允许 status === 'draft' 修改
+   * - 修改 term 或 domain 后按最新去重键重新查重：命中保留选择（新命中且未传 mergeMode 默认 merge），未命中清空 duplicateOf 并置为 create
+   */
+  updateDraft(draftId: string, patch: DraftPatch): DraftEntryView {
+    this.ensureInitialized()
+    const existing = this.drafts.get(draftId)
+    if (!existing) {
+      throw new GlossaeError('E_DRAFT_NOT_FOUND', `未找到指定草稿：${draftId}`)
+    }
+    if (existing.status !== 'draft') {
+      throw new GlossaeError('E_DRAFT_STATE', `当前草稿状态为 ${existing.status}，不允许编辑`)
+    }
+
+    const nextReview = {
+      term: patch.term !== undefined ? patch.term : existing.review.term,
+      domain: patch.domain !== undefined ? normalizeDomain(patch.domain) : existing.review.domain,
+      coreMeaning:
+        patch.coreMeaning !== undefined ? patch.coreMeaning : existing.review.coreMeaning,
+      keyPoints:
+        patch.keyPoints !== undefined ? [...patch.keyPoints] : [...existing.review.keyPoints],
+      evidenceQuote:
+        patch.evidenceQuote !== undefined ? patch.evidenceQuote : existing.review.evidenceQuote,
+    }
+
+    const dedupeKey = buildDedupeKey(nextReview.term, nextReview.domain)
+    const matchedEntry = normalizeTerm(nextReview.term)
+      ? this.findEntryByDedupeKey(dedupeKey)
+      : null
+
+    let nextMergeMode: MergeMode = patch.mergeMode ?? existing.mergeMode
+    if (!matchedEntry) {
+      nextMergeMode = 'create'
+    } else if (!existing.duplicateOf && patch.mergeMode === undefined) {
+      nextMergeMode = 'merge'
+    }
+
+    const updated: DraftEntry = {
+      ...existing,
+      review: nextReview,
+      duplicateOf: matchedEntry ? matchedEntry.id : null,
+      mergeMode: nextMergeMode,
+      updatedAt: this.now().toISOString(),
+    }
+
+    this.persistDraftAppend(updated)
+    return toDraftEntryView(updated)
+  }
+
+  /**
+   * 单条丢弃 / 结束处理（6.7.1 / AC-54 / AC-63）。
+   */
+  rejectDraft(draftId: string): DraftEntryView {
+    this.ensureInitialized()
+    const draft = this.drafts.get(draftId)
+    if (!draft) {
+      throw new GlossaeError('E_DRAFT_NOT_FOUND', `未找到指定草稿：${draftId}`)
+    }
+    const rejectability = this.checkDraftRejectability(draft)
+    if (!rejectability.allowed) {
+      throw new GlossaeError(
+        'E_DRAFT_STATE',
+        `当前草稿状态不允许放弃（原因：${rejectability.reason}）`,
+        { details: { reason: rejectability.reason } },
+      )
+    }
+
+    const updated: DraftEntry = {
+      ...draft,
+      status: 'rejected',
+      updatedAt: this.now().toISOString(),
+    }
+    this.persistDraftAppend(updated)
+    this.removeRetryRecordForDraft(draft.id)
+    this.notifyIndexStatus()
+    return toDraftEntryView(updated)
+  }
+
+  /**
+   * 批量丢弃 / 结束处理（AC-63）：按输入顺序去重，受保护条目返回 skips。
+   */
+  rejectDraftsBatch(draftIds: readonly string[]): {
+    rejected: number
+    skipped: number
+    skips: DraftSkipReason[]
+  } {
+    this.ensureInitialized()
+    const uniqueIds = deduplicateIdsInOrder(draftIds)
+    let rejected = 0
+    const skips: DraftSkipReason[] = []
+
+    for (const draftId of uniqueIds) {
+      const draft = this.drafts.get(draftId)
+      if (!draft) {
+        skips.push({ draftId, reason: 'notFound' })
+        continue
+      }
+      const check = this.checkDraftRejectability(draft)
+      if (!check.allowed) {
+        skips.push({ draftId, reason: check.reason })
+        continue
+      }
+
+      const updated: DraftEntry = {
+        ...draft,
+        status: 'rejected',
+        updatedAt: this.now().toISOString(),
+      }
+      this.persistDraftAppend(updated)
+      this.removeRetryRecordForDraft(draft.id)
+      rejected += 1
+    }
+
+    if (rejected > 0) {
+      this.notifyIndexStatus()
+    }
+    return { rejected, skipped: skips.length, skips }
+  }
+
+  /**
+   * 清理终态草稿（仅允许 written 与 rejected，AC-69），原子重写 drafts.jsonl。
+   */
+  purgeDrafts(draftIds: readonly string[]): {
+    purged: number
+    skipped: number
+    skips: DraftSkipReason[]
+  } {
+    this.ensureInitialized()
+    const uniqueIds = deduplicateIdsInOrder(draftIds)
+    let purged = 0
+    const skips: DraftSkipReason[] = []
+
+    for (const draftId of uniqueIds) {
+      const draft = this.drafts.get(draftId)
+      if (!draft) {
+        skips.push({ draftId, reason: 'notFound' })
+        continue
+      }
+      if (!canPurgeDraft(draft.status)) {
+        skips.push({ draftId, reason: 'notPurgeable' })
+        continue
+      }
+      this.drafts.delete(draftId)
+      purged += 1
+    }
+
+    if (purged > 0) {
+      this.rewriteDraftsAtomically()
+      this.notifyIndexStatus()
+    }
+    return { purged, skipped: skips.length, skips }
+  }
+
+  // ==================== 审核确认、多目标写入与重试 ====================
+
+  /**
+   * 单条或批量确认写入（6.7.1 / 6.7.4 / AC-14 / AC-17 / AC-27 / AC-60 / AC-68）：
+   * - 只处理 status === 'draft'，其他状态计入 skipped
+   * - 逐条校验字段并实时复验去重键，校验失败进入 invalid 且保持 draft，不阻断同批其他草稿
+   * - 校验通过后冻结启用目标集合、持久化 approved、写入 sink-retry 意图，再按 jsonl → obsidian → sqlite 顺序执行
+   */
+  approveDrafts(draftIds: readonly string[]): {
+    reports: SinkReport[]
+    skipped: number
+    invalid: ReviewFieldError[]
+  } {
+    this.ensureInitialized()
+    const uniqueIds = deduplicateIdsInOrder(draftIds)
+    const reports: SinkReport[] = []
+    const invalid: ReviewFieldError[] = []
+    let skipped = 0
+
+    for (const draftId of uniqueIds) {
+      const draft = this.drafts.get(draftId)
+      if (!draft || draft.status !== 'draft') {
+        skipped += 1
+        continue
+      }
+
+      const validationErr = this.validateDraftForApprove(draft)
+      if (validationErr) {
+        invalid.push(validationErr)
+        continue
+      }
+
+      const report = this.approveValidatedDraft(draft)
+      reports.push(report)
+    }
+
+    if (reports.length > 0) {
+      this.notifyIndexStatus()
+    }
+    return { reports, skipped, invalid }
+  }
+
+  /**
+   * 手动重试指定 entryId 的未完成或被阻断目标（6.7.4 / AC-37）。
+   */
+  retrySink(entryId: string): SinkReport {
+    this.ensureInitialized()
+    const retry = this.retryRecords.get(entryId)
+    if (!retry) {
+      throw new GlossaeError('E_SINK_STATE', `条目 ${entryId} 没有待重试的写入目标`)
+    }
+    const hasRetryable = retry.targets.some(
+      (t) => t.status === 'failed' || t.status === 'blocked' || t.status === 'pending',
+    )
+    if (!hasRetryable) {
+      throw new GlossaeError('E_SINK_STATE', `条目 ${entryId} 没有可重试的写入目标`)
+    }
+
+    const report = this.executeSinkPipeline(retry, { includeBlocked: true })
+    this.notifyIndexStatus()
+    return report
+  }
+
+  /**
+   * 停止重试指定 entryId 的未完成目标（6.7.4 / AC-63）：
+   * - 要求对应草稿为 partial 且存在 pending 或 failed 目标
+   * - 把 pending/failed 标记为 blocked，保留 ok 目标与 JSONL 条目，草稿保持 partial
+   */
+  stopRetry(entryId: string): SinkReport {
+    this.ensureInitialized()
+    const retry = this.retryRecords.get(entryId)
+    if (!retry) {
+      throw new GlossaeError('E_SINK_STATE', `条目 ${entryId} 不存在未完成的写入记录`)
+    }
+    const draft = this.drafts.get(retry.draftId)
+    if (!draft || draft.status !== 'partial') {
+      throw new GlossaeError('E_SINK_STATE', '仅 partial 状态的词条支持停止重试')
+    }
+    const hasPendingOrFailed = retry.targets.some(
+      (t) => t.status === 'pending' || t.status === 'failed',
+    )
+    if (!hasPendingOrFailed) {
+      throw new GlossaeError('E_SINK_STATE', '当前没有未完成的写入目标可停止重试')
+    }
+
+    const nowIso = this.now().toISOString()
+    for (const target of retry.targets) {
+      if (target.status === 'pending' || target.status === 'failed') {
+        target.status = 'blocked'
+        target.code = target.code ?? 'E_SINK_BLOCKED'
+      }
+    }
+    retry.updatedAt = nowIso
+    this.persistSinkRetryAtomically()
+
+    const report = this.buildSinkReport(retry)
+    this.onSinkStatus?.(report)
+    return report
+  }
+
+  /**
+   * 获取指定草稿当前的写入目标状态报告（9.6）。
+   */
+  getSinkStatus(draftId: string): SinkReport | null {
+    this.ensureInitialized()
+    const draft = this.drafts.get(draftId)
+    if (!draft) return null
+
+    const retry = this.findRetryRecordByDraftId(draftId)
+    if (retry) {
+      return this.buildSinkReport(retry)
+    }
+
+    if (draft.status === 'written') {
+      const matchedEntry = this.findEntryByDraftId(draftId)
+      const entryId = matchedEntry?.id ?? draft.duplicateOf ?? draft.id
+      const targets: SinkTarget[] = draft.sinkTargets.length > 0 ? draft.sinkTargets : ['jsonl']
+      const updatedAt = draft.reviewedAt ?? draft.updatedAt
+      return {
+        entryId,
+        draftId: draft.id,
+        updatedAt,
+        results: targets.map((sink) => ({
+          sink,
+          status: 'ok',
+          attempts: 1,
+          updatedAt,
+          retryQueued: false,
+        })),
+      }
+    }
+
+    return null
+  }
+
+  // ==================== 知识库检索、查询、回灌与索引重建 ====================
+
+  /**
+   * 检索已收录术语：优先使用 SQLite FTS5，索引不可用或停用时自动回退 JSONL 线性扫描（AC-16 / AC-51）。
+   */
+  searchEntries(query: string, domain?: string): GlossaryEntry[] {
+    this.ensureInitialized()
+    return this.listEntries({ query, domain, limit: 200, offset: 0 })
+  }
+
+  listEntries(params: {
+    query?: string
+    domain?: string
+    limit: number
+    offset: number
+  }): GlossaryEntry[] {
+    this.ensureInitialized()
+    const knowledgeSettings = this.settingsService.getKnowledgeSettings()
+    if (knowledgeSettings.sqlite.enabled && this.sqliteIndex.isAvailable()) {
+      try {
+        return this.sqliteIndex.search(params)
+      } catch {
+        // AC-51：SQLite 查询异常时静默回退到 JSONL 线性扫描
+      }
+    }
+    return this.searchInMemoryEntries(params)
+  }
+
+  getEntry(entryId: string): GlossaryEntry {
+    this.ensureInitialized()
+    const entry = this.entries.get(entryId)
+    if (!entry) {
+      throw new GlossaeError('E_ENTRY_NOT_FOUND', `未找到指定术语条目：${entryId}`)
+    }
+    return entry
+  }
+
+  /**
+   * 6.7.5 术语回灌：解释动作前按 normalizedTerm 查本地高/中置信度匹配条目（最多 3 条）。
+   */
+  lookupFeedbackEntries(rawTerm: string): GlossaryEntry[] {
+    this.ensureInitialized()
+    const normalized = normalizeTerm(rawTerm)
+    if (!normalized) return []
+
+    const knowledgeSettings = this.settingsService.getKnowledgeSettings()
+    let matched: GlossaryEntry[] = []
+
+    if (knowledgeSettings.sqlite.enabled && this.sqliteIndex.isAvailable()) {
+      try {
+        matched = this.sqliteIndex.lookupByNormalizedTerm(normalized)
+      } catch {
+        matched = []
+      }
+    }
+
+    if (matched.length === 0) {
+      for (const entry of this.entries.values()) {
+        if (entry.normalizedTerm === normalized) {
+          matched.push(entry)
+        }
+      }
+    }
+
+    return matched
+      .filter((item) => item.confidence === 'high' || item.confidence === 'medium')
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      .slice(0, 3)
+  }
+
+  /**
+   * 从 JSONL 全量重建 SQLite FTS5 索引并推送 knowledge:indexStatus（6.7.7 / AC-51）。
+   */
+  rebuildIndex(): KnowledgeStatus {
+    this.ensureInitialized()
+    this.loadGlossaryFromDisk()
+
+    const knowledgeSettings = this.settingsService.getKnowledgeSettings()
+    if (knowledgeSettings.sqlite.enabled) {
+      const opened = this.sqliteIndex.open()
+      if (!opened.ok) {
+        throw new GlossaeError('E_SINK_WRITE_FAILED', '无法打开 SQLite 索引数据库')
+      }
+      this.sqliteIndex.rebuild(Array.from(this.entries.values()))
+      this.lastRebuiltAt = this.now().toISOString()
+    } else {
+      this.lastRebuiltAt = this.now().toISOString()
+    }
+
+    const status = this.getStatus()
+    this.onIndexStatus?.(status)
+    return status
+  }
+
+  // ==================== 内部核心流程 ====================
+
+  private ensureInitialized(): void {
+    if (!this.initialized) {
+      this.initializeAndRecover()
+    }
+  }
+
+  private loadGlossaryFromDisk(): void {
+    const read = readJsonlLatestWinsSync(this.glossaryPath, isValidGlossaryRecord)
+    this.entries = read.items
+    this.jsonlOk = read.corruptLines === 0
+    if (read.corruptLines > 0) {
+      this.logger?.error('knowledge', {
+        code: 'E_STORE_CORRUPT',
+        message: `glossary.jsonl 跳过 ${read.corruptLines} 行损坏记录`,
+      })
+    }
+  }
+
+  private loadDraftsFromDisk(): void {
+    const read = readJsonlLatestWinsSync(this.draftsPath, isValidDraftRecord)
+    this.drafts = read.items
+    this.draftStoreOk = read.corruptLines === 0
+    if (read.corruptLines > 0) {
+      this.logger?.error('knowledge', {
+        code: 'E_STORE_CORRUPT',
+        message: `drafts.jsonl 跳过 ${read.corruptLines} 行损坏记录`,
+      })
+    }
+  }
+
+  private initSqliteOnStartup(): void {
+    const knowledgeSettings = this.settingsService.getKnowledgeSettings()
+    if (!knowledgeSettings.sqlite.enabled) {
+      this.sqliteIndex.close()
+      return
+    }
+    const opened = this.sqliteIndex.open()
+    if (!opened.ok) {
+      this.logger?.warn('knowledge', {
+        code: 'E_SINK_WRITE_FAILED',
+        message: '启动打开 SQLite 索引失败，将自动回退 JSONL 线性检索',
+      })
+      return
+    }
+    if (opened.needsRebuild || (this.entries.size > 0 && this.sqliteIndex.count() === 0)) {
+      try {
+        this.sqliteIndex.rebuild(Array.from(this.entries.values()))
+        this.lastRebuiltAt = this.now().toISOString()
+      } catch {
+        this.sqliteIndex.close()
+      }
+    }
+  }
+
+  /**
+   * 加载 sink-retry.json，若损坏则备份为 sink-retry.corrupt-<ts>.json 并从草稿与 JSONL 重建意图（AC-69）。
+   * 同时为任何缺少 sink-retry 记录的 approved / partial / failed 草稿补建意图（6.7.4）。
+   */
+  private loadAndRecoverSinkRetry(): void {
+    this.retryRecords.clear()
+    let corruptDetected = false
+
+    if (fs.existsSync(this.sinkRetryPath)) {
+      try {
+        const raw = fs.readFileSync(this.sinkRetryPath, 'utf8')
+        const parsed: unknown = JSON.parse(raw)
+        if (!Array.isArray(parsed)) {
+          throw new Error('sink-retry.json root is not array')
+        }
+        for (const item of parsed) {
+          if (!this.isValidRetryRecord(item)) {
+            throw new Error('invalid SinkRetryRecord item')
+          }
+          // 同一 entryId 仅保留最新 updatedAt 记录
+          const prev = this.retryRecords.get(item.entryId)
+          if (!prev || Date.parse(item.updatedAt) >= Date.parse(prev.updatedAt)) {
+            this.retryRecords.set(item.entryId, item)
+          }
+        }
+        this.sinkRetryOk = true
+      } catch {
+        corruptDetected = true
+        this.sinkRetryOk = false
+        const corruptBackup = path.join(this.userDataDir, `sink-retry.corrupt-${Date.now()}.json`)
+        try {
+          fs.copyFileSync(this.sinkRetryPath, corruptBackup)
+        } catch {
+          // ignore backup error
+        }
+        this.logger?.error('knowledge', {
+          code: 'E_SINK_STORE_CORRUPT',
+          message: `sink-retry.json 损坏，已备份至 ${path.basename(corruptBackup)} 并重建写入意图`,
+        })
+      }
+    } else {
+      this.sinkRetryOk = true
+    }
+
+    // 为缺少 sink-retry 记录的未完成草稿（approved / partial / failed）重建意图
+    let rebuiltCount = 0
+    let unrecoverableCount = 0
+
+    for (const draft of this.drafts.values()) {
+      if (draft.status !== 'approved' && draft.status !== 'partial' && draft.status !== 'failed') {
+        continue
+      }
+      if (this.findRetryRecordByDraftId(draft.id)) {
+        continue
+      }
+      const rebuilt = this.rebuildRetryIntentForDraft(draft)
+      if (rebuilt) {
+        this.retryRecords.set(rebuilt.entryId, rebuilt)
+        rebuiltCount += 1
+      } else {
+        unrecoverableCount += 1
+      }
+    }
+
+    if (corruptDetected) {
+      if (unrecoverableCount === 0) {
+        this.persistSinkRetryAtomically()
+        this.sinkRetryOk = true
+      } else {
+        this.persistSinkRetryAtomically()
+        this.sinkRetryOk = false
+      }
+    } else if (rebuiltCount > 0) {
+      this.persistSinkRetryAtomically()
+    }
+  }
+
+  private rebuildRetryIntentForDraft(draft: DraftEntry): SinkRetryRecord | null {
+    const frozenTargets: SinkTarget[] =
+      draft.sinkTargets.length > 0 ? this.orderTargets(draft.sinkTargets) : ['jsonl']
+    const nowIso = this.now().toISOString()
+
+    // 6.7.4：若 JSONL 已有同一 draftId 的快照，直接复用该快照，不重复追加
+    const existingByDraft = this.findEntryByDraftId(draft.id)
+    if (existingByDraft) {
+      return {
+        entryId: existingByDraft.id,
+        draftId: draft.id,
+        snapshot: existingByDraft,
+        targets: frozenTargets.map((sink) => ({
+          sink,
+          status: sink === 'jsonl' ? 'ok' : 'pending',
+          attempts: sink === 'jsonl' ? 1 : 0,
+        })),
+        createdAt: draft.reviewedAt ?? draft.updatedAt,
+        updatedAt: nowIso,
+      }
+    }
+
+    // 否则按草稿当前 review 与 JSONL 最新快照重建意图
+    const existingDup = draft.duplicateOf ? (this.entries.get(draft.duplicateOf) ?? null) : null
+    if (draft.mergeMode === 'merge' && !existingDup) {
+      return null
+    }
+    const entryId = draft.mergeMode === 'merge' && existingDup ? existingDup.id : randomUUID()
+    const snapshot = buildGlossaryEntryFromDraft({
+      draft,
+      existingEntry: existingDup,
+      entryId,
+      occurrenceId: randomUUID(),
+      revisionId: randomUUID(),
+      reviewedAt: draft.reviewedAt ?? draft.updatedAt,
+    })
+
+    return {
+      entryId: snapshot.id,
+      draftId: draft.id,
+      snapshot,
+      targets: frozenTargets.map((sink) => ({
+        sink,
+        status: 'pending',
+        attempts: 0,
+      })),
+      createdAt: draft.reviewedAt ?? draft.updatedAt,
+      updatedAt: nowIso,
+    }
+  }
+
+  /**
+   * 启动崩溃恢复重放（6.7.4 / AC-37）：
+   * - 若 JSONL 已有更新版本的快照，丢弃陈旧重试记录避免覆盖新版本
+   * - 若全部目标已为 ok，先迁移草稿为 written 再清理重试记录
+   * - 重放 pending 与 failed 目标（绝不自动重试 blocked），严格遵守 JSONL 门禁
+   */
+  private replayPendingAndFailedOnStartup(): void {
+    const records = Array.from(this.retryRecords.values())
+    for (const record of records) {
+      const currentInJsonl = this.entries.get(record.entryId)
+      if (
+        currentInJsonl &&
+        Date.parse(currentInJsonl.updatedAt) > Date.parse(record.snapshot.updatedAt)
+      ) {
+        // 已有更新的快照，丢弃过期记录
+        this.retryRecords.delete(record.entryId)
+        this.persistSinkRetryAtomically()
+        continue
+      }
+
+      const allOk = record.targets.every((t) => t.status === 'ok')
+      if (allOk) {
+        this.transitionDraftAfterSinks(record.draftId, 'written')
+        this.retryRecords.delete(record.entryId)
+        this.persistSinkRetryAtomically()
+        continue
+      }
+
+      // 若 approved 草稿在崩溃前已出现 ok 目标但无 pending/failed（例如仅剩 blocked），先迁移为 partial
+      const hasAutoRetryable = record.targets.some(
+        (t) => t.status === 'pending' || t.status === 'failed',
+      )
+      if (!hasAutoRetryable) {
+        const jsonlOk = record.targets.find((t) => t.sink === 'jsonl')?.status === 'ok'
+        if (jsonlOk) {
+          this.transitionDraftAfterSinks(record.draftId, 'partial')
+        }
+        continue
+      }
+
+      this.executeSinkPipeline(record, { includeBlocked: false })
+    }
+  }
+
+  private validateDraftForApprove(draft: DraftEntry): ReviewFieldError | null {
+    const existingDup = draft.duplicateOf ? (this.entries.get(draft.duplicateOf) ?? null) : null
+    const baseErr = validateDraftReview({
+      draftId: draft.id,
+      review: draft.review,
+      mergeMode: draft.mergeMode,
+      duplicateOf: draft.duplicateOf,
+      duplicateEntryDomain: existingDup?.domain ?? null,
+    })
+    if (baseErr) return baseErr
+
+    // 6.7.1 & AC-68：按最终 term 与 domain 实时复验去重键
+    const finalKey = buildDedupeKey(draft.review.term, draft.review.domain)
+    const activeMatch = this.findEntryByDedupeKey(finalKey)
+
+    if (draft.mergeMode === 'merge') {
+      if (!activeMatch || activeMatch.id !== draft.duplicateOf) {
+        return {
+          draftId: draft.id,
+          code: 'E_REVIEW_INVALID',
+          field: 'mergeMode',
+          message: '合并模式需要命中同词同域条目；请刷新草稿或改为新建独立条目',
+        }
+      }
+    } else if (activeMatch) {
+      return {
+        draftId: draft.id,
+        code: 'E_REVIEW_INVALID',
+        field: 'domain',
+        message: '该术语在相同领域已存在，请填写不同的领域或切换为合并模式',
+      }
+    }
+
+    return null
+  }
+
+  private approveValidatedDraft(draft: DraftEntry): SinkReport {
+    const nowIso = this.now().toISOString()
+    const frozenTargets = this.computeFrozenSinkTargets()
+
+    const existingEntry =
+      draft.mergeMode === 'merge' && draft.duplicateOf
+        ? (this.entries.get(draft.duplicateOf) ?? null)
+        : null
+    const entryId = existingEntry ? existingEntry.id : randomUUID()
+
+    const approvedDraft: DraftEntry = {
+      ...draft,
+      status: 'approved',
+      sinkTargets: frozenTargets,
+      reviewedAt: nowIso,
+      updatedAt: nowIso,
+    }
+
+    const snapshot = buildGlossaryEntryFromDraft({
+      draft: approvedDraft,
+      existingEntry,
+      entryId,
+      occurrenceId: randomUUID(),
+      revisionId: randomUUID(),
+      reviewedAt: nowIso,
+    })
+
+    // 1. 先将 approved 草稿（含冻结目标集合）持久化到 drafts.jsonl
+    this.persistDraftAppend(approvedDraft)
+
+    // 2. 在首个目标写入前生成 sink-retry 意图（替换同一 entryId 旧记录）
+    const retryRecord: SinkRetryRecord = {
+      entryId: snapshot.id,
+      draftId: approvedDraft.id,
+      snapshot,
+      targets: frozenTargets.map((sink) => ({
+        sink,
+        status: 'pending',
+        attempts: 0,
+      })),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }
+    this.retryRecords.set(retryRecord.entryId, retryRecord)
+    this.persistSinkRetryAtomically()
+
+    // 3. 按 jsonl → obsidian → sqlite 严格顺序执行写入
+    return this.executeSinkPipeline(retryRecord, { includeBlocked: false })
+  }
+
+  private executeSinkPipeline(
+    record: SinkRetryRecord,
+    options: { includeBlocked: boolean },
+  ): SinkReport {
+    const { entryId } = record
+    this.writeLocks.add(entryId)
+
+    try {
+      const jsonlTarget = record.targets.find((t) => t.sink === 'jsonl')
+      if (!jsonlTarget) {
+        throw new GlossaeError('E_SINK_STATE', '写入目标集合缺少 JSONL 真相源')
+      }
+
+      // === 门禁 1：JSONL 真相源 ===
+      if (jsonlTarget.status !== 'ok') {
+        jsonlTarget.attempts += 1
+        try {
+          // 幂等性检查（AC-37）：若 JSONL 已有同一 entryId 与 updatedAt 快照，跳过重复追加
+          const existing = this.entries.get(entryId)
+          if (!existing || existing.updatedAt !== record.snapshot.updatedAt) {
+            this.appendGlossaryEntryFn(record.snapshot)
+            this.entries.set(entryId, record.snapshot)
+          }
+          jsonlTarget.status = 'ok'
+          delete jsonlTarget.code
+        } catch (err) {
+          jsonlTarget.status = 'failed'
+          jsonlTarget.code = 'E_SINK_WRITE_FAILED'
+          record.updatedAt = this.now().toISOString()
+          this.persistSinkRetryAtomically()
+          this.transitionDraftAfterSinks(record.draftId, 'failed')
+          this.logger?.error('knowledge', {
+            code: 'E_SINK_WRITE_FAILED',
+            message: `JSONL 写入失败，已阻断派生目标：${err instanceof Error ? err.message : String(err)}`,
+          })
+          // 释放锁前确保最终报告 retryQueued 准确反映持久化排队状态
+          this.writeLocks.delete(entryId)
+          const failedReport = this.buildSinkReport(record)
+          this.onSinkStatus?.(failedReport)
+          return failedReport
+        }
+        record.updatedAt = this.now().toISOString()
+        this.persistSinkRetryAtomically()
+      }
+
+      // === 门禁 2：仅当 JSONL 为 ok 时才执行 Obsidian 与 SQLite 派生目标 ===
+      const knowledgeSettings = this.settingsService.getKnowledgeSettings()
+
+      for (const target of record.targets) {
+        if (target.sink === 'jsonl') continue
+        if (target.status === 'ok') continue
+        if (target.status === 'blocked' && !options.includeBlocked) continue
+
+        target.attempts += 1
+        if (target.sink === 'obsidian') {
+          try {
+            this.writeObsidianEntryFn(record.snapshot, knowledgeSettings.obsidian)
+            target.status = 'ok'
+            delete target.code
+          } catch (err) {
+            const code: SinkTargetErrorCode =
+              err instanceof ObsidianSinkError ? err.code : 'E_SINK_WRITE_FAILED'
+            target.status = code === 'E_SINK_BLOCKED' ? 'blocked' : 'failed'
+            target.code = code
+            this.logger?.warn('knowledge', {
+              code,
+              message: `Obsidian 写入未完成（${target.status}）：${err instanceof Error ? err.message : String(err)}`,
+            })
+          }
+        } else if (target.sink === 'sqlite') {
+          try {
+            this.upsertSqliteEntryFn(record.snapshot)
+            target.status = 'ok'
+            delete target.code
+          } catch (err) {
+            target.status = 'failed'
+            target.code = 'E_SINK_WRITE_FAILED'
+            this.logger?.warn('knowledge', {
+              code: 'E_SINK_WRITE_FAILED',
+              message: `SQLite 写入失败：${err instanceof Error ? err.message : String(err)}`,
+            })
+          }
+        }
+        record.updatedAt = this.now().toISOString()
+        this.persistSinkRetryAtomically()
+      }
+
+      const allOk = record.targets.every((t) => t.status === 'ok')
+      if (allOk) {
+        // 6.7.4：全部成功后先将草稿迁移为 written，再删除 sink-retry 记录
+        this.transitionDraftAfterSinks(record.draftId, 'written')
+        this.retryRecords.delete(entryId)
+        this.persistSinkRetryAtomically()
+      } else {
+        this.transitionDraftAfterSinks(record.draftId, 'partial')
+      }
+
+      this.writeLocks.delete(entryId)
+      const finalReport = this.buildSinkReport(record)
+      this.onSinkStatus?.(finalReport)
+      return finalReport
+    } finally {
+      this.writeLocks.delete(entryId)
+    }
+  }
+
+  private transitionDraftAfterSinks(
+    draftId: string,
+    nextStatus: 'written' | 'partial' | 'failed',
+  ): void {
+    const draft = this.drafts.get(draftId)
+    if (!draft) return
+    if (draft.status === nextStatus) return
+    const updated: DraftEntry = {
+      ...draft,
+      status: nextStatus,
+      updatedAt: this.now().toISOString(),
+    }
+    this.persistDraftAppend(updated)
+  }
+
+  private computeFrozenSinkTargets(): SinkTarget[] {
+    const knowledgeSettings = this.settingsService.getKnowledgeSettings()
+    const targets: SinkTarget[] = ['jsonl']
+    if (knowledgeSettings.obsidian.enabled) {
+      targets.push('obsidian')
+    }
+    if (knowledgeSettings.sqlite.enabled) {
+      targets.push('sqlite')
+    }
+    return targets
+  }
+
+  private orderTargets(targets: readonly SinkTarget[]): SinkTarget[] {
+    const set = new Set<SinkTarget>(targets)
+    set.add('jsonl')
+    return SINK_ORDER.filter((sink) => set.has(sink))
+  }
+
+  private buildSinkReport(record: SinkRetryRecord): SinkReport {
+    const isLocked = this.writeLocks.has(record.entryId)
+    const isPersisted = this.retryRecords.has(record.entryId)
+    const orderedTargets = [...record.targets].sort(
+      (a, b) => SINK_ORDER.indexOf(a.sink) - SINK_ORDER.indexOf(b.sink),
+    )
+
+    const results: SinkReportItem[] = orderedTargets.map((item) => ({
+      sink: item.sink,
+      status: item.status,
+      ...(item.code ? { code: item.code } : {}),
+      attempts: item.attempts,
+      updatedAt: record.updatedAt,
+      // 9.6：retryQueued 仅在 failed、已持久化且未持写入锁时为 true
+      retryQueued: item.status === 'failed' && isPersisted && !isLocked,
+    }))
+
+    return {
+      entryId: record.entryId,
+      draftId: record.draftId,
+      results,
+      updatedAt: record.updatedAt,
+    }
+  }
+
+  private checkDraftRejectability(draft: DraftEntry) {
+    const retry = this.findRetryRecordByDraftId(draft.id)
+    const hasOkTarget = retry ? retry.targets.some((t) => t.status === 'ok') : false
+    const hasPendingOrFailedTarget = retry
+      ? retry.targets.some((t) => t.status === 'pending' || t.status === 'failed')
+      : draft.status === 'partial'
+    const isWriteLocked = retry ? this.writeLocks.has(retry.entryId) : false
+
+    return evaluateDraftRejectability({
+      status: draft.status,
+      hasOkTarget,
+      hasPendingOrFailedTarget,
+      isWriteLocked,
+    })
+  }
+
+  private runRetentionCleanup(): number {
+    const retentionDays = Math.max(
+      1,
+      this.settingsService.getKnowledgeSettings().draftRetentionDays,
+    )
+    const cutoffMs = this.now().getTime() - retentionDays * 24 * 60 * 60 * 1000
+    let removed = 0
+
+    for (const [id, draft] of this.drafts.entries()) {
+      // 6.7.1：仅清理 draft / written / rejected；approved / partial / failed 永不因保留期删除
+      if (draft.status !== 'draft' && draft.status !== 'written' && draft.status !== 'rejected') {
+        continue
+      }
+      const updatedMs = Date.parse(draft.updatedAt)
+      if (Number.isFinite(updatedMs) && updatedMs < cutoffMs) {
+        this.drafts.delete(id)
+        removed += 1
+      }
+    }
+
+    if (removed > 0) {
+      this.rewriteDraftsAtomically()
+    }
+    return removed
+  }
+
+  private ensureDraftCapacityForNew(): void {
+    if (this.drafts.size < DRAFT_QUEUE_LIMIT) return
+    this.runRetentionCleanup()
+    if (this.drafts.size >= DRAFT_QUEUE_LIMIT) {
+      throw new GlossaeError(
+        'E_DRAFT_LIMIT',
+        `草稿队列已达到 ${DRAFT_QUEUE_LIMIT} 条上限，请先处理或清理较早的草稿`,
+      )
+    }
+  }
+
+  private persistDraftAppend(draft: DraftEntry): void {
+    const sanitized: DraftEntry = {
+      ...draft,
+      answer: stripOcrTextFromAnswer(draft.answer),
+    }
+    try {
+      appendJsonlLineSync(this.draftsPath, sanitized)
+      this.drafts.set(sanitized.id, sanitized)
+    } catch (err) {
+      throw new GlossaeError(
+        'E_DRAFT_STORE_FAILED',
+        `写入草稿队列失败：${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+  }
+
+  private rewriteDraftsAtomically(): void {
+    const lines = Array.from(this.drafts.values())
+      .map((draft) =>
+        JSON.stringify({
+          ...draft,
+          answer: stripOcrTextFromAnswer(draft.answer),
+        }),
+      )
+      .join('\n')
+    const content = lines ? `${lines}\n` : ''
+    try {
+      atomicWriteFileSync(this.draftsPath, content)
+    } catch (err) {
+      throw new GlossaeError(
+        'E_DRAFT_STORE_FAILED',
+        `重写草稿队列失败：${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+  }
+
+  private persistSinkRetryAtomically(): void {
+    const payload = JSON.stringify(Array.from(this.retryRecords.values()), null, 2)
+    atomicWriteFileSync(this.sinkRetryPath, payload, {
+      backupPath: this.sinkRetryBackupPath,
+    })
+  }
+
+  private removeRetryRecordForDraft(draftId: string): void {
+    const existing = this.findRetryRecordByDraftId(draftId)
+    if (!existing) return
+    this.retryRecords.delete(existing.entryId)
+    this.persistSinkRetryAtomically()
+  }
+
+  private findRetryRecordByDraftId(draftId: string): SinkRetryRecord | null {
+    for (const record of this.retryRecords.values()) {
+      if (record.draftId === draftId) return record
+    }
+    return null
+  }
+
+  private findReusableDraftForRevision(
+    sourceRequestId: string | null,
+    baseRequestId: string | null,
+  ): DraftEntry | null {
+    if (sourceRequestId) {
+      for (const draft of this.drafts.values()) {
+        if (draft.status === 'draft' && draft.sourceRequestId === sourceRequestId) {
+          return draft
+        }
+      }
+    }
+    if (baseRequestId) {
+      let best: DraftEntry | null = null
+      for (const draft of this.drafts.values()) {
+        if (draft.status === 'draft' && draft.baseRequestId === baseRequestId) {
+          if (!best || Date.parse(draft.updatedAt) > Date.parse(best.updatedAt)) {
+            best = draft
+          }
+        }
+      }
+      if (best) return best
+    }
+    return null
+  }
+
+  private findEntryByDedupeKey(dedupeKey: string): GlossaryEntry | null {
+    for (const entry of this.entries.values()) {
+      if (buildDedupeKey(entry.term, entry.domain) === dedupeKey) {
+        return entry
+      }
+    }
+    return null
+  }
+
+  private findEntryByDraftId(draftId: string): GlossaryEntry | null {
+    for (const entry of this.entries.values()) {
+      if (entry.draftId === draftId) return entry
+      if (entry.occurrences.some((occ) => occ.draftId === draftId)) return entry
+    }
+    return null
+  }
+
+  private searchInMemoryEntries(params: {
+    query?: string
+    domain?: string
+    limit: number
+    offset: number
+  }): GlossaryEntry[] {
+    const q = params.query?.trim().toLowerCase() ?? ''
+    const d = params.domain?.trim().toLowerCase() ?? ''
+
+    const filtered: GlossaryEntry[] = []
+    for (const entry of this.entries.values()) {
+      if (d && (entry.domain ?? '').toLowerCase() !== d) {
+        continue
+      }
+      if (q) {
+        const hay =
+          `${entry.term}\n${entry.normalizedTerm}\n${entry.coreMeaning}\n${entry.domain ?? ''}`.toLowerCase()
+        if (!hay.includes(q)) continue
+      }
+      filtered.push(entry)
+    }
+
+    filtered.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+    return filtered.slice(params.offset, params.offset + params.limit)
+  }
+
+  private isValidRetryRecord(raw: unknown): raw is SinkRetryRecord {
+    if (!raw || typeof raw !== 'object') return false
+    const r = raw as Record<string, unknown>
+    if (
+      typeof r.entryId !== 'string' ||
+      !r.entryId ||
+      typeof r.draftId !== 'string' ||
+      !r.draftId ||
+      !isValidGlossaryRecord(r.snapshot) ||
+      !Array.isArray(r.targets) ||
+      typeof r.createdAt !== 'string' ||
+      typeof r.updatedAt !== 'string'
+    ) {
+      return false
+    }
+    for (const target of r.targets) {
+      if (!target || typeof target !== 'object') return false
+      const t = target as Record<string, unknown>
+      if (
+        (t.sink !== 'jsonl' && t.sink !== 'obsidian' && t.sink !== 'sqlite') ||
+        (t.status !== 'pending' &&
+          t.status !== 'ok' &&
+          t.status !== 'failed' &&
+          t.status !== 'blocked') ||
+        typeof t.attempts !== 'number'
+      ) {
+        return false
+      }
+    }
+    return true
+  }
+
+  private notifyIndexStatus(): void {
+    this.onIndexStatus?.(this.getStatus())
+  }
+}
+
+export type { SinkRetryTargetState, DraftKind }

@@ -1,11 +1,11 @@
 import path from 'node:path'
-import { type InvokeChannel } from '@contracts/channels'
 import { createAppError, GlossaeError } from '@contracts/errors'
-import type { SettingsSection, WorkspaceView } from '@contracts/types'
+import type { KnowledgeOpenState, SettingsSection, WorkspaceView } from '@contracts/types'
 import type { PermissionPort, ProviderPort, WebSearchPort } from '@core/ports/index'
 import { validateSearchTemplate } from '@core/search/index'
 import type { CaptureService } from '../services/capture'
 import type { ConversationArchiveService } from '../services/conversations'
+import type { KnowledgeService } from '../services/knowledge'
 import type { StructuredLogger } from '../services/logger'
 import type { RequestPipelineService } from '../services/requests'
 import type { SearchService } from '../services/search'
@@ -30,6 +30,7 @@ export interface MainIpcDependencies {
   searchService?: SearchService
   captureService?: CaptureService
   conversationArchive?: ConversationArchiveService
+  knowledgeService?: KnowledgeService
   usageService?: ModelUsageService
   onAccessibilityGranted?: () => void
   setResultPinned?: (pinned: boolean) => boolean
@@ -39,6 +40,10 @@ export interface MainIpcDependencies {
     conversationId?: string
     section?: SettingsSection
   }) => void
+  openReviewWindow?: (draftId: string) => void
+  openKnowledgeWindow?: (state?: KnowledgeOpenState) => void
+  onReviewDraftFetched?: (draftId: string) => void
+  onRevisionDraftUpdated?: (draftId: string) => void
   openPath: (targetPath: string) => Promise<string>
   openExternal: (url: string) => Promise<void>
   writeClipboardText: (text: string) => void
@@ -473,38 +478,106 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
     return null
   })
 
-  // === M4 预留通道（保持全部通道完整注册与契约校验） ===
+  // === M4 知识库、待审核草稿与多目标持久化通道 ===
 
-  const deferredChannels: Array<{
-    channel: InvokeChannel
-    code: 'E_REQUEST_STATE' | 'E_CAPTURE_NOT_READY' | 'E_DRAFT_STATE' | 'E_SINK_STATE'
-    milestone: string
-  }> = [
-    { channel: 'draft:list', code: 'E_DRAFT_STATE', milestone: 'M4' },
-    { channel: 'draft:get', code: 'E_DRAFT_STATE', milestone: 'M4' },
-    { channel: 'draft:update', code: 'E_DRAFT_STATE', milestone: 'M4' },
-    { channel: 'draft:reject', code: 'E_DRAFT_STATE', milestone: 'M4' },
-    { channel: 'draft:createFromEntry', code: 'E_DRAFT_STATE', milestone: 'M4' },
-    { channel: 'draft:createRevision', code: 'E_DRAFT_STATE', milestone: 'M4' },
-    { channel: 'draft:purge', code: 'E_DRAFT_STATE', milestone: 'M4' },
-    { channel: 'draft:open', code: 'E_DRAFT_STATE', milestone: 'M4' },
-    { channel: 'knowledge:approve', code: 'E_SINK_STATE', milestone: 'M4' },
-    { channel: 'knowledge:open', code: 'E_SINK_STATE', milestone: 'M4' },
-    { channel: 'knowledge:search', code: 'E_SINK_STATE', milestone: 'M4' },
-    { channel: 'knowledge:list', code: 'E_SINK_STATE', milestone: 'M4' },
-    { channel: 'knowledge:getEntry', code: 'E_SINK_STATE', milestone: 'M4' },
-    { channel: 'knowledge:reject', code: 'E_SINK_STATE', milestone: 'M4' },
-    { channel: 'knowledge:retrySink', code: 'E_SINK_STATE', milestone: 'M4' },
-    { channel: 'knowledge:stopRetry', code: 'E_SINK_STATE', milestone: 'M4' },
-    { channel: 'knowledge:getSinkStatus', code: 'E_SINK_STATE', milestone: 'M4' },
-    { channel: 'knowledge:rebuild', code: 'E_SINK_STATE', milestone: 'M4' },
-  ]
-
-  for (const item of deferredChannels) {
-    router.register(item.channel, () => {
-      throw new GlossaeError(item.code, `通道 ${item.channel} 将在 ${item.milestone} 里程碑启用`)
-    })
+  const requireKnowledge = (): KnowledgeService => {
+    if (!deps.knowledgeService) {
+      throw new GlossaeError('E_SINK_STATE', '知识库服务尚未初始化')
+    }
+    return deps.knowledgeService
   }
+
+  router.register('draft:list', (payload) => {
+    return requireKnowledge().listDrafts(payload?.status)
+  })
+
+  router.register('draft:get', ({ draftId }, ctx) => {
+    const draft = requireKnowledge().getDraft(draftId)
+    if (ctx.surface === 'review') {
+      deps.onReviewDraftFetched?.(draftId)
+    }
+    return draft
+  })
+
+  router.register('draft:update', ({ draftId, patch }) => {
+    return requireKnowledge().updateDraft(draftId, patch)
+  })
+
+  router.register('draft:reject', ({ draftId }) => {
+    return requireKnowledge().rejectDraft(draftId)
+  })
+
+  router.register('draft:createFromEntry', ({ entryId }) => {
+    const { draftId } = requireKnowledge().createDraftFromEntry(entryId)
+    return { draftId }
+  })
+
+  router.register('draft:createRevision', ({ requestId }) => {
+    if (!deps.requestPipeline) {
+      throw new GlossaeError('E_REQUEST_STATE', '请求管线尚未初始化')
+    }
+    const { draftId } = deps.requestPipeline.createRevisionDraft(requestId)
+    deps.onRevisionDraftUpdated?.(draftId)
+    return { draftId }
+  })
+
+  router.register('draft:purge', ({ draftIds }) => {
+    return requireKnowledge().purgeDrafts(draftIds)
+  })
+
+  router.register('draft:open', ({ draftId }) => {
+    const kb = requireKnowledge()
+    if (!kb.hasDraft(draftId)) {
+      throw new GlossaeError('E_DRAFT_NOT_FOUND', `未找到指定草稿：${draftId}`)
+    }
+    deps.openReviewWindow?.(draftId)
+    return null
+  })
+
+  router.register('knowledge:approve', ({ draftIds }) => {
+    return requireKnowledge().approveDrafts(draftIds)
+  })
+
+  router.register('knowledge:open', (state) => {
+    if (deps.openKnowledgeWindow) {
+      deps.openKnowledgeWindow(state)
+    } else if (deps.openWorkspaceWindow) {
+      deps.openWorkspaceWindow({ view: state?.view === 'drafts' ? 'review' : 'knowledge' })
+    }
+    return null
+  })
+
+  router.register('knowledge:search', ({ query, domain }) => {
+    return requireKnowledge().searchEntries(query, domain)
+  })
+
+  router.register('knowledge:list', (params) => {
+    return requireKnowledge().listEntries(params)
+  })
+
+  router.register('knowledge:getEntry', ({ entryId }) => {
+    return requireKnowledge().getEntry(entryId)
+  })
+
+  router.register('knowledge:reject', ({ draftIds }) => {
+    return requireKnowledge().rejectDraftsBatch(draftIds)
+  })
+
+  router.register('knowledge:retrySink', ({ entryId }) => {
+    return requireKnowledge().retrySink(entryId)
+  })
+
+  router.register('knowledge:stopRetry', ({ entryId }) => {
+    return requireKnowledge().stopRetry(entryId)
+  })
+
+  router.register('knowledge:getSinkStatus', ({ draftId }) => {
+    return requireKnowledge().getSinkStatus(draftId)
+  })
+
+  router.register('knowledge:rebuild', () => {
+    return requireKnowledge().rebuildIndex()
+  })
 
   return router
 }

@@ -12,7 +12,9 @@ import type {
   ConversationSession,
   ConversationTurn,
   DegradationReason,
+  DraftEntryView,
   FollowUpInput,
+  GlossaryEntry,
   ModelActionId,
   Rect,
   RequestKind,
@@ -50,6 +52,7 @@ import {
 import { isAbortError } from '../providers/http'
 import type { CaptureExplainLaunchPayload } from './capture'
 import type { ConversationArchiveService } from './conversations'
+import type { CreateDraftInput, KnowledgeService } from './knowledge'
 import type { StructuredLogger } from './logger'
 import type { SelectionContextService } from './selection'
 import type { SettingsService } from './settings'
@@ -91,6 +94,8 @@ interface ManagedRequestRecord {
   readyTimer: ReturnType<typeof setTimeout> | null
   abortController: AbortController | null
   rawStreamBuffer: string
+  modelName?: string
+  autoDraft?: DraftEntryView
   answer?: AnswerPayload
   error?: AppError
 }
@@ -130,6 +135,10 @@ export interface RequestPipelineCallbacks {
   onReleaseCaptureSession?: (sessionId: string) => void
   /** M2：视觉请求遇 400/415 时按会话副本 -> 即时 OCR 顺序获取降级文本（AC-05） */
   resolveOcrForVisionFallback?: (sessionId: string) => Promise<string | null>
+  /** M4：首轮完成自动生成草稿或草稿写入失败时通知结果面板（AC-13 / AC-70） */
+  sendDraftCreated?: (
+    payload: { requestId: string; draft: DraftEntryView } | { requestId: string; error: AppError },
+  ) => void
   /** 主窗口工作台自由聊天与历史会话追问流式事件 */
   sendWorkspaceAiStarted?: (payload: { conversationId: string; requestId: string }) => void
   sendWorkspaceAiDelta?: (payload: {
@@ -158,6 +167,10 @@ export interface RequestPipelineOptions {
   windowPort: WindowPort
   callbacks: RequestPipelineCallbacks
   conversationArchive?: ConversationArchiveService
+  knowledgeService?: Pick<
+    KnowledgeService,
+    'createAutoDraft' | 'createOrUpdateRevisionDraft' | 'lookupFeedbackEntries'
+  >
   pageFetchPort?: PageFetchPort
   webSearchPort?: WebSearchPort
   getWebSearchApiKey?: () => string | null
@@ -212,6 +225,10 @@ export class RequestPipelineService {
   private readonly windowPort: WindowPort
   private readonly callbacks: RequestPipelineCallbacks
   private readonly conversationArchive?: ConversationArchiveService
+  private readonly knowledgeService?: Pick<
+    KnowledgeService,
+    'createAutoDraft' | 'createOrUpdateRevisionDraft' | 'lookupFeedbackEntries'
+  >
   private readonly pageFetchPort?: PageFetchPort
   private readonly webSearchPort?: WebSearchPort
   private readonly getWebSearchApiKey?: () => string | null
@@ -229,6 +246,7 @@ export class RequestPipelineService {
     this.windowPort = options.windowPort
     this.callbacks = options.callbacks
     this.conversationArchive = options.conversationArchive
+    this.knowledgeService = options.knowledgeService
     this.pageFetchPort = options.pageFetchPort
     this.webSearchPort = options.webSearchPort
     this.getWebSearchApiKey = options.getWebSearchApiKey
@@ -561,6 +579,9 @@ export class RequestPipelineService {
       record.pendingReloadReplay = false
       if (record.status === 'done' && record.answer) {
         this.callbacks.sendAiDone({ requestId, answer: record.answer })
+        if (record.autoDraft) {
+          this.callbacks.sendDraftCreated?.({ requestId, draft: record.autoDraft })
+        }
       } else if (record.status === 'error' && record.error) {
         this.callbacks.sendAiError({ requestId, error: record.error })
       }
@@ -734,6 +755,56 @@ export class RequestPipelineService {
       throw new GlossaeError('E_CAPTURE_NOT_READY', '当前对话没有关联的截图原图')
     }
     return imageUrl
+  }
+
+  /**
+   * M4 修订草稿入口（draft:createRevision，AC-54 / AC-63）：
+   * 基于结果面板中指定已完成轮次的回答创建或复用修订草稿。
+   */
+  createRevisionDraft(requestId: string): { draftId: string; draft: DraftEntryView } {
+    if (!this.knowledgeService) {
+      throw new GlossaeError('E_DRAFT_STATE', '知识库服务尚未初始化')
+    }
+    const record = this.requireCompletedRequest(requestId)
+    if (record.answer.interrupted) {
+      throw new GlossaeError(
+        'E_REQUEST_STATE',
+        '已中断的回答不可用于更新术语，请先重试生成完整结果',
+      )
+    }
+    const conv = this.conversation
+    if (!conv) {
+      throw new GlossaeError('E_REQUEST_NOT_FOUND', '当前对话快照不存在或已释放')
+    }
+
+    const input = this.buildDraftInputFromRequest(
+      record,
+      conv.session.contextSnapshot,
+      record.answer,
+    )
+    const created = this.knowledgeService.createOrUpdateRevisionDraft(input)
+    record.autoDraft = created.draft
+    return created
+  }
+
+  private buildDraftInputFromRequest(
+    record: ManagedRequestRecord & { answer: AnswerPayload },
+    snapshot: ContextSnapshot,
+    answer: AnswerPayload,
+  ): CreateDraftInput {
+    const activeProfile = this.settingsService.getActiveProfile()
+    return {
+      action: record.actionId,
+      answer,
+      selectionFallbackTerm: this.getFallbackTitle(snapshot),
+      baseRequestId: record.baseRequestId,
+      sourceRequestId: record.requestId,
+      sourceApp: snapshot.sourceApp ?? null,
+      sourceTitle: snapshot.windowTitle ?? null,
+      sourceUrl: snapshot.pageUrl ?? null,
+      capturedAt: snapshot.capturedAt,
+      model: record.modelName ?? activeProfile?.model ?? 'unknown',
+    }
   }
 
   /**
@@ -1035,6 +1106,11 @@ export class RequestPipelineService {
           )
         : []
 
+      const glossaryEntries: GlossaryEntry[] =
+        record.actionId === 'explain' && this.knowledgeService && snapshot.selection.trim()
+          ? this.knowledgeService.lookupFeedbackEntries(snapshot.selection)
+          : []
+
       const runSingleProviderPass = async (passParams: {
         passSnapshot: ContextSnapshot
         attachImage: boolean
@@ -1061,6 +1137,7 @@ export class RequestPipelineService {
             ...(passParams.passWebSources.length > 0
               ? { webSources: passParams.passWebSources }
               : {}),
+            ...(glossaryEntries.length > 0 ? { glossaryEntries } : {}),
           })
 
         record.rawStreamBuffer = ''
@@ -1422,6 +1499,7 @@ export class RequestPipelineService {
       )
       estimatedUsage = estimatedUsage || repairUsage.estimated
 
+      record.modelName = profile.model
       record.answer = finalAnswer
       record.status = 'done'
       record.abortController = null
@@ -1493,6 +1571,40 @@ export class RequestPipelineService {
       })
 
       this.callbacks.sendAiDone({ requestId: record.requestId, answer: finalAnswer })
+
+      // M4（AC-13 / AC-54 / AC-72）：仅首轮未中断模型动作自动创建 draftKind = 'auto' 草稿，追问不自动生成
+      if (this.knowledgeService && record.requestKind === 'first' && !finalAnswer.interrupted) {
+        try {
+          const draftInput = this.buildDraftInputFromRequest(
+            record as ManagedRequestRecord & { answer: AnswerPayload },
+            snapshot,
+            finalAnswer,
+          )
+          const autoDraft = this.knowledgeService.createAutoDraft(draftInput)
+          record.autoDraft = autoDraft
+          this.callbacks.sendDraftCreated?.({
+            requestId: record.requestId,
+            draft: autoDraft,
+          })
+        } catch (draftErr) {
+          const appErr =
+            draftErr instanceof GlossaeError
+              ? draftErr.appError
+              : createAppError(
+                  'E_DRAFT_STORE_FAILED',
+                  draftErr instanceof Error ? draftErr.message : '自动创建待审核词条失败',
+                )
+          this.logger?.warn('knowledge', {
+            requestId: record.requestId,
+            code: appErr.code,
+            message: appErr.message,
+          })
+          this.callbacks.sendDraftCreated?.({
+            requestId: record.requestId,
+            error: appErr,
+          })
+        }
+      }
     } catch (err) {
       if (
         abortController.signal.aborted ||

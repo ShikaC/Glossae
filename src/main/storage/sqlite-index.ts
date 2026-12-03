@@ -1,0 +1,369 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import Database from 'better-sqlite3'
+import type { GlossaryEntry } from '@contracts/types'
+
+/**
+ * SQLite + FTS5 术语检索索引适配器（PROJECT-SPEC.md 6.7.7、AC-16、AC-51）：
+ * - 真相源始终为 glossary.jsonl，本索引为可全量重建的派生检索结构
+ * - 通过 PRAGMA user_version 管理 FTS schema 版本升级，升级时仅重建 FTS 虚拟表与触发器
+ * - FTS5 查询自动转义用户特殊符号，并在中文子串未命中 FTS 分词时平滑回退到 LIKE 精确子串匹配
+ */
+
+export const SQLITE_INDEX_VERSION = 1
+
+const BASE_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS entries (
+  id TEXT PRIMARY KEY,
+  term TEXT NOT NULL,
+  normalized_term TEXT NOT NULL,
+  domain TEXT,
+  action TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  core_meaning TEXT NOT NULL,
+  evidence_quote TEXT NOT NULL,
+  source_url TEXT,
+  captured_at TEXT NOT NULL,
+  confidence TEXT NOT NULL,
+  reviewed_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_entries_term
+  ON entries (normalized_term, domain);
+
+CREATE INDEX IF NOT EXISTS idx_entries_updated
+  ON entries (updated_at DESC);
+`
+
+const FTS_SCHEMA_SQL = `
+CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts
+  USING fts5(term, core_meaning, domain, content='entries', content_rowid='rowid');
+
+CREATE TRIGGER IF NOT EXISTS entries_ai AFTER INSERT ON entries BEGIN
+  INSERT INTO entries_fts(rowid, term, core_meaning, domain)
+  VALUES (new.rowid, new.term, new.core_meaning, new.domain);
+END;
+
+CREATE TRIGGER IF NOT EXISTS entries_ad AFTER DELETE ON entries BEGIN
+  INSERT INTO entries_fts(entries_fts, rowid, term, core_meaning, domain)
+  VALUES ('delete', old.rowid, old.term, old.core_meaning, old.domain);
+END;
+
+CREATE TRIGGER IF NOT EXISTS entries_au AFTER UPDATE ON entries BEGIN
+  INSERT INTO entries_fts(entries_fts, rowid, term, core_meaning, domain)
+  VALUES ('delete', old.rowid, old.term, old.core_meaning, old.domain);
+  INSERT INTO entries_fts(rowid, term, core_meaning, domain)
+  VALUES (new.rowid, new.term, new.core_meaning, new.domain);
+END;
+`
+
+/**
+ * 将用户搜索词构造为安全的 FTS5 MATCH 表达式（对特殊标点双引号包裹并启用前缀匹配）。
+ */
+function buildSafeFtsQuery(rawQuery: string): string | null {
+  const tokens = rawQuery
+    .trim()
+    .split(/\s+/)
+    .map((tok) => tok.replace(/"/g, '').trim())
+    .filter((tok) => tok.length > 0)
+  if (tokens.length === 0) return null
+  return tokens.map((tok) => `"${tok}"*`).join(' AND ')
+}
+
+export class SqliteGlossaryIndex {
+  private readonly dbPath: string
+  private db: Database.Database | null = null
+  private available = false
+  private indexVersion = 0
+
+  constructor(dbPath: string) {
+    this.dbPath = dbPath
+  }
+
+  getPath(): string {
+    return this.dbPath
+  }
+
+  isAvailable(): boolean {
+    return this.available && this.db !== null
+  }
+
+  getIndexVersion(): number {
+    return this.indexVersion
+  }
+
+  /**
+   * 打开数据库并初始化表结构；返回 needsRebuild 表示版本落后需要从 JSONL 全量同步。
+   */
+  open(): { ok: boolean; needsRebuild: boolean } {
+    if (this.db && this.available) {
+      return { ok: true, needsRebuild: false }
+    }
+    try {
+      fs.mkdirSync(path.dirname(this.dbPath), { recursive: true })
+      const db = new Database(this.dbPath)
+      db.pragma('journal_mode = WAL')
+      db.exec(BASE_TABLE_SQL)
+
+      const currentVersion = Number(db.pragma('user_version', { simple: true }) ?? 0)
+      let needsRebuild = false
+
+      if (currentVersion !== SQLITE_INDEX_VERSION) {
+        // 6.7.7：索引版本升级时先删除并重建 entries_fts 及触发器，不删除 entries 与 JSONL
+        db.exec(`
+          DROP TRIGGER IF EXISTS entries_ai;
+          DROP TRIGGER IF EXISTS entries_ad;
+          DROP TRIGGER IF EXISTS entries_au;
+          DROP TABLE IF EXISTS entries_fts;
+        `)
+        db.exec(FTS_SCHEMA_SQL)
+        db.pragma(`user_version = ${SQLITE_INDEX_VERSION}`)
+        needsRebuild = true
+      } else {
+        db.exec(FTS_SCHEMA_SQL)
+      }
+
+      this.db = db
+      this.available = true
+      this.indexVersion = SQLITE_INDEX_VERSION
+      return { ok: true, needsRebuild }
+    } catch {
+      this.close()
+      return { ok: false, needsRebuild: false }
+    }
+  }
+
+  close(): void {
+    if (this.db) {
+      try {
+        this.db.close()
+      } catch {
+        // ignore close error
+      }
+      this.db = null
+    }
+    this.available = false
+  }
+
+  /**
+   * 写入或更新单条术语快照（按 id 覆盖，不产生重复行，AC-27 / AC-37）。
+   */
+  upsert(entry: GlossaryEntry): void {
+    if (!this.db || !this.available) {
+      const opened = this.open()
+      if (!opened.ok || !this.db) {
+        throw new Error('SQLite 索引不可用')
+      }
+    }
+
+    const stmt = this.db.prepare(`
+      INSERT INTO entries (
+        id, term, normalized_term, domain, action, kind,
+        core_meaning, evidence_quote, source_url, captured_at,
+        confidence, reviewed_at, updated_at, payload_json
+      ) VALUES (
+        @id, @term, @normalized_term, @domain, @action, @kind,
+        @core_meaning, @evidence_quote, @source_url, @captured_at,
+        @confidence, @reviewed_at, @updated_at, @payload_json
+      )
+      ON CONFLICT(id) DO UPDATE SET
+        term = excluded.term,
+        normalized_term = excluded.normalized_term,
+        domain = excluded.domain,
+        action = excluded.action,
+        kind = excluded.kind,
+        core_meaning = excluded.core_meaning,
+        evidence_quote = excluded.evidence_quote,
+        source_url = excluded.source_url,
+        captured_at = excluded.captured_at,
+        confidence = excluded.confidence,
+        reviewed_at = excluded.reviewed_at,
+        updated_at = excluded.updated_at,
+        payload_json = excluded.payload_json
+    `)
+
+    stmt.run(this.toRowParams(entry))
+  }
+
+  /**
+   * 6.7.7 全量重建：清空 entries → 按最新 JSONL 快照写入 → 重建 entries_fts。
+   */
+  rebuild(entries: readonly GlossaryEntry[]): void {
+    if (!this.db || !this.available) {
+      const opened = this.open()
+      if (!opened.ok || !this.db) {
+        throw new Error('无法打开 SQLite 数据库执行索引重建')
+      }
+    }
+
+    const db = this.db
+    const insertStmt = db.prepare(`
+      INSERT INTO entries (
+        id, term, normalized_term, domain, action, kind,
+        core_meaning, evidence_quote, source_url, captured_at,
+        confidence, reviewed_at, updated_at, payload_json
+      ) VALUES (
+        @id, @term, @normalized_term, @domain, @action, @kind,
+        @core_meaning, @evidence_quote, @source_url, @captured_at,
+        @confidence, @reviewed_at, @updated_at, @payload_json
+      )
+    `)
+
+    const runTx = db.transaction((items: readonly GlossaryEntry[]) => {
+      db.exec('DELETE FROM entries;')
+      for (const item of items) {
+        insertStmt.run(this.toRowParams(item))
+      }
+      db.exec("INSERT INTO entries_fts(entries_fts) VALUES('rebuild');")
+      db.pragma(`user_version = ${SQLITE_INDEX_VERSION}`)
+    })
+
+    runTx(entries)
+    this.indexVersion = SQLITE_INDEX_VERSION
+  }
+
+  /**
+   * 全文检索（FTS5 优先，中文子串无分词命中时补充 LIKE 匹配），支持按领域过滤与分页。
+   */
+  search(params: {
+    query?: string
+    domain?: string
+    limit?: number
+    offset?: number
+  }): GlossaryEntry[] {
+    if (!this.db || !this.available) {
+      throw new Error('SQLite 索引当前不可用')
+    }
+
+    const trimmedQuery = params.query?.trim() ?? ''
+    const trimmedDomain = params.domain?.trim() ?? ''
+    const limit = params.limit ?? 200
+    const offset = params.offset ?? 0
+
+    if (!trimmedQuery) {
+      const sql = trimmedDomain
+        ? `SELECT payload_json FROM entries WHERE domain = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?`
+        : `SELECT payload_json FROM entries ORDER BY updated_at DESC LIMIT ? OFFSET ?`
+      const rows = (
+        trimmedDomain
+          ? this.db.prepare(sql).all(trimmedDomain, limit, offset)
+          : this.db.prepare(sql).all(limit, offset)
+      ) as Array<{ payload_json: string }>
+      return this.parseRows(rows)
+    }
+
+    const ftsQuery = buildSafeFtsQuery(trimmedQuery)
+    if (ftsQuery) {
+      try {
+        const sql = trimmedDomain
+          ? `
+            SELECT e.payload_json
+            FROM entries_fts f
+            JOIN entries e ON e.rowid = f.rowid
+            WHERE entries_fts MATCH ? AND e.domain = ?
+            ORDER BY bm25(entries_fts), e.updated_at DESC
+            LIMIT ? OFFSET ?
+          `
+          : `
+            SELECT e.payload_json
+            FROM entries_fts f
+            JOIN entries e ON e.rowid = f.rowid
+            WHERE entries_fts MATCH ?
+            ORDER BY bm25(entries_fts), e.updated_at DESC
+            LIMIT ? OFFSET ?
+          `
+        const rows = (
+          trimmedDomain
+            ? this.db.prepare(sql).all(ftsQuery, trimmedDomain, limit, offset)
+            : this.db.prepare(sql).all(ftsQuery, limit, offset)
+        ) as Array<{ payload_json: string }>
+        if (rows.length > 0) {
+          return this.parseRows(rows)
+        }
+      } catch {
+        // FTS5 匹配语法异常时继续走下方的 LIKE 子串查询
+      }
+    }
+
+    // 针对 CJK 子串或带标点片段的精确子串回退查询
+    const likePattern = `%${trimmedQuery}%`
+    const likeSql = trimmedDomain
+      ? `
+        SELECT payload_json FROM entries
+        WHERE domain = ? AND (
+          term LIKE ? OR core_meaning LIKE ? OR COALESCE(domain, '') LIKE ?
+        )
+        ORDER BY updated_at DESC
+        LIMIT ? OFFSET ?
+      `
+      : `
+        SELECT payload_json FROM entries
+        WHERE term LIKE ? OR core_meaning LIKE ? OR COALESCE(domain, '') LIKE ?
+        ORDER BY updated_at DESC
+        LIMIT ? OFFSET ?
+      `
+    const likeRows = (
+      trimmedDomain
+        ? this.db
+            .prepare(likeSql)
+            .all(trimmedDomain, likePattern, likePattern, likePattern, limit, offset)
+        : this.db.prepare(likeSql).all(likePattern, likePattern, likePattern, limit, offset)
+    ) as Array<{ payload_json: string }>
+    return this.parseRows(likeRows)
+  }
+
+  /**
+   * 6.7.5 术语回灌：按 normalized_term 查全部领域匹配条目，按 updated_at 降序。
+   */
+  lookupByNormalizedTerm(normalizedTerm: string): GlossaryEntry[] {
+    if (!this.db || !this.available) {
+      throw new Error('SQLite 索引当前不可用')
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT payload_json FROM entries WHERE normalized_term = ? ORDER BY updated_at DESC`,
+      )
+      .all(normalizedTerm) as Array<{ payload_json: string }>
+    return this.parseRows(rows)
+  }
+
+  count(): number {
+    if (!this.db || !this.available) return 0
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM entries').get() as
+      { cnt: number } | undefined
+    return row?.cnt ?? 0
+  }
+
+  private toRowParams(entry: GlossaryEntry) {
+    return {
+      id: entry.id,
+      term: entry.term,
+      normalized_term: entry.normalizedTerm,
+      domain: entry.domain,
+      action: entry.action,
+      kind: entry.kind,
+      core_meaning: entry.coreMeaning,
+      evidence_quote: entry.evidenceQuote,
+      source_url: entry.sourceUrl,
+      captured_at: entry.capturedAt,
+      confidence: entry.confidence,
+      reviewed_at: entry.reviewedAt,
+      updated_at: entry.updatedAt,
+      payload_json: JSON.stringify(entry),
+    }
+  }
+
+  private parseRows(rows: Array<{ payload_json: string }>): GlossaryEntry[] {
+    const out: GlossaryEntry[] = []
+    for (const row of rows) {
+      try {
+        out.push(JSON.parse(row.payload_json) as GlossaryEntry)
+      } catch {
+        // skip corrupt row
+      }
+    }
+    return out
+  }
+}

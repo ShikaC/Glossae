@@ -23,6 +23,7 @@ import { ElectronWindowAdapter } from './platform/window'
 import { CompositeProviderAdapter } from './providers/registry'
 import { CaptureService } from './services/capture'
 import { ConversationArchiveService } from './services/conversations'
+import { KnowledgeService } from './services/knowledge'
 import { StructuredLogger } from './services/logger'
 import { RequestPipelineService } from './services/requests'
 import { SearchService } from './services/search'
@@ -47,6 +48,7 @@ let selectionAdapter: ElectronSelectionAdapter | null = null
 let hotkeyAdapter: ElectronHotkeyAdapter | null = null
 let searchViewController: SearchViewController | null = null
 let captureServiceRef: CaptureService | null = null
+let knowledgeServiceRef: KnowledgeService | null = null
 let toolbarAppWatchTimer: ReturnType<typeof setInterval> | null = null
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
@@ -74,6 +76,7 @@ if (!hasSingleInstanceLock) {
     windowManager?.closeCaptureOverlays()
     searchViewController?.detachAndDestroy()
     void searchViewController?.clearCacheOnQuit()
+    knowledgeServiceRef?.close()
     hotkeyAdapter?.unregisterAll()
     selectionAdapter?.stop()
     windowManager?.markQuitting()
@@ -170,6 +173,20 @@ function bootstrapMainProcess(): void {
     userDataDir,
     secretPort,
     logger,
+    knowledgeStatusProvider: () =>
+      knowledgeServiceRef?.getStatus() ?? {
+        jsonlPath: path.join(userDataDir, 'glossary.jsonl'),
+        jsonlOk: true,
+        draftStoreOk: true,
+        sinkRetryOk: true,
+        sqliteEnabled: true,
+        sqlitePath: path.join(userDataDir, 'glossary.db'),
+        indexVersion: 0,
+        entryCount: 0,
+        draftCount: 0,
+        incompleteSinkCount: 0,
+        lastRebuiltAt: null,
+      },
     onRuntimeConfigChanged: (runtimeConfig) => {
       windowManager?.broadcastRuntimeConfig(runtimeConfig)
     },
@@ -463,12 +480,27 @@ function bootstrapMainProcess(): void {
     },
   })
 
+  const knowledgeService = new KnowledgeService({
+    userDataDir,
+    settingsService,
+    logger,
+    onSinkStatus: (report) => {
+      windowManager?.broadcastKnowledgeEvent('knowledge:sinkStatus', report)
+    },
+    onIndexStatus: (status) => {
+      windowManager?.broadcastKnowledgeEvent('knowledge:indexStatus', status)
+    },
+  })
+  knowledgeServiceRef = knowledgeService
+  knowledgeService.initializeAndRecover()
+
   const requestPipeline = new RequestPipelineService({
     settingsService,
     selectionService,
     providerPort,
     windowPort,
     conversationArchive,
+    knowledgeService,
     pageFetchPort,
     webSearchPort,
     getWebSearchApiKey: () => settingsService.getDecryptedWebSearchApiKey(),
@@ -495,6 +527,10 @@ function bootstrapMainProcess(): void {
       },
       sendAiError: (payload) => {
         windowManager?.sendToSurface('result', 'ai:error', payload)
+      },
+      sendDraftCreated: (payload) => {
+        windowManager?.sendToSurface('result', 'draft:create', payload)
+        windowManager?.sendToSurface('settings', 'draft:create', payload)
       },
       sendWorkspaceAiStarted: (payload) => {
         windowManager?.sendToSurface('settings', 'workspace:aiStarted', payload)
@@ -599,6 +635,7 @@ function bootstrapMainProcess(): void {
     searchService,
     captureService,
     conversationArchive,
+    knowledgeService,
     usageService,
     onAccessibilityGranted: () => {
       selectionAdapter?.ensureStarted()
@@ -609,6 +646,18 @@ function bootstrapMainProcess(): void {
     },
     openWorkspaceWindow: (target) => {
       windowManager?.openWorkspace(target)
+    },
+    openReviewWindow: (draftId) => {
+      windowManager?.openReviewWindow(draftId)
+    },
+    openKnowledgeWindow: (state) => {
+      windowManager?.openKnowledgeWindow(state)
+    },
+    onReviewDraftFetched: (draftId) => {
+      windowManager?.markReviewDraftFetched(draftId)
+    },
+    onRevisionDraftUpdated: (draftId) => {
+      windowManager?.rebindReviewIfMatching(draftId)
     },
     ...platformHelpers,
     logger,
@@ -728,7 +777,7 @@ function bootstrapMainProcess(): void {
     }, 300)
   }
 
-  logger.info('app', { message: 'Glossae M3 main process ready' })
+  logger.info('app', { message: 'Glossae M4 main process ready' })
 }
 
 function createAppTray(

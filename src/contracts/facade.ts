@@ -29,11 +29,17 @@ export {
   sanitizeFileNameSegment,
 } from '../core/glossary/index'
 export {
+  buildObsidianCandidateFileNames,
+  renderNewObsidianNote,
+  renderObsidianSubfolder,
+} from '../core/glossary/obsidian'
+export {
   canPurgeDraft,
   DEFAULT_DRAFT_RETENTION_DAYS,
   DRAFT_BATCH_LIMIT,
   DRAFT_QUEUE_LIMIT,
   DRAFT_STATUSES,
+  evaluateDraftRejectability,
   validateDraftReview,
 } from '../core/review/index'
 export {

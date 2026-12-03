@@ -1,7 +1,9 @@
 import type { ModelActionId } from './index'
 import type { ConversationTurn, WebSourceRef } from '../answer/index'
 import { allocateContextBudget, estimateTokens, type ContextSnapshot } from '../context/index'
+import type { GlossaryEntry } from '../glossary/index'
 import type { ProviderMessage } from '../ports/index'
+import { formatGlossaryFeedbackBlock } from '../review/transitions'
 import type { DocumentSegment } from '../routing/index'
 
 /**
@@ -87,6 +89,7 @@ export function buildActionPrompt(params: {
   includeDocumentText?: boolean
   hasAttachedImage?: boolean
   webSources?: readonly WebSourceRef[]
+  glossaryEntries?: readonly GlossaryEntry[]
 }): {
   system: string
   messages: ProviderMessage[]
@@ -147,6 +150,12 @@ export function buildActionPrompt(params: {
       )
       .join('\n\n')
     contextBlocks.push(`[互联网参考来源]\n${formattedSources}`)
+  }
+  if (params.glossaryEntries && params.glossaryEntries.length > 0) {
+    const glossaryBlock = formatGlossaryFeedbackBlock(params.glossaryEntries)
+    if (glossaryBlock) {
+      contextBlocks.push(glossaryBlock)
+    }
   }
 
   const baseUserMessage = contextBlocks.join('\n\n')

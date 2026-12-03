@@ -12,6 +12,7 @@ import type { IpcSendMap } from '@contracts/ipc'
 import type {
   CaptureSession,
   ContextSnapshot,
+  KnowledgeOpenState,
   Rect,
   ResultOpenPayload,
   RuntimeConfigView,
@@ -156,6 +157,10 @@ export class WindowManager {
   private captureCursorWatchTimer: ReturnType<typeof setInterval> | null = null
   private lastCursorDisplayId: number | null = null
   private currentSettingsSection: SettingsSection = 'general'
+  private currentKnowledgeState: KnowledgeOpenState = { view: 'entries' }
+  private currentReviewDraftId: string | null = null
+  private reviewHandshakeTimer: ReturnType<typeof setTimeout> | null = null
+  private reviewDraftFetched = false
   private isQuitting = false
   private resultPinned = false
   private searchPinned = false
@@ -204,6 +209,7 @@ export class WindowManager {
 
   markQuitting(): void {
     this.isQuitting = true
+    this.clearReviewHandshakeTimer()
     if (this.dockHideTimer) {
       clearTimeout(this.dockHideTimer)
       this.dockHideTimer = null
@@ -328,6 +334,122 @@ export class WindowManager {
     this.sendToEntry(entry, 'settings:navigate', { section })
     this.sendToEntry(entry, 'workspace:navigate', { view: 'settings', section })
     return entry.window
+  }
+
+  /**
+   * 打开并聚焦独立术语库窗口（960 × 640 单实例，PROJECT-SPEC.md 6.7.8 / AC-16）。
+   */
+  openKnowledgeWindow(state?: KnowledgeOpenState): BrowserWindow {
+    if (state) {
+      this.currentKnowledgeState = {
+        ...this.currentKnowledgeState,
+        ...state,
+      }
+    }
+    const entry = this.ensureSingleWindow('knowledge', { show: true })
+    if (entry.window.isMinimized()) {
+      entry.window.restore()
+    }
+    if (process.platform === 'darwin') {
+      app.focus({ steal: true })
+    }
+    entry.window.show()
+    entry.window.focus()
+    this.sendToEntry(entry, 'knowledge:init', this.currentKnowledgeState)
+    return entry.window
+  }
+
+  /**
+   * 打开并聚焦独立审核窗口（720 × 720 单实例，AC-57）：
+   * - 推送 draft:init { draftId }，并启动 2 秒 draft:get 握手超时保护
+   * - 再次调用时替换当前绑定并重置超时计时器
+   */
+  openReviewWindow(draftId: string): BrowserWindow {
+    this.clearReviewHandshakeTimer()
+    this.currentReviewDraftId = draftId
+    this.reviewDraftFetched = false
+
+    const entry = this.ensureSingleWindow('review', { show: true })
+    if (entry.window.isMinimized()) {
+      entry.window.restore()
+    }
+    if (process.platform === 'darwin') {
+      app.focus({ steal: true })
+    }
+    entry.window.show()
+    entry.window.focus()
+    // 8.7：审核窗口聚焦时短促前置到结果面板之上
+    if (this.resultPinned && !entry.window.isDestroyed()) {
+      entry.window.setAlwaysOnTop(true, 'floating')
+      entry.window.setAlwaysOnTop(false)
+    }
+
+    this.sendToEntry(entry, 'draft:init', { draftId })
+    if (entry.loaded) {
+      this.armReviewHandshakeTimer(draftId)
+    }
+    return entry.window
+  }
+
+  /**
+   * 审核窗口调用 draft:get 时调用，完成握手并取消 2 秒超时。
+   */
+  markReviewDraftFetched(draftId: string): void {
+    if (this.currentReviewDraftId === draftId) {
+      this.reviewDraftFetched = true
+      this.clearReviewHandshakeTimer()
+    }
+  }
+
+  /**
+   * 若审核窗口当前正绑定该草稿（如 draft:createRevision 复用草稿），重新推送 draft:init。
+   */
+  rebindReviewIfMatching(draftId: string): void {
+    if (this.currentReviewDraftId !== draftId) return
+    const entry = this.singleWindows.get('review')
+    if (!entry || entry.window.isDestroyed() || !entry.window.isVisible()) return
+    this.reviewDraftFetched = false
+    this.sendToEntry(entry, 'draft:init', { draftId })
+    if (entry.loaded) {
+      this.armReviewHandshakeTimer(draftId)
+    }
+  }
+
+  /**
+   * 向所有订阅了指定知识库事件的已打开表面广播（遵守白名单）。
+   */
+  broadcastKnowledgeEvent<C extends 'knowledge:sinkStatus' | 'knowledge:indexStatus'>(
+    channel: C,
+    payload: IpcSendMap[C],
+  ): void {
+    for (const [surface, entry] of this.singleWindows.entries()) {
+      if (!isSendAllowedForSurface(surface, channel)) continue
+      if (entry.window.isDestroyed()) continue
+      this.sendToEntry(entry, channel, payload)
+    }
+  }
+
+  private armReviewHandshakeTimer(draftId: string): void {
+    this.clearReviewHandshakeTimer()
+    this.reviewHandshakeTimer = setTimeout(() => {
+      this.reviewHandshakeTimer = null
+      if (this.currentReviewDraftId !== draftId || this.reviewDraftFetched) return
+      const entry = this.singleWindows.get('review')
+      if (entry && !entry.window.isDestroyed()) {
+        this.options.logger?.warn('window', {
+          code: 'E_RENDERER_TIMEOUT',
+          message: `审核窗口未在 2 秒内调用 draft:get（draftId=${draftId}），已隐藏窗口并保留草稿`,
+        })
+        entry.window.hide()
+      }
+    }, 2000)
+  }
+
+  private clearReviewHandshakeTimer(): void {
+    if (this.reviewHandshakeTimer) {
+      clearTimeout(this.reviewHandshakeTimer)
+      this.reviewHandshakeTimer = null
+    }
   }
 
   /**
@@ -1073,6 +1195,18 @@ export class WindowManager {
       }
       if (surface === 'settings' && queue.every((m) => m.channel !== 'settings:navigate')) {
         win.webContents.send('settings:navigate', { section: this.currentSettingsSection })
+      }
+      if (surface === 'knowledge' && queue.every((m) => m.channel !== 'knowledge:init')) {
+        win.webContents.send('knowledge:init', this.currentKnowledgeState)
+      }
+      if (surface === 'review') {
+        const queuedInit = queue.some((m) => m.channel === 'draft:init')
+        if (!queuedInit && this.currentReviewDraftId) {
+          win.webContents.send('draft:init', { draftId: this.currentReviewDraftId })
+        }
+        if (this.currentReviewDraftId && !this.reviewDraftFetched) {
+          this.armReviewHandshakeTimer(this.currentReviewDraftId)
+        }
       }
       if (isReload && surface === 'result') {
         this.onResultPanelReloaded?.()

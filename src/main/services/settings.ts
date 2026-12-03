@@ -86,6 +86,17 @@ export class SettingsService {
   }
 
   /**
+   * 仅供主进程内部知识库服务读取知识库配置，避免与 knowledgeStatusProvider 形成循环调用。
+   */
+  getKnowledgeSettings(): PersistedSettings['knowledge'] {
+    return {
+      draftRetentionDays: this.state.knowledge.draftRetentionDays,
+      obsidian: { ...this.state.knowledge.obsidian },
+      sqlite: { ...this.state.knowledge.sqlite },
+    }
+  }
+
+  /**
    * 仅供 settings 窗口调用：返回不含 secrets 与 apiKeyRef 的 AppSettingsView。
    */
   getSettingsView(): AppSettingsView {
