@@ -1,24 +1,70 @@
 # Glossae
 
-Glossae is a desktop reading assistant for macOS and Windows. Select text or capture a region in any application, trigger an action from the floating toolbar, receive a context-grounded streaming answer beside your reading position, and curate reviewed terms into your local glossary and Obsidian vault.
+**A local-first desktop reading assistant for macOS and Windows** — select text or capture a region in any app to get context-grounded streaming explanations, offline local OCR, hybrid web verification, and curated glossary sync to SQLite & Obsidian.
 
-[PROJECT-SPEC.md](PROJECT-SPEC.md) is the single source of truth for product behavior, architecture, and acceptance criteria.
+[简体中文](README.md) | English
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20Windows%20x64-informational.svg)](#status)
+[![Stack](https://img.shields.io/badge/Stack-Electron%20%2B%20React%20%2B%20TypeScript-61dafb.svg)](#architecture)
+
+---
+
+## Highlights
+
+- **System-Wide Selection & Context Pipeline (L0–L4)**: Select text in any browser, PDF reader, or editor to trigger **Explain, Translate, Summarize, Summarize Full Document, or Summarize Link** from a floating toolbar. Context layers (selection, source app/window metadata, surrounding local OCR, readable page extraction, and overlapping long-document chunks) are budget-packed automatically, with one-click **Return to Source**.
+- **Multi-Display Screenshot & Offline Local OCR**: Capture across displays with `CommandOrControl+Shift+G` and run in-memory offline OCR via `@gutenye/ocr-node` (PaddleOCR + ONNX Runtime). Supports both direct vision models and editable OCR text channels with automatic fallback and zero capture image disk writes by default.
+- **Isolated Floating Search Window**: Runs in a dedicated `persist:search` partition with customizable search engines, SSRF-guarded Mozilla Readability content extraction, and one-click "Explain Current Page".
+- **BYOK Multi-Protocol AI & Hybrid Web Verification**: Streams from OpenAI-compatible and Anthropic Messages endpoints with `safeStorage`-encrypted API keys. Supports DuckDuckGo (keyless), SearXNG, Tavily, and Brave hybrid web search with collapsible reference sources.
+- **Workspace Archive & Local Glossary / Obsidian Sync**: Review terms in a dedicated review window before persisting strictly in `JSONL → Obsidian → SQLite FTS5` order. Preserves existing Obsidian user frontmatter and content outside managed blocks, and feeds approved personal terms back into future explanations.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="46%" valign="top">
+      <img src="docs/assets/result-panel.png" alt="Glossae Floating Result Panel" />
+      <p align="center"><sub>Floating Result Panel: context-grounded streaming explanation, evidence quote & follow-up chat</sub></p>
+    </td>
+    <td width="54%" valign="top">
+      <img src="docs/assets/review-window.png" alt="Glossae Term Review Window" />
+      <p align="center"><sub>Review Window: domain & site tags, duplicate merge controls & approval workflow</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/assets/workspace-knowledge.png" alt="Glossae Workspace & Local Glossary" />
+      <p align="center"><sub>Main Workspace & SQLite FTS5 Glossary Browser with #domain / @site filters and manual entry</sub></p>
+    </td>
+  </tr>
+</table>
 
 ## Status
 
-- Specification baseline: 1.4
-- Current milestone: M0–M4 core features (selection pipeline, floating search window, screenshot capture & local OCR, L0–L4 context/page fetch/long-document segmentation/hybrid web search, workspace archive, and local glossary + Obsidian sync) are implemented and covered by automated tests; M5 macOS arm64 packaging & packaged native/OCR binary smoke verification passed; Windows real-device M1-W and M5 acceptance remain pending until a Windows test machine is verified.
-- Platforms: macOS 14+ (Apple Silicon), Windows 10 22H2+ / Windows 11 (x64)
-- License: MIT
+- **Specification Baseline**: [PROJECT-SPEC.md](PROJECT-SPEC.md) (v1.4, single source of truth)
+- **Milestone Progress**: M0–M4 core features are implemented and verified with unit, contract, integration, and real Electron Playwright end-to-end tests (17 test files + 6 E2E suites).
+- **Platform Verification**:
+  - **macOS 14+ (Apple Silicon)**: Local production build, `arm64` packaging, and packaged native module + ONNX OCR smoke verification (`pnpm verify:packaged`) passed.
+  - **Windows 10 22H2+ / Windows 11 (x64)**: Cross-platform implementation and GitHub Actions `build-win` packaging workflow ready; real-device M1-W and M5 sign-off pending.
+- **License**: [MIT](LICENSE)
 
 ## Quick Start
 
-Requirements: Node.js 24+ and pnpm 12.23.0.
+### Requirements
+
+- Node.js `>= 24.0.0`
+- pnpm `12.23.0`
+
+### Run Locally
 
 ```bash
+git clone https://github.com/ShikaC/Glossae.git
+cd Glossae
 pnpm install
 pnpm dev
 ```
+
+After launch, open Settings to add an OpenAI-compatible or Anthropic model profile and API key.
 
 ## Engineering Commands
 
@@ -35,24 +81,42 @@ pnpm verify:packaged # Verify native modules and ONNX OCR inside the packaged ap
 pnpm check:licenses  # Production dependency license allowlist check
 ```
 
-## Platform Permissions & Known Constraints
+## Architecture
 
-- **macOS**: Accessibility permission is required for global selection listening; Screen Recording permission is required for L2 surrounding-context OCR and screenshot capture; Automation (AppleEvents) permission is required for reading source window metadata and returning to the source window.
-- **Windows (Known Constraint)**: Windows code-signing certificates are currently unconfigured, so Microsoft Defender SmartScreen warnings may appear on installation or first launch prior to a signed public release.
-- **Privacy Defaults**: Screenshots are processed in memory without writing capture images to disk by default; local session text archiving is enabled by default and can be disabled or cleared in Settings at any time.
+Glossae follows a **modular monolith with main-process single authority**, enforced via static ESLint import boundaries:
 
-## Development And Acceptance
+```text
+src/
+├── core/        Pure TypeScript domain logic (context budget, segmentation, answer parser, Obsidian merge, review transitions)
+├── contracts/   IPC channels, Zod schemas, error taxonomy, and Facade contracts
+├── main/        Electron main-process services, window manager, native adapters (selection/capture/OCR/secrets/SQLite) & AI providers
+├── preload/     Minimal sandboxed contextBridge preload layer
+└── renderer/    React 19 multi-surface UI (workspace/settings, toolbar, result panel, search window, capture overlay, review, glossary)
+```
 
-- macOS is used for development, unit/integration/E2E tests, packaging verification, and macOS smoke testing; see [macOS verification records](docs/verification/macos/README.md).
-- Windows uses the `glossae-win-x64-<version>-<sha7>` GitHub Actions artifact for real-device acceptance (checkout the same Git SHA for source debugging); see [Windows verification records](docs/verification/windows/README.md).
+## Permissions, Privacy & Known Constraints
 
-## Documents
+- **macOS Permissions**:
+  - **Accessibility**: Required for global selection listening.
+  - **Screen Recording**: Required for L2 surrounding-context OCR and region screenshot capture.
+  - **Automation (AppleEvents)**: Required for reading source app window metadata and returning to the source window.
+- **Privacy Defaults**:
+  - Screenshot images and full OCR text are processed in memory and discarded on session close; local conversation archiving stores text only by default (`saveCaptureImages: false`) with `0o600` file permissions and can be disabled or cleared in Settings.
+  - Model and search API keys are encrypted via OS `safeStorage` and redacted from logs and non-settings renderer views.
+- **Windows Known Constraint**: Windows code-signing certificates are currently unconfigured, so Microsoft Defender SmartScreen warnings may appear on installation or first launch prior to a signed public release.
+
+## Development & Acceptance
+
+- **macOS**: Local development, automated test suites, packaging verification, and macOS smoke testing; see [docs/verification/macos/README.md](docs/verification/macos/README.md).
+- **Windows**: Real-device verification uses GitHub Actions `glossae-win-x64-<version>-<sha7>` artifacts; see [docs/verification/windows/README.md](docs/verification/windows/README.md).
+
+## Documentation
 
 - [Project specification](PROJECT-SPEC.md)
+- [Changelog](CHANGELOG.md)
 - [Contributing guide](CONTRIBUTING.md)
 - [Code of conduct](CODE_OF_CONDUCT.md)
 - [Security policy](SECURITY.md)
-- [Changelog](CHANGELOG.md)
 - [macOS verification records](docs/verification/macos/README.md)
 - [Windows verification records](docs/verification/windows/README.md)
 - [Architecture decision: maintainable modular monolith](docs/decisions/0001-maintainable-architecture.md)
