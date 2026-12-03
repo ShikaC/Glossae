@@ -374,7 +374,14 @@ test('M3 语境采集、页面抓取、长文分片与混合联网搜索真机�
       'Pebrel（pebrel.com）是 Rust 开源语料与项目索引站',
       { timeout: 15000 },
     )
-    await expect(resultPage.getByLabel('联网参考来源')).toContainText('Pebrel — Rust Corpus Hub')
+    // 联网参考来源默认折叠，点击小三角/标题后展开显示来源链接
+    const webSourcesDetails = resultPage.getByLabel('联网参考来源')
+    await expect(webSourcesDetails).not.toHaveAttribute('open', '')
+    await webSourcesDetails.locator('summary').click()
+    await expect(webSourcesDetails).toHaveAttribute('open', '')
+    await expect(
+      webSourcesDetails.getByRole('button', { name: /Pebrel — Rust Corpus Hub/ }),
+    ).toBeVisible()
     expect(webSourcePromptSawPebrel).toBe(true)
 
     // 5. 点击结果面板顶栏“在主窗打开”，验证主窗口会话工作台已自动留档该会话并保留全部轮次

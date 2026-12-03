@@ -493,22 +493,55 @@
 }
 
 .webSourcesBox {
-  padding: 10px 12px;
+  padding: 7px 10px;
   border-radius: var(--radius-sm);
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
-  display: flex;
-  flex-direction: column;
+}
+
+.webSourcesSummary {
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.webSourcesSummary::-webkit-details-marker {
+  display: none;
+}
+
+.webSourcesSummary:hover {
+  color: var(--text-primary);
+}
+
+.webSourcesChevron {
+  display: inline-block;
+  width: 0;
+  height: 0;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  border-left: 6px solid currentColor;
+  transition: transform 140ms ease;
+  flex-shrink: 0;
+}
+
+.webSourcesBox[open] .webSourcesChevron {
+  transform: rotate(90deg);
 }
 
 .webSourcesList {
   list-style: none;
-  margin: 0;
-  padding: 0;
+  margin: 8px 0 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .webSourceLink {

@@ -307,13 +307,18 @@ export function ConversationThreadPane({
                       )}
 
                       {turn.answer.webSources && turn.answer.webSources.length > 0 && (
-                        <div
+                        <details
                           className={styles.webSourcesBox}
                           aria-label={isZh ? '联网参考来源' : 'Web Reference Sources'}
                         >
-                          <div className={styles.sectionLabel}>
-                            {isZh ? '参考来源' : 'Reference Sources'}
-                          </div>
+                          <summary className={styles.webSourcesSummary}>
+                            <span className={styles.webSourcesChevron} aria-hidden="true" />
+                            <span>
+                              {isZh
+                                ? `参考来源（${turn.answer.webSources.length} 条）`
+                                : `Reference Sources (${turn.answer.webSources.length})`}
+                            </span>
+                          </summary>
                           <ul className={styles.webSourcesList}>
                             {turn.answer.webSources.map((src) => (
                               <li key={src.url}>
@@ -333,7 +338,7 @@ export function ConversationThreadPane({
                               </li>
                             ))}
                           </ul>
-                        </div>
+                        </details>
                       )}
 
                       <div className={styles.metaRow}>
