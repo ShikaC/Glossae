@@ -79,20 +79,20 @@ const SURFACE_SPECS: Readonly<Record<WindowSurface, WindowSizeSpec>> = {
     resizable: false,
   },
   result: {
-    width: 560,
-    height: 440,
-    minWidth: 420,
-    minHeight: 320,
+    width: 600,
+    height: 740,
+    minWidth: 440,
+    minHeight: 420,
     frame: false,
     transparent: true,
     alwaysOnTop: false,
     resizable: true,
   },
   search: {
-    width: 720,
-    height: 560,
-    minWidth: 480,
-    minHeight: 360,
+    width: 680,
+    height: 780,
+    minWidth: 540,
+    minHeight: 460,
     frame: false,
     alwaysOnTop: false,
     resizable: true,
@@ -488,10 +488,15 @@ export class WindowManager {
       if (remembered) {
         win.setBounds(remembered, false)
       } else {
-        const [width, height] = win.getSize()
+        const [rawW, rawH] = win.getSize()
+        const safeW = Math.min(rawW ?? 680, Math.max(540, display.workArea.width - 32))
+        const safeH = Math.min(rawH ?? 780, Math.max(460, display.workArea.height - 32))
+        if (safeW !== rawW || safeH !== rawH) {
+          win.setSize(safeW, safeH, false)
+        }
         const placement = computeSearchAndResultPlacement({
           anchorBounds: anchor,
-          searchSize: { width: width ?? 720, height: height ?? 560 },
+          searchSize: { width: safeW, height: safeH },
           workArea: display.workArea,
           resultRect: resultVisible && resultEntry ? resultEntry.window.getBounds() : null,
         })
@@ -952,9 +957,18 @@ export class WindowManager {
     }
 
     const spec = SURFACE_SPECS[surface]
+    const primaryWorkArea = screen.getPrimaryDisplay().workArea
+    const initialWidth =
+      surface === 'result' || surface === 'search'
+        ? Math.min(spec.width, Math.max(spec.minWidth ?? 440, primaryWorkArea.width - 32))
+        : spec.width
+    const initialHeight =
+      surface === 'result' || surface === 'search'
+        ? Math.min(spec.height, Math.max(spec.minHeight ?? 420, primaryWorkArea.height - 32))
+        : spec.height
     const constructorOptions: BrowserWindowConstructorOptions = {
-      width: spec.width,
-      height: spec.height,
+      width: initialWidth,
+      height: initialHeight,
       minWidth: spec.minWidth,
       minHeight: spec.minHeight,
       frame: spec.frame,
