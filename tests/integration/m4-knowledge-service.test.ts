@@ -1,0 +1,687 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { AnswerPayload, ContextSnapshot, ProviderRequest, SinkReport } from '@contracts/types'
+import type { PermissionPort, ProviderPort, SecretPort, WindowPort } from '@core/ports/index'
+import { createAppIpcRouter } from '@main/ipc/handlers'
+import { KnowledgeService } from '@main/services/knowledge'
+import { RequestPipelineService } from '@main/services/requests'
+import { SelectionContextService } from '@main/services/selection'
+import { SettingsService } from '@main/services/settings'
+
+class FakeSecretPort implements SecretPort {
+  isAvailable(): boolean {
+    return true
+  }
+  encrypt(plaintext: string): string {
+    return `enc::${Buffer.from(plaintext, 'utf8').toString('base64')}`
+  }
+  decrypt(ciphertext: string): string {
+    return Buffer.from(ciphertext.slice(5), 'base64').toString('utf8')
+  }
+}
+
+class FakePermissionPort implements PermissionPort {
+  getStatus() {
+    return { accessibility: 'granted' as const, screen: 'granted' as const }
+  }
+  async request() {
+    return this.getStatus()
+  }
+}
+
+class FakeWindowPort implements WindowPort {
+  async activateWindow() {
+    return true
+  }
+  async getActiveWindow() {
+    return null
+  }
+}
+
+const tempDirs: string[] = []
+const servicesToClose: KnowledgeService[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+function createConfiguredSettings(
+  userDataDir: string,
+  options?: {
+    obsidianVaultPath?: string | null
+    obsidianEnabled?: boolean
+    sqliteEnabled?: boolean
+  },
+): SettingsService {
+  const settings = new SettingsService({
+    userDataDir,
+    secretPort: new FakeSecretPort(),
+  })
+  settings.updateSettings({
+    onboardingCompleted: true,
+    profiles: [
+      {
+        id: 'p1',
+        name: 'Mock GPT',
+        protocol: 'openai',
+        baseUrl: 'http://127.0.0.1:9999/v1',
+        model: 'mock-gpt',
+        contextWindow: 16384,
+        maxOutputTokens: 2048,
+        vision: false,
+        temperature: 0.3,
+        jsonMode: true,
+      },
+    ],
+    activeProfileId: 'p1',
+    knowledge: {
+      draftRetentionDays: 7,
+      obsidian: {
+        enabled: options?.obsidianEnabled ?? false,
+        vaultPath: options?.obsidianVaultPath ?? null,
+        folder: 'Glossae',
+        fileNameTemplate: '{{term}}.md',
+      },
+      sqlite: {
+        enabled: options?.sqliteEnabled ?? true,
+      },
+    },
+  })
+  return settings
+}
+
+function makeSampleAnswer(overrides?: Partial<AnswerPayload>): AnswerPayload {
+  return {
+    title: 'muse',
+    kind: 'term',
+    coreMeaning: '论坛语境下的编程大模型代号。',
+    keyPoints: ['支持长上下文'],
+    evidenceSpan: '大家都在讨论 muse 写代码',
+    confidence: 'high',
+    alternatives: ['灵感女神'],
+    domain: 'linux.do',
+    ...overrides,
+  }
+}
+
+afterEach(() => {
+  while (servicesToClose.length > 0) {
+    servicesToClose.pop()?.close()
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir && fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+describe('M4 集成测试：草稿生命周期、多目标持久化、崩溃恢复、Obsidian 保护与 FTS5 检索', () => {
+  it('AC-08 / AC-13 / AC-27 / AC-38 / AC-72: 完整审核入库、重复合并修订、Obsidian 未托管文件保护与 OCR 零落盘', () => {
+    const userDataDir = makeTempDir('glossae-m4-kb-')
+    const vaultDir = makeTempDir('glossae-m4-vault-')
+
+    // 预先放入一份未托管用户笔记 Glossae/muse.md，验证绝不覆盖
+    const managedSubdir = path.join(vaultDir, 'Glossae')
+    fs.mkdirSync(managedSubdir, { recursive: true })
+    const unmanagedNotePath = path.join(managedSubdir, 'muse.md')
+    fs.writeFileSync(unmanagedNotePath, '# 我的手工笔记\n请绝不要覆盖我。\n', 'utf8')
+
+    const settingsService = createConfiguredSettings(userDataDir, {
+      obsidianVaultPath: vaultDir,
+      obsidianEnabled: true,
+      sqliteEnabled: true,
+    })
+
+    const sinkEvents: SinkReport[] = []
+    const kb = new KnowledgeService({
+      userDataDir,
+      settingsService,
+      onSinkStatus: (r) => sinkEvents.push(r),
+    })
+    servicesToClose.push(kb)
+    kb.initializeAndRecover()
+
+    // 回归校验：SettingsService.knowledgeStatusProvider 与 KnowledgeService.getStatus() 无循环调用
+    let wiredKb: KnowledgeService | null = null
+    const wiredSettings = new SettingsService({
+      userDataDir,
+      secretPort: new FakeSecretPort(),
+      knowledgeStatusProvider: () =>
+        wiredKb?.getStatus() ?? {
+          jsonlPath: '',
+          jsonlOk: true,
+          draftStoreOk: true,
+          sinkRetryOk: true,
+          sqliteEnabled: true,
+          sqlitePath: '',
+          indexVersion: 0,
+          entryCount: 0,
+          draftCount: 0,
+          incompleteSinkCount: 0,
+          lastRebuiltAt: null,
+        },
+    })
+    wiredKb = kb
+    expect(wiredSettings.getSettingsView().knowledgeStatus.entryCount).toBe(0)
+
+    // 1. 生成自动草稿（附带 ocrText，验证绝不落盘），此时 JSONL / SQLite / Obsidian 均无新增
+    const draft1 = kb.createAutoDraft({
+      action: 'explain',
+      answer: makeSampleAnswer({ ocrText: 'SENSITIVE_OCR_MUST_NOT_BE_PERSISTED' }),
+      selectionFallbackTerm: 'muse',
+      baseRequestId: 'req-1',
+      sourceRequestId: 'req-1',
+      sourceApp: 'Safari',
+      sourceTitle: 'Linux.do',
+      sourceUrl: 'https://example.com/t/1',
+      capturedAt: '2026-12-01T08:00:00.000Z',
+      model: 'mock-gpt',
+    })
+    expect(draft1.status).toBe('draft')
+    expect(kb.listEntries({ limit: 50, offset: 0 })).toHaveLength(0)
+
+    const draftsDisk = fs.readFileSync(path.join(userDataDir, 'drafts.jsonl'), 'utf8')
+    expect(draftsDisk).not.toContain('SENSITIVE_OCR_MUST_NOT_BE_PERSISTED')
+
+    // 2. 确认入库 → 三个目标全部成功，未托管 muse.md 保持原样，新建 muse (linux.do).md
+    const approve1 = kb.approveDrafts([draft1.id])
+    expect(approve1.invalid).toHaveLength(0)
+    expect(approve1.skipped).toBe(0)
+    expect(approve1.reports).toHaveLength(1)
+    expect(approve1.reports[0]?.results.map((r) => `${r.sink}:${r.status}`)).toEqual([
+      'jsonl:ok',
+      'obsidian:ok',
+      'sqlite:ok',
+    ])
+    expect(fs.readFileSync(unmanagedNotePath, 'utf8')).toBe('# 我的手工笔记\n请绝不要覆盖我。\n')
+
+    const managedNotePath = path.join(managedSubdir, 'muse (linux.do).md')
+    expect(fs.existsSync(managedNotePath)).toBe(true)
+    const managedContent = fs.readFileSync(managedNotePath, 'utf8')
+    expect(managedContent).toContain('glossae_id:')
+    expect(managedContent).toContain('<!-- glossae:begin -->')
+    expect(managedContent).not.toContain('SENSITIVE_OCR_MUST_NOT_BE_PERSISTED')
+
+    // 用户在托管笔记添加自定义 frontmatter 键与托管块外正文
+    const customizedNote = managedContent
+      .replace('---\n', '---\nmy_custom_key: keep-me\n')
+      .concat('\n## 手动补充\n不要丢弃。\n')
+    fs.writeFileSync(managedNotePath, customizedNote, 'utf8')
+
+    // 3. 再次出现同词同域草稿：命中 duplicateOf，默认 merge；改写核心含义后确认写入产生 1 条 revision
+    const draft2 = kb.createAutoDraft({
+      action: 'explain',
+      answer: makeSampleAnswer({
+        evidenceSpan: '第二条证据片段',
+        coreMeaning: '模型返回的另一句解释',
+      }),
+      selectionFallbackTerm: 'muse',
+      baseRequestId: 'req-2',
+      sourceRequestId: 'req-2',
+      sourceApp: 'Chrome',
+      sourceTitle: 'Linux.do #2',
+      sourceUrl: 'https://example.com/t/2',
+      capturedAt: '2026-12-02T09:00:00.000Z',
+      model: 'mock-gpt',
+    })
+    expect(draft2.duplicateOf).toBe(approve1.reports[0]!.entryId)
+    expect(draft2.mergeMode).toBe('merge')
+
+    const edited2 = kb.updateDraft(draft2.id, {
+      coreMeaning: '用户人工修订后的核心含义',
+    })
+    expect(edited2.duplicateOf).toBe(approve1.reports[0]!.entryId)
+
+    const approve2 = kb.approveDrafts([draft2.id])
+    expect(approve2.reports[0]?.results.every((r) => r.status === 'ok')).toBe(true)
+
+    const entry = kb.getEntry(approve1.reports[0]!.entryId)
+    expect(entry.occurrences).toHaveLength(2)
+    expect(entry.revisions).toHaveLength(1)
+    expect(entry.revisions[0]?.newCoreMeaning).toBe('用户人工修订后的核心含义')
+
+    // 验证 Obsidian 合并保留用户自定义键与外部正文并生成 .bak
+    const afterMergeMd = fs.readFileSync(managedNotePath, 'utf8')
+    expect(afterMergeMd).toContain('my_custom_key: keep-me')
+    expect(afterMergeMd).toContain('## 手动补充')
+    expect(afterMergeMd).toContain('用户人工修订后的核心含义')
+    expect(afterMergeMd).toContain('第二条证据片段')
+    expect(fs.existsSync(`${managedNotePath}.bak`)).toBe(true)
+
+    // 4. SQLite FTS5 检索与 glossary.jsonl 全量不含 OCR
+    const found = kb.searchEntries('修订后的核心含义', 'linux.do')
+    expect(found).toHaveLength(1)
+    expect(found[0]?.id).toBe(entry.id)
+    expect(fs.readFileSync(path.join(userDataDir, 'glossary.jsonl'), 'utf8')).not.toContain(
+      'SENSITIVE_OCR_MUST_NOT_BE_PERSISTED',
+    )
+    expect(sinkEvents.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('AC-14 / AC-17 / AC-42 / AC-60 / AC-68: 审核校验、批量确认、停用目标分母与既有词条重新审核', () => {
+    const userDataDir = makeTempDir('glossae-m4-batch-')
+    const settingsService = createConfiguredSettings(userDataDir, {
+      obsidianEnabled: false,
+      sqliteEnabled: false,
+    })
+    const kb = new KnowledgeService({ userDataDir, settingsService })
+    servicesToClose.push(kb)
+    kb.initializeAndRecover()
+
+    const draftIds: string[] = []
+    for (let i = 0; i < 10; i += 1) {
+      const d = kb.createAutoDraft({
+        action: 'explain',
+        answer: makeSampleAnswer({ title: `term-${i}`, domain: 'docs' }),
+        selectionFallbackTerm: `term-${i}`,
+        baseRequestId: `b-${i}`,
+        sourceRequestId: `b-${i}`,
+        sourceApp: 'Chrome',
+        sourceTitle: 'Docs',
+        sourceUrl: null,
+        capturedAt: '2026-12-01T10:00:00.000Z',
+        model: 'mock-gpt',
+      })
+      draftIds.push(d.id)
+    }
+
+    // 把第 0 条改为空术语以触发字段校验错误，验证不阻断其余 9 条
+    kb.updateDraft(draftIds[0]!, { term: '   ' })
+
+    const batchRes = kb.approveDrafts([...draftIds, 'non-existent-id'])
+    expect(batchRes.invalid).toHaveLength(1)
+    expect(batchRes.invalid[0]?.field).toBe('term')
+    expect(batchRes.invalid[0]?.code).toBe('E_REVIEW_INVALID')
+    expect(batchRes.skipped).toBe(1)
+    expect(batchRes.reports).toHaveLength(9)
+    // AC-60：Obsidian 与 SQLite 均停用时，目标集合只含 jsonl
+    expect(batchRes.reports[0]?.results.map((r) => r.sink)).toEqual(['jsonl'])
+
+    // AC-42：从已收录条目创建修订草稿；改为新建但保留同领域应拒绝，修改领域后允许新建独立条目
+    const entry1Id = batchRes.reports[0]!.entryId
+    const { draftId: fromEntryDraftId } = kb.createDraftFromEntry(entry1Id)
+    kb.updateDraft(fromEntryDraftId, { mergeMode: 'create' })
+    const badCreate = kb.approveDrafts([fromEntryDraftId])
+    expect(badCreate.invalid).toHaveLength(1)
+    expect(badCreate.invalid[0]?.field).toBe('domain')
+
+    const afterDomainChange = kb.updateDraft(fromEntryDraftId, { domain: 'another-domain' })
+    expect(afterDomainChange.duplicateOf).toBeNull()
+    expect(afterDomainChange.mergeMode).toBe('create')
+    const okCreate = kb.approveDrafts([fromEntryDraftId])
+    expect(okCreate.reports).toHaveLength(1)
+    expect(kb.listEntries({ limit: 50, offset: 0 })).toHaveLength(10)
+  })
+
+  it('AC-37 / AC-63 / AC-69: JSONL 失败隔离、Obsidian blocked 停止重试、崩溃恢复重放与损坏文件恢复', () => {
+    const userDataDir = makeTempDir('glossae-m4-crash-')
+    const vaultDir = makeTempDir('glossae-m4-crash-vault-')
+    const settingsService = createConfiguredSettings(userDataDir, {
+      obsidianVaultPath: vaultDir,
+      obsidianEnabled: true,
+      sqliteEnabled: true,
+    })
+
+    // 1. 模拟 JSONL 写入失败：不得触碰 Obsidian 与 SQLite，草稿迁移为 failed
+    let failJsonl = true
+    let obsidianCalls = 0
+    let sqliteCalls = 0
+    const kb1 = new KnowledgeService({
+      userDataDir,
+      settingsService,
+      appendGlossaryEntry: (entry) => {
+        if (failJsonl) throw new Error('disk full')
+        fs.appendFileSync(path.join(userDataDir, 'glossary.jsonl'), `${JSON.stringify(entry)}\n`)
+      },
+      writeObsidianEntry: () => {
+        obsidianCalls += 1
+      },
+      upsertSqliteEntry: () => {
+        sqliteCalls += 1
+      },
+    })
+    servicesToClose.push(kb1)
+    kb1.initializeAndRecover()
+
+    const dFail = kb1.createAutoDraft({
+      action: 'explain',
+      answer: makeSampleAnswer({ title: 'isolation-term' }),
+      selectionFallbackTerm: 'isolation-term',
+      baseRequestId: 'iso-1',
+      sourceRequestId: 'iso-1',
+      sourceApp: null,
+      sourceTitle: null,
+      sourceUrl: null,
+      capturedAt: '2026-12-01T10:00:00.000Z',
+      model: 'mock-gpt',
+    })
+
+    const failApprove = kb1.approveDrafts([dFail.id])
+    expect(obsidianCalls).toBe(0)
+    expect(sqliteCalls).toBe(0)
+    expect(kb1.getDraft(dFail.id).status).toBe('failed')
+    expect(failApprove.reports[0]?.results.find((r) => r.sink === 'jsonl')?.retryQueued).toBe(true)
+
+    // 恢复 JSONL 并手动 retrySink：成功后继续写入 Obsidian 与 SQLite，最终草稿迁移为 written
+    failJsonl = false
+    const retried = kb1.retrySink(failApprove.reports[0]!.entryId)
+    expect(retried.results.every((r) => r.status === 'ok')).toBe(true)
+    expect(obsidianCalls).toBe(1)
+    expect(sqliteCalls).toBe(1)
+    expect(kb1.getDraft(dFail.id).status).toBe('written')
+
+    // 2. 模拟 Obsidian 失败 -> partial -> 停止重试(blocked) -> 结束处理(rejected) 保留 JSONL 条目
+    const kb2 = new KnowledgeService({
+      userDataDir,
+      settingsService,
+      writeObsidianEntry: () => {
+        throw new Error('vault locked')
+      },
+    })
+    servicesToClose.push(kb2)
+    kb2.initializeAndRecover()
+
+    const dPartial = kb2.createAutoDraft({
+      action: 'explain',
+      answer: makeSampleAnswer({ title: 'partial-term' }),
+      selectionFallbackTerm: 'partial-term',
+      baseRequestId: 'part-1',
+      sourceRequestId: 'part-1',
+      sourceApp: null,
+      sourceTitle: null,
+      sourceUrl: null,
+      capturedAt: '2026-12-01T10:00:00.000Z',
+      model: 'mock-gpt',
+    })
+    const partialRes = kb2.approveDrafts([dPartial.id])
+    const partialEntryId = partialRes.reports[0]!.entryId
+    expect(kb2.getDraft(dPartial.id).status).toBe('partial')
+
+    // partial 且仍有 failed 目标时，批量 reject 必须保护并跳过
+    const blockedReject = kb2.rejectDraftsBatch([dPartial.id, dFail.id])
+    expect(blockedReject.rejected).toBe(0)
+    expect(blockedReject.skips).toEqual([
+      { draftId: dPartial.id, reason: 'partialProtected' },
+      { draftId: dFail.id, reason: 'notRejectable' },
+    ])
+
+    // 停止重试后 obsidian 变为 blocked，随后允许结束处理并保留 JSONL 条目
+    const stopped = kb2.stopRetry(partialEntryId)
+    expect(stopped.results.find((r) => r.sink === 'obsidian')?.status).toBe('blocked')
+    const finished = kb2.rejectDraft(dPartial.id)
+    expect(finished.status).toBe('rejected')
+    expect(kb2.getEntry(partialEntryId).term).toBe('partial-term')
+
+    // 3. 损坏 sink-retry.json + 中间损坏行 + 尾部半行重启恢复 + draft:purge
+    fs.writeFileSync(path.join(userDataDir, 'sink-retry.json'), '{corrupt json', 'utf8')
+    fs.appendFileSync(
+      path.join(userDataDir, 'glossary.jsonl'),
+      '{corrupt middle line\n{"half":',
+      'utf8',
+    )
+    const kb3 = new KnowledgeService({ userDataDir, settingsService })
+    servicesToClose.push(kb3)
+    const recoveredStatus = kb3.initializeAndRecover()
+    expect(recoveredStatus.jsonlOk).toBe(false)
+    expect(recoveredStatus.sinkRetryOk).toBe(true)
+    expect(fs.readdirSync(userDataDir).some((f) => f.startsWith('sink-retry.corrupt-'))).toBe(true)
+
+    const purgeRes = kb3.purgeDrafts([dFail.id, dPartial.id, 'missing-draft'])
+    expect(purgeRes.purged).toBe(2)
+    expect(purgeRes.skips).toEqual([{ draftId: 'missing-draft', reason: 'notFound' }])
+  })
+
+  it('AC-02 / AC-51 / AC-54 / AC-57 / AC-63: 术语回灌注入提示词、draft:createRevision 复用规则与非审核窗拒绝写通道', async () => {
+    const userDataDir = makeTempDir('glossae-m4-pipeline-')
+    const settingsService = createConfiguredSettings(userDataDir, {
+      obsidianEnabled: false,
+      sqliteEnabled: true,
+    })
+
+    const kb = new KnowledgeService({ userDataDir, settingsService })
+    servicesToClose.push(kb)
+    kb.initializeAndRecover()
+
+    // 预先入库一条术语用于检验 AC-02 回灌注入
+    const seedDraft = kb.createAutoDraft({
+      action: 'explain',
+      answer: makeSampleAnswer({
+        title: 'voxi',
+        coreMeaning: '团队内部语音转写微服务。',
+        domain: 'infra',
+        evidenceSpan: 'voxi 延迟降低',
+      }),
+      selectionFallbackTerm: 'voxi',
+      baseRequestId: 'seed-1',
+      sourceRequestId: 'seed-1',
+      sourceApp: 'Slack',
+      sourceTitle: 'PRIVATE_WINDOW_TITLE',
+      sourceUrl: null,
+      capturedAt: '2026-12-01T08:00:00.000Z',
+      model: 'mock-gpt',
+    })
+    kb.approveDrafts([seedDraft.id])
+
+    // 验证 AC-51：停用 SQLite 时依然能回退 JSONL 检索，重新启用后可重建索引
+    settingsService.updateSettings({
+      knowledge: {
+        draftRetentionDays: 7,
+        obsidian: {
+          enabled: false,
+          vaultPath: null,
+          folder: 'Glossae',
+          fileNameTemplate: '{{term}}.md',
+        },
+        sqlite: { enabled: false },
+      },
+    })
+    expect(kb.searchEntries('语音转写')).toHaveLength(1)
+    settingsService.updateSettings({
+      knowledge: {
+        draftRetentionDays: 7,
+        obsidian: {
+          enabled: false,
+          vaultPath: null,
+          folder: 'Glossae',
+          fileNameTemplate: '{{term}}.md',
+        },
+        sqlite: { enabled: true },
+      },
+    })
+    const rebuiltStatus = kb.rebuildIndex()
+    expect(rebuiltStatus.sqliteEnabled).toBe(true)
+    expect(rebuiltStatus.entryCount).toBe(1)
+
+    // 捕获发送给模型的 Prompt 验证 [用户术语表] 回灌，且不含 PRIVATE_WINDOW_TITLE
+    const capturedPrompts: ProviderRequest[] = []
+    let callCount = 0
+    const providerPort: ProviderPort = {
+      async *stream(req) {
+        capturedPrompts.push(req)
+        callCount += 1
+        const ans: AnswerPayload =
+          callCount === 1
+            ? {
+                title: 'voxi',
+                kind: 'term',
+                coreMeaning: '首轮解释：voxi 服务。',
+                keyPoints: ['低延迟'],
+                evidenceSpan: 'voxi',
+                confidence: 'high',
+                alternatives: [],
+                domain: 'infra',
+              }
+            : {
+                title: 'voxi',
+                kind: 'term',
+                coreMeaning: '追问修正：voxi 是新版语音网关。',
+                keyPoints: ['支持流式识别'],
+                evidenceSpan: 'voxi',
+                confidence: 'high',
+                alternatives: [],
+                domain: 'infra',
+              }
+        yield { type: 'text', text: JSON.stringify(ans) }
+        yield { type: 'done' }
+      },
+      async listModels() {
+        return ['mock-gpt']
+      },
+      async test() {
+        return { ok: true, latencyMs: 5 }
+      },
+    }
+
+    const selectionService = new SelectionContextService({
+      settingsService,
+      onSelectionShow: () => undefined,
+      onContextChanged: () => undefined,
+      onToolbarHide: () => undefined,
+    })
+
+    const createdDraftEvents: Array<{ requestId: string; draftId?: string }> = []
+    let latestRequestId = ''
+    let doneCount = 0
+    let doneResolver: (() => void) | null = null
+
+    const pipeline = new RequestPipelineService({
+      settingsService,
+      selectionService,
+      providerPort,
+      windowPort: new FakeWindowPort(),
+      knowledgeService: kb,
+      callbacks: {
+        openResultPanel: (payload) => {
+          latestRequestId = payload.requestId
+        },
+        closeResultPanel: () => undefined,
+        hideToolbar: () => undefined,
+        sendAiStarted: () => undefined,
+        sendAiDelta: () => undefined,
+        sendAiDone: () => {
+          doneCount += 1
+          doneResolver?.()
+        },
+        sendAiError: () => {
+          doneResolver?.()
+        },
+        sendDraftCreated: (payload) => {
+          createdDraftEvents.push({
+            requestId: payload.requestId,
+            ...('draft' in payload ? { draftId: payload.draft.id } : {}),
+          })
+        },
+        writeClipboardText: () => undefined,
+        openExternalUrl: async () => undefined,
+      },
+    })
+
+    const router = createAppIpcRouter({
+      userDataDir,
+      settingsService,
+      permissionPort: new FakePermissionPort(),
+      providerPort,
+      selectionService,
+      requestPipeline: pipeline,
+      knowledgeService: kb,
+      openSettingsWindow: () => undefined,
+      writeClipboardText: () => undefined,
+      openExternal: async () => undefined,
+      openPath: async () => '',
+      pickDirectory: async () => null,
+    })
+
+    // 模拟选区并执行首轮解释
+    selectionService.handleSelectionDetected({
+      id: 'sel-voxi',
+      text: 'voxi',
+      sourceApp: 'Safari',
+      windowTitle: 'Infra Doc',
+      surface: 'external',
+      capturedAt: new Date().toISOString(),
+    })
+
+    const waitTurn = () =>
+      new Promise<void>((resolve) => {
+        doneResolver = resolve
+      })
+
+    const p1 = waitTurn()
+    const firstReqId = pipeline.runToolbarAction({ actionId: 'explain', selectionId: 'sel-voxi' })
+    pipeline.handleResultReady(firstReqId)
+    await p1
+    expect(doneCount).toBe(1)
+
+    // 验证 AC-02 术语回灌生效且不泄漏 sourceTitle
+    const firstPromptText = capturedPrompts[0]?.messages.map((m) => m.content).join('\n') ?? ''
+    expect(firstPromptText).toContain('[用户术语表]')
+    expect(firstPromptText).toContain('团队内部语音转写微服务')
+    expect(firstPromptText).not.toContain('PRIVATE_WINDOW_TITLE')
+
+    // 首轮自动生成 1 条草稿
+    expect(createdDraftEvents).toHaveLength(1)
+    const autoDraftId = createdDraftEvents[0]!.draftId!
+
+    // 发起追问：追问绝不自动创建草稿，调用 draft:createRevision 复用首轮 draft 并刷新内容
+    const p2 = waitTurn()
+    const followUpId = pipeline.followUp({ baseRequestId: firstReqId, instruction: '更详细说明' })
+    pipeline.handleResultReady(followUpId)
+    await p2
+    expect(latestRequestId).toBe(followUpId)
+    expect(createdDraftEvents).toHaveLength(1)
+
+    const revRes = await router.dispatch(
+      'draft:createRevision',
+      { requestId: followUpId },
+      { senderId: 1, surface: 'result' },
+    )
+    expect(revRes.ok).toBe(true)
+    if (revRes.ok) {
+      expect(revRes.data.draftId).toBe(autoDraftId)
+      const reused = kb.getDraft(autoDraftId)
+      expect(reused.draftKind).toBe('revision')
+      expect(reused.sourceRequestId).toBe(followUpId)
+      expect(reused.review.coreMeaning).toContain('追问修正')
+    }
+
+    // AC-57：非审核窗口调用 draft:update 与 draft:reject 必须被拒绝
+    const forbiddenUpdate = await router.dispatch(
+      'draft:update',
+      { draftId: autoDraftId, patch: { term: 'hacked' } },
+      { senderId: 2, surface: 'settings' },
+    )
+    expect(forbiddenUpdate.ok).toBe(false)
+    if (!forbiddenUpdate.ok) {
+      expect(forbiddenUpdate.error.code).toBe('E_CONTRACT_INVALID')
+    }
+
+    const forbiddenReject = await router.dispatch(
+      'draft:reject',
+      { draftId: autoDraftId },
+      { senderId: 3, surface: 'knowledge' },
+    )
+    expect(forbiddenReject.ok).toBe(false)
+    if (!forbiddenReject.ok) {
+      expect(forbiddenReject.error.code).toBe('E_CONTRACT_INVALID')
+    }
+
+    // 关闭结果面板后调用 draft:createRevision 返回 E_REQUEST_NOT_FOUND
+    pipeline.closeResult(followUpId)
+    const afterCloseRev = await router.dispatch(
+      'draft:createRevision',
+      { requestId: followUpId },
+      { senderId: 1, surface: 'result' },
+    )
+    expect(afterCloseRev.ok).toBe(false)
+    if (!afterCloseRev.ok) {
+      expect(afterCloseRev.error.code).toBe('E_REQUEST_NOT_FOUND')
+    }
+
+    void ({} as ContextSnapshot)
+  })
+})
