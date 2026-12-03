@@ -6,6 +6,7 @@ import { buildSchemaFallbackAnswer, parseModelAnswerJson } from '@core/answer/pa
 import type { ContextSnapshot } from '@core/context/index'
 import {
   computeFloatingWindowPosition,
+  computeRightMiddlePlacement,
   resolveSelectionBoundsFromPoints,
 } from '@core/context/placement'
 import { applyUsageFailure, applyUsageSuccess, formatTokenCount } from '@core/routing/index'
@@ -263,5 +264,27 @@ describe('M1a: 提示词构造与悬浮窗口多边缘定位', () => {
     expect(after2.totalTokens).toBe(1500)
 
     expect(formatTokenCount(12_500)).toBe('12.5K')
+  })
+
+  it('右侧垂直居中定位在单窗与双窗并排场景下均保持工作区内且不重叠', () => {
+    const workArea = { x: 0, y: 25, width: 1440, height: 875 }
+    const resultPos = computeRightMiddlePlacement({
+      windowSize: { width: 600, height: 740 },
+      workArea,
+    })
+    expect(resultPos).toEqual({
+      x: 1440 - 600 - 20,
+      y: Math.round(25 + (875 - 740) / 2),
+    })
+
+    // 搜索窗口在结果面板已显示时自动向左并排错开，互不重叠
+    const searchPos = computeRightMiddlePlacement({
+      windowSize: { width: 680, height: 780 },
+      workArea,
+      siblingRect: { x: resultPos.x, y: resultPos.y, width: 600, height: 740 },
+    })
+    expect(searchPos.x + 680).toBeLessThanOrEqual(resultPos.x)
+    expect(searchPos.x).toBeGreaterThanOrEqual(workArea.x)
+    expect(searchPos.y).toBe(Math.round(25 + (875 - 780) / 2))
   })
 })

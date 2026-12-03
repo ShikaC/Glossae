@@ -154,6 +154,44 @@ export function computeFloatingWindowPosition(params: {
 }
 
 /**
+ * 将窗口定位到当前显示器工作区的右侧垂直居中位置（紧贴右侧留白 margin，并夹紧在工作区内）。
+ * 当另一辅助窗口（如搜索窗与回复窗同时可见）已在场时，自动向左并排错开防重叠。
+ */
+export function computeRightMiddlePlacement(params: {
+  windowSize: WindowSize
+  workArea: Rect
+  margin?: number
+  gap?: number
+  siblingRect?: Rect | null
+}): Point2D {
+  const { windowSize, workArea, margin = 20, gap = 12, siblingRect } = params
+  const maxRight = workArea.x + workArea.width
+  const maxBottom = workArea.y + workArea.height
+
+  const centeredY = workArea.y + (workArea.height - windowSize.height) / 2
+  const clampedY = Math.max(workArea.y, Math.min(centeredY, maxBottom - windowSize.height))
+
+  let desiredX = maxRight - windowSize.width - margin
+  if (siblingRect) {
+    const leftOfSiblingX = siblingRect.x - windowSize.width - gap
+    if (leftOfSiblingX >= workArea.x) {
+      desiredX = leftOfSiblingX
+    } else {
+      // 屏幕较窄时尝试放在邻接窗口右侧，若仍不足则回退到左边缘
+      const rightOfSiblingX = siblingRect.x + siblingRect.width + gap
+      desiredX =
+        rightOfSiblingX + windowSize.width <= maxRight ? rightOfSiblingX : workArea.x + margin
+    }
+  }
+
+  const clampedX = Math.max(workArea.x, Math.min(desiredX, maxRight - windowSize.width))
+  return {
+    x: Math.round(clampedX),
+    y: Math.round(clampedY),
+  }
+}
+
+/**
  * 搜索窗口与结果面板协同定位纯逻辑（AC-28 / PROJECT-SPEC.md 6.2 & 7.4）：
  * - 单独显示搜索窗口时贴近选区或鼠标，超出工作区时自动翻转或回退居中
  * - 与结果面板同时显示时，结果面板贴近选区，搜索窗口置于结果面板外侧且不重叠；

@@ -19,10 +19,7 @@ import type {
   SettingsSection,
   WorkspaceView,
 } from '@contracts/types'
-import {
-  computeFloatingWindowPosition,
-  computeSearchAndResultPlacement,
-} from '@core/context/placement'
+import { computeFloatingWindowPosition, computeRightMiddlePlacement } from '@core/context/placement'
 import type { IpcSenderContext } from '../ipc/router'
 import type { StructuredLogger } from '../services/logger'
 
@@ -417,7 +414,27 @@ export class WindowManager {
     this.hideUnfocusedSettingsOnMac()
     const entry = this.ensureSingleWindow('result', { show: false })
     if (!entry.window.isVisible() || payload.requestKind === 'first') {
-      this.positionNearAnchor(entry.window, anchorBounds, 'bottomRight')
+      const cursor = screen.getCursorScreenPoint()
+      const refPoint = anchorBounds
+        ? { x: Math.round(anchorBounds.x), y: Math.round(anchorBounds.y) }
+        : cursor
+      const display = screen.getDisplayNearestPoint(refPoint)
+      const [rawW, rawH] = entry.window.getSize()
+      const safeW = Math.min(rawW ?? 600, Math.max(440, display.workArea.width - 32))
+      const safeH = Math.min(rawH ?? 740, Math.max(420, display.workArea.height - 32))
+      if (safeW !== rawW || safeH !== rawH) {
+        entry.window.setSize(safeW, safeH, false)
+      }
+      const searchEntry = this.singleWindows.get('search')
+      const searchVisible = Boolean(
+        searchEntry && !searchEntry.window.isDestroyed() && searchEntry.window.isVisible(),
+      )
+      const pos = computeRightMiddlePlacement({
+        windowSize: { width: safeW, height: safeH },
+        workArea: display.workArea,
+        siblingRect: searchVisible && searchEntry ? searchEntry.window.getBounds() : null,
+      })
+      entry.window.setPosition(pos.x, pos.y, false)
     }
     this.applyResultPinnedState(entry.window)
     this.sendToEntry(entry, 'result:open', payload)
@@ -494,16 +511,12 @@ export class WindowManager {
         if (safeW !== rawW || safeH !== rawH) {
           win.setSize(safeW, safeH, false)
         }
-        const placement = computeSearchAndResultPlacement({
-          anchorBounds: anchor,
-          searchSize: { width: safeW, height: safeH },
+        const pos = computeRightMiddlePlacement({
+          windowSize: { width: safeW, height: safeH },
           workArea: display.workArea,
-          resultRect: resultVisible && resultEntry ? resultEntry.window.getBounds() : null,
+          siblingRect: resultVisible && resultEntry ? resultEntry.window.getBounds() : null,
         })
-        win.setPosition(placement.searchPos.x, placement.searchPos.y, false)
-        if (resultVisible && resultEntry && placement.resultPos) {
-          resultEntry.window.setPosition(placement.resultPos.x, placement.resultPos.y, false)
-        }
+        win.setPosition(pos.x, pos.y, false)
       }
     }
 
