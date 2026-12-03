@@ -16,12 +16,14 @@ import {
 } from '../core/search/index'
 import {
   CURRENT_CONFIG_VERSION,
+  DEFAULT_ARCHIVE_SETTINGS,
   DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
   DEFAULT_WEB_SEARCH_SETTINGS,
   isValidObsidianFileNameTemplate,
   isValidObsidianRelativeFolder,
   type AppSettings,
   type AppSettingsView,
+  type ArchiveSettings,
   type KnowledgeStatus,
   type PermissionStatus,
   type PersistedSettings,
@@ -200,6 +202,11 @@ export const knowledgeSettingsSchema = z.object({
   }),
 })
 
+export const archiveSettingsSchema: z.ZodType<ArchiveSettings> = z.object({
+  enabled: z.boolean().default(DEFAULT_ARCHIVE_SETTINGS.enabled),
+  saveCaptureImages: z.boolean().default(DEFAULT_ARCHIVE_SETTINGS.saveCaptureImages),
+})
+
 export const shortcutSettingsSchema = z.object({
   triggerToolbar: z.string().trim().min(1),
   capture: z.string().trim().min(1),
@@ -318,6 +325,7 @@ export const appSettingsSchema: z.ZodType<AppSettings> = z.object({
   activeProfileId: z.string().trim().min(1).nullable(),
   context: contextSettingsSchema,
   knowledge: knowledgeSettingsSchema,
+  archive: archiveSettingsSchema.default({ ...DEFAULT_ARCHIVE_SETTINGS }),
   shortcuts: shortcutSettingsSchema,
   search: searchSettingsSchema,
   excludedApps: z.array(z.string().trim().min(1)),
@@ -336,6 +344,7 @@ export const persistedSettingsSchema: z.ZodType<PersistedSettings> = z.object({
   activeProfileId: z.string().trim().min(1).nullable(),
   context: contextSettingsSchema,
   knowledge: knowledgeSettingsSchema,
+  archive: archiveSettingsSchema.default({ ...DEFAULT_ARCHIVE_SETTINGS }),
   shortcuts: shortcutSettingsSchema,
   search: searchSettingsSchema,
   excludedApps: z.array(z.string().trim().min(1)),
@@ -355,6 +364,7 @@ export const appSettingsViewSchema: z.ZodType<AppSettingsView> = z.object({
   activeProfileId: z.string().trim().min(1).nullable(),
   context: contextSettingsSchema,
   knowledge: knowledgeSettingsSchema,
+  archive: archiveSettingsSchema.default({ ...DEFAULT_ARCHIVE_SETTINGS }),
   shortcuts: shortcutSettingsSchema,
   search: searchSettingsViewSchema,
   excludedApps: z.array(z.string().trim().min(1)),
@@ -400,6 +410,7 @@ export const settingsPatchSchema: z.ZodType<SettingsPatch> = z
     activeProfileId: z.string().trim().min(1).nullable().optional(),
     context: contextSettingsSchema.optional(),
     knowledge: knowledgeSettingsSchema.optional(),
+    archive: archiveSettingsSchema.optional(),
     shortcuts: shortcutSettingsSchema.optional(),
     search: searchSettingsInputSchema.optional(),
     excludedApps: z.array(z.string().trim().min(1)).optional(),
@@ -443,6 +454,7 @@ export function createDefaultPersistedSettings(): PersistedSettings {
         enabled: true,
       },
     },
+    archive: { ...DEFAULT_ARCHIVE_SETTINGS },
     shortcuts: {
       triggerToolbar: DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
       capture: 'CommandOrControl+Shift+G',

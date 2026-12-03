@@ -83,6 +83,14 @@ export const INVOKE_CHANNELS = [
   'system:openPath',
   'shell:openExternal',
   'app:getRuntimeConfig',
+  'conversations:list',
+  'conversations:get',
+  'conversations:create',
+  'conversations:delete',
+  'conversations:clear',
+  'conversations:sendMessage',
+  'conversations:cancelMessage',
+  'workspace:open',
 ] as const
 
 export type InvokeChannel = (typeof INVOKE_CHANNELS)[number]
@@ -112,6 +120,12 @@ export const SEND_CHANNELS = [
   'knowledge:sinkStatus',
   'knowledge:indexStatus',
   'app:runtimeConfigChanged',
+  'conversations:changed',
+  'workspace:navigate',
+  'workspace:aiStarted',
+  'workspace:aiDelta',
+  'workspace:aiDone',
+  'workspace:aiError',
 ] as const
 
 export type SendChannel = (typeof SEND_CHANNELS)[number]
@@ -160,6 +174,7 @@ export const SURFACE_ALLOWED_INVOKES: Readonly<Record<WindowSurface, readonly In
     'knowledge:getSinkStatus',
     'ai:cancel',
     'settings:open',
+    'workspace:open',
     'shell:openExternal',
     'clipboard:writeText',
   ],
@@ -175,6 +190,7 @@ export const SURFACE_ALLOWED_INVOKES: Readonly<Record<WindowSurface, readonly In
     'search:setPinned',
     'knowledge:open',
     'settings:open',
+    'workspace:open',
     'clipboard:writeText',
   ],
   settings: [
@@ -194,6 +210,14 @@ export const SURFACE_ALLOWED_INVOKES: Readonly<Record<WindowSurface, readonly In
     'system:openPath',
     'shell:openExternal',
     'clipboard:writeText',
+    'conversations:list',
+    'conversations:get',
+    'conversations:create',
+    'conversations:delete',
+    'conversations:clear',
+    'conversations:sendMessage',
+    'conversations:cancelMessage',
+    'workspace:open',
   ],
   knowledge: [
     'app:getRuntimeConfig',
@@ -253,7 +277,15 @@ export const SURFACE_ALLOWED_SENDS: Readonly<Record<WindowSurface, readonly Send
     'knowledge:sinkStatus',
   ],
   search: ['app:runtimeConfigChanged', 'search:state', 'search:extracted'],
-  settings: ['settings:navigate'],
+  settings: [
+    'settings:navigate',
+    'conversations:changed',
+    'workspace:navigate',
+    'workspace:aiStarted',
+    'workspace:aiDelta',
+    'workspace:aiDone',
+    'workspace:aiError',
+  ],
   knowledge: [
     'app:runtimeConfigChanged',
     'knowledge:init',

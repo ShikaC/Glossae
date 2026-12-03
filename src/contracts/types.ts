@@ -44,6 +44,13 @@ export type {
   ResultPreparationState,
   SelectionSnapshot,
 } from '../core/context/index'
+export type {
+  ArchivedConversationOrigin,
+  ArchivedConversationRecord,
+  ArchivedConversationSummary,
+  ArchivedConversationTurn,
+  WorkspaceView,
+} from '../core/conversations/index'
 export type { AppError, ErrorCode } from '../core/errors'
 export type { GlossaryEntry, Occurrence, Revision } from '../core/glossary/index'
 export type {
@@ -87,6 +94,7 @@ export type {
   ApiKeyWrite,
   AppSettings,
   AppSettingsView,
+  ArchiveSettings,
   ContextSettings,
   KnowledgeOpenState,
   KnowledgeSettings,

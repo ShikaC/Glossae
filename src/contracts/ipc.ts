@@ -8,6 +8,9 @@ import type {
   AiStartedPayload,
   AppError,
   AppSettingsView,
+  ArchivedConversationRecord,
+  ArchivedConversationSummary,
+  ArchivedConversationTurn,
   CaptureCompletion,
   CaptureSelection,
   CaptureSession,
@@ -33,6 +36,7 @@ import type {
   SettingsPatch,
   SettingsSection,
   SinkReport,
+  WorkspaceView,
 } from './types'
 import type { InvokeChannel, SendChannel } from './channels'
 import { appErrorSchema } from './errors'
@@ -539,6 +543,30 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
   'system:openPath': z.object({ kind: z.enum(['userData', 'logs', 'glossary']) }).strict(),
   'shell:openExternal': z.object({ url: httpOrHttpsUrlSchema }).strict(),
   'app:getRuntimeConfig': voidPayloadSchema,
+  'conversations:list': voidPayloadSchema,
+  'conversations:get': z.object({ conversationId: nonEmptyString }).strict(),
+  'conversations:create': z
+    .object({ title: z.string().trim().max(80).optional() })
+    .strict()
+    .optional(),
+  'conversations:delete': z.object({ conversationId: nonEmptyString }).strict(),
+  'conversations:clear': voidPayloadSchema,
+  'conversations:sendMessage': z
+    .object({
+      conversationId: nonEmptyString,
+      instruction: nonEmptyString,
+      enableWebSearch: z.boolean().optional(),
+    })
+    .strict(),
+  'conversations:cancelMessage': z.object({ requestId: nonEmptyString }).strict(),
+  'workspace:open': z
+    .object({
+      view: z.enum(['conversations', 'knowledge', 'review', 'settings']).optional(),
+      conversationId: nonEmptyString.optional(),
+      section: settingsSectionSchema.optional(),
+    })
+    .strict()
+    .optional(),
 }
 
 /**
@@ -584,6 +612,81 @@ export const IPC_SEND_PAYLOAD_SCHEMAS: Readonly<Record<SendChannel, z.ZodTypeAny
   'knowledge:sinkStatus': sinkReportSchema,
   'knowledge:indexStatus': knowledgeStatusSchema,
   'app:runtimeConfigChanged': runtimeConfigViewSchema,
+  'conversations:changed': z.array(
+    z.object({
+      id: nonEmptyString,
+      title: z.string(),
+      origin: z.enum(['selection', 'capture', 'link', 'page', 'chat']),
+      sourceApp: z.string().optional(),
+      windowTitle: z.string().optional(),
+      pageUrl: z.string().optional(),
+      turnCount: z.number().int().nonnegative(),
+      hasCaptureImage: z.boolean(),
+      createdAt: z.string(),
+      updatedAt: z.string(),
+    }),
+  ),
+  'workspace:navigate': z
+    .object({
+      view: z.enum(['conversations', 'knowledge', 'review', 'settings']),
+      conversationId: nonEmptyString.optional(),
+      section: settingsSectionSchema.optional(),
+    })
+    .strict(),
+  'workspace:aiStarted': z
+    .object({
+      conversationId: nonEmptyString,
+      requestId: nonEmptyString,
+    })
+    .strict(),
+  'workspace:aiDelta': z
+    .object({
+      conversationId: nonEmptyString,
+      requestId: nonEmptyString,
+      type: z.enum(['text', 'reasoning']),
+      text: z.string(),
+    })
+    .strict(),
+  'workspace:aiDone': z
+    .object({
+      conversationId: nonEmptyString,
+      requestId: nonEmptyString,
+      turn: z.object({
+        requestId: nonEmptyString,
+        requestKind: z.enum(['first', 'followUp']),
+        actionId: modelActionIdSchema,
+        promptText: z.string(),
+        answer: answerPayloadSchema.optional(),
+        error: appErrorSchema.optional(),
+        enableWebSearch: z.boolean().optional(),
+        createdAt: z.string(),
+      }),
+      conversation: z.object({
+        id: nonEmptyString,
+        title: z.string(),
+        origin: z.enum(['selection', 'capture', 'link', 'page', 'chat']),
+        sourceApp: z.string().optional(),
+        windowTitle: z.string().optional(),
+        pageUrl: z.string().optional(),
+        turnCount: z.number().int().nonnegative(),
+        hasCaptureImage: z.boolean(),
+        createdAt: z.string(),
+        updatedAt: z.string(),
+        selectionText: z.string().optional(),
+        ocrText: z.string().optional(),
+        captureImageAsset: z.string().optional(),
+        captureImageDataUrl: z.string().optional(),
+        turns: z.array(z.any()),
+      }),
+    })
+    .strict(),
+  'workspace:aiError': z
+    .object({
+      conversationId: nonEmptyString,
+      requestId: nonEmptyString,
+      error: appErrorSchema,
+    })
+    .strict(),
 }
 
 /**
@@ -687,6 +790,26 @@ export interface IpcInvokeMap {
   'system:openPath': { req: { kind: 'userData' | 'logs' | 'glossary' }; res: null }
   'shell:openExternal': { req: { url: string }; res: null }
   'app:getRuntimeConfig': { req: undefined; res: RuntimeConfigView }
+  'conversations:list': { req: undefined; res: ArchivedConversationSummary[] }
+  'conversations:get': {
+    req: { conversationId: string }
+    res: { conversation: ArchivedConversationRecord | null }
+  }
+  'conversations:create': {
+    req: { title?: string } | undefined
+    res: { conversation: ArchivedConversationRecord }
+  }
+  'conversations:delete': { req: { conversationId: string }; res: null }
+  'conversations:clear': { req: undefined; res: null }
+  'conversations:sendMessage': {
+    req: { conversationId: string; instruction: string; enableWebSearch?: boolean }
+    res: { conversationId: string; requestId: string }
+  }
+  'conversations:cancelMessage': { req: { requestId: string }; res: null }
+  'workspace:open': {
+    req: { view?: WorkspaceView; conversationId?: string; section?: SettingsSection } | undefined
+    res: null
+  }
 }
 
 /**
@@ -721,6 +844,30 @@ export interface IpcSendMap {
   'knowledge:sinkStatus': SinkReport
   'knowledge:indexStatus': KnowledgeStatus
   'app:runtimeConfigChanged': RuntimeConfigView
+  'conversations:changed': ArchivedConversationSummary[]
+  'workspace:navigate': {
+    view: WorkspaceView
+    conversationId?: string
+    section?: SettingsSection
+  }
+  'workspace:aiStarted': { conversationId: string; requestId: string }
+  'workspace:aiDelta': {
+    conversationId: string
+    requestId: string
+    type: 'text' | 'reasoning'
+    text: string
+  }
+  'workspace:aiDone': {
+    conversationId: string
+    requestId: string
+    turn: ArchivedConversationTurn
+    conversation: ArchivedConversationRecord
+  }
+  'workspace:aiError': {
+    conversationId: string
+    requestId: string
+    error: AppError
+  }
 }
 
 /**

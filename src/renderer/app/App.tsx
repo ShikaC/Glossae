@@ -2,9 +2,9 @@ import { WINDOW_SURFACES, type WindowSurface } from '@contracts/channels'
 import { CaptureSurface } from '@renderer/surfaces/capture/CaptureSurface'
 import { ResultSurface } from '@renderer/surfaces/result/ResultSurface'
 import { SearchSurface } from '@renderer/surfaces/search/SearchSurface'
-import { SettingsSurface } from '@renderer/surfaces/settings/SettingsSurface'
 import { RuntimeSkeletonSurface } from '@renderer/surfaces/skeleton/RuntimeSkeletonSurface'
 import { ToolbarSurface } from '@renderer/surfaces/toolbar/ToolbarSurface'
+import { WorkspaceSurface } from '@renderer/surfaces/workspace/WorkspaceSurface'
 
 function resolveSurfaceFromQuery(): WindowSurface {
   const params = new URLSearchParams(window.location.search)
@@ -18,7 +18,7 @@ function resolveSurfaceFromQuery(): WindowSurface {
 export function App() {
   const surface = resolveSurfaceFromQuery()
   if (surface === 'settings') {
-    return <SettingsSurface />
+    return <WorkspaceSurface />
   }
   if (surface === 'toolbar') {
     return <ToolbarSurface />

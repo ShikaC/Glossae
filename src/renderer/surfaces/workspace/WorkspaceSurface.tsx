@@ -1,0 +1,493 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import type {
+  AppError,
+  AppSettingsView,
+  ArchivedConversationOrigin,
+  ArchivedConversationRecord,
+  ArchivedConversationSummary,
+  SettingsSection,
+  WorkspaceView,
+} from '@contracts/types'
+import { getMessages } from '@renderer/i18n/index'
+import { SettingsSurface } from '@renderer/surfaces/settings/SettingsSurface'
+import { ConversationThreadPane, type WorkspaceStreamingState } from './ConversationThreadPane'
+import { KnowledgeWorkspacePane } from './KnowledgeWorkspacePane'
+import styles from './WorkspaceSurface.module.css'
+
+/**
+ * Glossae 主应用窗口（LLM 会话工作台 + 知识库入口 + 统一设置）：
+ * - 左侧固定导航栏：顶部“+ 新建会话 / 知识库 / 待审核词条”，中部为实时同步的历史会话留档列表，底部固定“设置”入口
+ * - 右侧主区域：展示所选历史会话详情并支持继续追问/联网查证，或切换至知识库 / 完整设置面板
+ * - 首次启动未完成引导或未配置模型时默认落到设置视图，确保新用户引导与自动化测试流畅衔接
+ */
+
+function applyDocumentTheme(theme: AppSettingsView['theme']): void {
+  const prefersDark =
+    typeof window !== 'undefined' &&
+    window.matchMedia &&
+    window.matchMedia('(prefers-color-scheme: dark)').matches
+  document.documentElement.dataset.theme =
+    theme === 'system' ? (prefersDark ? 'dark' : 'light') : theme
+}
+
+function formatRelativeTime(iso: string, isZh: boolean): string {
+  const ms = Date.now() - Date.parse(iso)
+  if (!Number.isFinite(ms) || ms < 60_000) return isZh ? '刚刚' : 'now'
+  const mins = Math.floor(ms / 60_000)
+  if (mins < 60) return `${mins}m`
+  const hours = Math.floor(mins / 60)
+  if (hours < 24) return `${hours}h`
+  const days = Math.floor(hours / 24)
+  return `${days}d`
+}
+
+function isSameLocalDay(iso: string): boolean {
+  const date = new Date(iso)
+  const now = new Date()
+  return (
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate()
+  )
+}
+
+function shortOriginTag(origin: ArchivedConversationOrigin, isZh: boolean): string {
+  switch (origin) {
+    case 'capture':
+      return isZh ? '截图' : 'IMG'
+    case 'link':
+      return isZh ? '链接' : 'URL'
+    case 'page':
+      return isZh ? '页面' : 'WEB'
+    case 'chat':
+      return isZh ? '对话' : 'CHAT'
+    case 'selection':
+    default:
+      return isZh ? '划词' : 'TXT'
+  }
+}
+
+export function WorkspaceSurface() {
+  const [settings, setSettings] = useState<AppSettingsView | null>(null)
+  const [view, setView] = useState<WorkspaceView>('settings')
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('general')
+  const [summaries, setSummaries] = useState<ArchivedConversationSummary[]>([])
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [activeConversation, setActiveConversation] = useState<ArchivedConversationRecord | null>(
+    null,
+  )
+  const [filterText, setFilterText] = useState('')
+  const [streamingState, setStreamingState] = useState<WorkspaceStreamingState | null>(null)
+
+  const { locale } = useMemo(
+    () => getMessages(settings?.language ?? 'system'),
+    [settings?.language],
+  )
+  const isZh = locale === 'zh-CN'
+
+  const loadConversationDetail = useCallback(async (conversationId: string) => {
+    try {
+      const res = await window.glossae.invoke('conversations:get', { conversationId })
+      setActiveConversation(res.conversation)
+    } catch {
+      setActiveConversation(null)
+    }
+  }, [])
+
+  useEffect(() => {
+    let alive = true
+
+    async function init() {
+      try {
+        const [viewData, convList] = await Promise.all([
+          window.glossae.invoke('settings:get'),
+          window.glossae.invoke('conversations:list'),
+        ])
+        if (!alive) return
+        setSettings(viewData)
+        applyDocumentTheme(viewData.theme)
+        setSummaries(convList)
+
+        const needsSetup = !viewData.onboardingCompleted || !viewData.activeProfileId
+        setView(needsSetup ? 'settings' : 'conversations')
+        if (!needsSetup && convList.length > 0 && convList[0]) {
+          setSelectedId(convList[0].id)
+          void loadConversationDetail(convList[0].id)
+        }
+      } catch {
+        // 初始化失败时保持设置页可见以展示错误提示
+      }
+    }
+    void init()
+
+    const unsubNavSettings = window.glossae.on('settings:navigate', ({ section }) => {
+      setSettingsSection(section)
+      setView('settings')
+    })
+
+    const unsubNavWorkspace = window.glossae.on('workspace:navigate', (payload) => {
+      setView(payload.view)
+      if (payload.section) {
+        setSettingsSection(payload.section)
+      }
+      if (payload.conversationId) {
+        setSelectedId(payload.conversationId)
+        void loadConversationDetail(payload.conversationId)
+      }
+    })
+
+    const unsubConversations = window.glossae.on('conversations:changed', (nextSummaries) => {
+      setSummaries(nextSummaries)
+      setSelectedId((prevSelected) => {
+        if (prevSelected && nextSummaries.some((item) => item.id === prevSelected)) {
+          void loadConversationDetail(prevSelected)
+          return prevSelected
+        }
+        return prevSelected
+      })
+    })
+
+    const unsubWsDelta = window.glossae.on('workspace:aiDelta', (payload) => {
+      setStreamingState((prev) => {
+        if (!prev || prev.requestId !== payload.requestId) return prev
+        if (payload.type === 'text') {
+          return { ...prev, rawTextBuffer: prev.rawTextBuffer + payload.text }
+        }
+        return { ...prev, reasoningBuffer: prev.reasoningBuffer + payload.text }
+      })
+    })
+
+    const unsubWsDone = window.glossae.on('workspace:aiDone', (payload) => {
+      setStreamingState((prev) => (prev?.requestId === payload.requestId ? null : prev))
+      setActiveConversation((prev) =>
+        prev?.id === payload.conversationId || !prev ? payload.conversation : prev,
+      )
+    })
+
+    const unsubWsError = window.glossae.on('workspace:aiError', (payload) => {
+      setStreamingState((prev) =>
+        prev && prev.requestId === payload.requestId ? { ...prev, error: payload.error } : prev,
+      )
+    })
+
+    return () => {
+      alive = false
+      unsubNavSettings()
+      unsubNavWorkspace()
+      unsubConversations()
+      unsubWsDelta()
+      unsubWsError()
+      unsubWsDone()
+    }
+  }, [loadConversationDetail])
+
+  useEffect(() => {
+    document.documentElement.lang = locale
+    if (settings) {
+      applyDocumentTheme(settings.theme)
+    }
+  }, [locale, settings])
+
+  const filteredSummaries = useMemo(() => {
+    const q = filterText.trim().toLowerCase()
+    if (!q) return summaries
+    return summaries.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) ||
+        (item.sourceApp?.toLowerCase().includes(q) ?? false),
+    )
+  }, [summaries, filterText])
+
+  const groupedSummaries = useMemo(() => {
+    const today: ArchivedConversationSummary[] = []
+    const earlier: ArchivedConversationSummary[] = []
+    for (const item of filteredSummaries) {
+      if (isSameLocalDay(item.updatedAt)) today.push(item)
+      else earlier.push(item)
+    }
+    return { today, earlier }
+  }, [filteredSummaries])
+
+  async function handleNewConversation(): Promise<void> {
+    try {
+      const { conversation } = await window.glossae.invoke('conversations:create', {
+        title: isZh ? '新会话' : 'New Conversation',
+      })
+      setSelectedId(conversation.id)
+      setActiveConversation(conversation)
+      setStreamingState(null)
+      setView('conversations')
+    } catch {
+      setView('conversations')
+    }
+  }
+
+  function handleSelectConversation(conversationId: string): void {
+    setSelectedId(conversationId)
+    setView('conversations')
+    void loadConversationDetail(conversationId)
+  }
+
+  async function handleDeleteConversation(conversationId: string): Promise<void> {
+    await window.glossae.invoke('conversations:delete', { conversationId })
+    if (selectedId === conversationId) {
+      const next = summaries.find((s) => s.id !== conversationId) ?? null
+      setSelectedId(next?.id ?? null)
+      if (next) {
+        void loadConversationDetail(next.id)
+      } else {
+        setActiveConversation(null)
+      }
+    }
+  }
+
+  async function handleSendMessage(params: {
+    conversationId?: string
+    instruction: string
+    enableWebSearch: boolean
+  }): Promise<void> {
+    let targetId = params.conversationId
+    if (!targetId) {
+      const { conversation } = await window.glossae.invoke('conversations:create', {
+        title: params.instruction.slice(0, 40),
+      })
+      targetId = conversation.id
+      setSelectedId(conversation.id)
+      setActiveConversation(conversation)
+    }
+
+    try {
+      const res = await window.glossae.invoke('conversations:sendMessage', {
+        conversationId: targetId,
+        instruction: params.instruction,
+        enableWebSearch: params.enableWebSearch,
+      })
+      setStreamingState({
+        conversationId: res.conversationId,
+        requestId: res.requestId,
+        promptText: params.instruction,
+        rawTextBuffer: '',
+        reasoningBuffer: '',
+        error: null,
+      })
+    } catch (err) {
+      const appErr = err as AppError
+      setStreamingState({
+        conversationId: targetId,
+        requestId: `err-${Date.now()}`,
+        promptText: params.instruction,
+        rawTextBuffer: '',
+        reasoningBuffer: '',
+        error: appErr,
+      })
+    }
+  }
+
+  function handleCancelStreaming(requestId: string): void {
+    void window.glossae.invoke('conversations:cancelMessage', { requestId })
+    setStreamingState(null)
+  }
+
+  const renderConversationRow = (item: ArchivedConversationSummary) => {
+    const isActive = view === 'conversations' && selectedId === item.id
+    return (
+      <div
+        key={item.id}
+        role="button"
+        tabIndex={0}
+        className={`${styles.convRow} ${isActive ? styles.convRowActive : ''}`}
+        onClick={() => handleSelectConversation(item.id)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            handleSelectConversation(item.id)
+          }
+        }}
+      >
+        <div className={styles.convMain}>
+          <span className={styles.convTitle}>{item.title}</span>
+          <span className={styles.convMeta}>
+            <span className={styles.convOriginTag}>{shortOriginTag(item.origin, isZh)}</span>
+            {item.sourceApp && <span>{item.sourceApp}</span>}
+          </span>
+        </div>
+        <span className={styles.convTime}>{formatRelativeTime(item.updatedAt, isZh)}</span>
+        <button
+          type="button"
+          className={styles.convDeleteBtn}
+          aria-label={isZh ? `删除会话 ${item.title}` : `Delete ${item.title}`}
+          onClick={(e) => {
+            e.stopPropagation()
+            void handleDeleteConversation(item.id)
+          }}
+        >
+          ×
+        </button>
+      </div>
+    )
+  }
+
+  return (
+    <div className={styles.workspace}>
+      <aside className={styles.sidebar} aria-label={isZh ? '主工作台侧边栏' : 'Workspace Sidebar'}>
+        <div className={styles.topActions}>
+          <button
+            type="button"
+            className={`${styles.primaryNavBtn} ${styles.newChatBtn}`}
+            onClick={() => void handleNewConversation()}
+          >
+            <span className={styles.navBtnLeft}>
+              <span className={styles.navIcon} aria-hidden="true">
+                +
+              </span>
+              <span>{isZh ? '新建会话' : 'New Conversation'}</span>
+            </span>
+          </button>
+
+          <a
+            href="#knowledge"
+            className={`${styles.primaryNavBtn} ${view === 'knowledge' ? styles.primaryNavBtnActive : ''}`}
+            onClick={(e) => {
+              e.preventDefault()
+              setView('knowledge')
+            }}
+          >
+            <span className={styles.navBtnLeft}>
+              <span className={styles.navIcon} aria-hidden="true">
+                📚
+              </span>
+              <span>{isZh ? '知识库' : 'Knowledge Base'}</span>
+            </span>
+            <span className={styles.countPill}>{settings?.knowledgeStatus.entryCount ?? 0}</span>
+          </a>
+
+          <a
+            href="#review"
+            className={`${styles.primaryNavBtn} ${view === 'review' ? styles.primaryNavBtnActive : ''}`}
+            onClick={(e) => {
+              e.preventDefault()
+              setView('review')
+            }}
+          >
+            <span className={styles.navBtnLeft}>
+              <span className={styles.navIcon} aria-hidden="true">
+                ✓
+              </span>
+              <span>{isZh ? '待审核词条' : 'Review Queue'}</span>
+            </span>
+            <span className={styles.countPill}>{settings?.knowledgeStatus.draftCount ?? 0}</span>
+          </a>
+        </div>
+
+        <div className={styles.sidebarDivider} />
+
+        <div className={styles.listHeader}>
+          <span>{isZh ? '历史会话' : 'Conversations'}</span>
+          <span>{summaries.length}</span>
+        </div>
+
+        {summaries.length > 4 && (
+          <input
+            type="search"
+            className={styles.searchInput}
+            aria-label={isZh ? '筛选历史会话' : 'Filter conversations'}
+            placeholder={isZh ? '搜索会话标题或来源…' : 'Search conversations…'}
+            value={filterText}
+            onChange={(e) => setFilterText(e.target.value)}
+          />
+        )}
+
+        <div
+          className={styles.conversationList}
+          aria-label={isZh ? '历史会话列表' : 'Conversation History'}
+        >
+          {filteredSummaries.length === 0 ? (
+            <div className={styles.emptyListHint}>
+              {isZh
+                ? '暂无留档会话。划词、截图提问或点击上方“新建会话”后会自动保存在此。'
+                : 'No archived conversations yet. Inquiries and chats will appear here.'}
+            </div>
+          ) : (
+            <>
+              {groupedSummaries.today.length > 0 && (
+                <>
+                  <div className={styles.groupLabel}>{isZh ? '今天' : 'Today'}</div>
+                  {groupedSummaries.today.map(renderConversationRow)}
+                </>
+              )}
+              {groupedSummaries.earlier.length > 0 && (
+                <>
+                  <div className={styles.groupLabel}>{isZh ? '更早' : 'Earlier'}</div>
+                  {groupedSummaries.earlier.map(renderConversationRow)}
+                </>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className={styles.sidebarFooter}>
+          <a
+            href="#settings"
+            className={`${styles.primaryNavBtn} ${view === 'settings' ? styles.primaryNavBtnActive : ''}`}
+            onClick={(e) => {
+              e.preventDefault()
+              setView('settings')
+            }}
+          >
+            <span className={styles.navBtnLeft}>
+              <span className={styles.navIcon} aria-hidden="true">
+                ⚙
+              </span>
+              <span>{isZh ? '设置' : 'Settings'}</span>
+            </span>
+          </a>
+        </div>
+      </aside>
+
+      <main className={styles.mainPane}>
+        {view === 'conversations' && (
+          <ConversationThreadPane
+            conversation={activeConversation}
+            hasActiveModel={Boolean(settings?.activeProfileId)}
+            defaultWebSearchAuto={Boolean(
+              settings &&
+              settings.search.webSearch.mode !== 'off' &&
+              settings.search.webSearch.trigger === 'auto',
+            )}
+            streamingState={streamingState}
+            isZh={isZh}
+            onSendMessage={handleSendMessage}
+            onCancelStreaming={handleCancelStreaming}
+            onDeleteConversation={(id) => void handleDeleteConversation(id)}
+            onOpenModelSettings={() => {
+              setSettingsSection('model')
+              setView('settings')
+            }}
+          />
+        )}
+
+        {(view === 'knowledge' || view === 'review') && (
+          <KnowledgeWorkspacePane
+            mode={view}
+            settings={settings}
+            isZh={isZh}
+            onOpenKnowledgeSettings={() => {
+              setSettingsSection('knowledge')
+              setView('settings')
+            }}
+            onStartChat={() => setView('conversations')}
+          />
+        )}
+
+        {view === 'settings' && (
+          <SettingsSurface
+            embedded
+            requestedSection={settingsSection}
+            onSectionChange={setSettingsSection}
+            onSettingsChanged={(next) => setSettings(next)}
+          />
+        )}
+      </main>
+    </div>
+  )
+}

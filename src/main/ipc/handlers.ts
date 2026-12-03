@@ -1,10 +1,11 @@
 import path from 'node:path'
 import { type InvokeChannel } from '@contracts/channels'
 import { createAppError, GlossaeError } from '@contracts/errors'
-import type { SettingsSection } from '@contracts/types'
+import type { SettingsSection, WorkspaceView } from '@contracts/types'
 import type { PermissionPort, ProviderPort, WebSearchPort } from '@core/ports/index'
 import { validateSearchTemplate } from '@core/search/index'
 import type { CaptureService } from '../services/capture'
+import type { ConversationArchiveService } from '../services/conversations'
 import type { StructuredLogger } from '../services/logger'
 import type { RequestPipelineService } from '../services/requests'
 import type { SearchService } from '../services/search'
@@ -28,10 +29,16 @@ export interface MainIpcDependencies {
   requestPipeline?: RequestPipelineService
   searchService?: SearchService
   captureService?: CaptureService
+  conversationArchive?: ConversationArchiveService
   usageService?: ModelUsageService
   onAccessibilityGranted?: () => void
   setResultPinned?: (pinned: boolean) => boolean
   openSettingsWindow: (section: SettingsSection) => void
+  openWorkspaceWindow?: (target?: {
+    view?: WorkspaceView
+    conversationId?: string
+    section?: SettingsSection
+  }) => void
   openPath: (targetPath: string) => Promise<string>
   openExternal: (url: string) => Promise<void>
   writeClipboardText: (text: string) => void
@@ -415,6 +422,54 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
       throw new GlossaeError('E_CAPTURE_NOT_READY', '截图服务尚未初始化')
     }
     deps.captureService.copyText(sessionId, text)
+    return null
+  })
+
+  // === 本地会话留档与主窗口工作台通道 ===
+
+  router.register('conversations:list', () => {
+    return deps.conversationArchive?.listSummaries() ?? []
+  })
+
+  router.register('conversations:get', ({ conversationId }) => {
+    return { conversation: deps.conversationArchive?.getById(conversationId) ?? null }
+  })
+
+  router.register('conversations:create', (payload) => {
+    if (!deps.conversationArchive) {
+      throw new GlossaeError('E_REQUEST_STATE', '会话留档服务尚未初始化')
+    }
+    return { conversation: deps.conversationArchive.createChat(payload?.title) }
+  })
+
+  router.register('conversations:delete', ({ conversationId }) => {
+    deps.conversationArchive?.deleteConversation(conversationId)
+    return null
+  })
+
+  router.register('conversations:clear', () => {
+    deps.conversationArchive?.clearAll()
+    return null
+  })
+
+  router.register('conversations:sendMessage', (payload) => {
+    if (!deps.requestPipeline) {
+      throw new GlossaeError('E_REQUEST_STATE', '请求管线尚未初始化')
+    }
+    return deps.requestPipeline.runWorkspaceChatTurn(payload)
+  })
+
+  router.register('conversations:cancelMessage', ({ requestId }) => {
+    deps.requestPipeline?.cancelWorkspaceChatTurn(requestId)
+    return null
+  })
+
+  router.register('workspace:open', (payload) => {
+    if (deps.openWorkspaceWindow) {
+      deps.openWorkspaceWindow(payload)
+    } else {
+      deps.openSettingsWindow(payload?.section ?? 'general')
+    }
     return null
   })
 

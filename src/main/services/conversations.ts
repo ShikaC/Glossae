@@ -1,0 +1,387 @@
+import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import type {
+  ArchivedConversationOrigin,
+  ArchivedConversationRecord,
+  ArchivedConversationSummary,
+  ArchivedConversationTurn,
+} from '@core/conversations/index'
+import { deriveConversationTitle } from '@core/conversations/index'
+import type { ConversationTurn } from '@contracts/types'
+import type { StructuredLogger } from './logger'
+import type { SettingsService } from './settings'
+
+/**
+ * 本地会话留档持久化服务（单一权威）：
+ * - 索引与文本对话以原子写落盘至 `<userData>/conversations.json`
+ * - 截图原图（在设置 archive.saveCaptureImages = true 时）按独立文件存于 `<userData>/conversation-assets/`
+ * - 删除单条会话、自动裁剪超限旧会话或清空全部历史时同步删除对应图片资产，杜绝孤立残留
+ */
+
+const CONVERSATIONS_FILE_NAME = 'conversations.json'
+const ASSETS_DIR_NAME = 'conversation-assets'
+const MAX_ARCHIVED_CONVERSATIONS = 500
+
+interface PersistedConversationsPayload {
+  version: 1
+  conversations: ArchivedConversationRecord[]
+}
+
+export interface ConversationArchiveServiceOptions {
+  userDataDir: string
+  settingsService: SettingsService
+  logger?: StructuredLogger
+  onChanged?: (summaries: ArchivedConversationSummary[]) => void
+}
+
+function parseDataUrl(dataUrl: string): { mime: string; ext: string; buffer: Buffer } | null {
+  const match = /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/i.exec(
+    dataUrl.trim(),
+  )
+  if (!match) return null
+  const mime = match[1]!.toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1]!.toLowerCase()
+  const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg'
+  try {
+    const buffer = Buffer.from(match[2]!, 'base64')
+    if (buffer.length === 0) return null
+    return { mime, ext, buffer }
+  } catch {
+    return null
+  }
+}
+
+function toSummary(rec: ArchivedConversationRecord): ArchivedConversationSummary {
+  return {
+    id: rec.id,
+    title: rec.title,
+    origin: rec.origin,
+    ...(rec.sourceApp ? { sourceApp: rec.sourceApp } : {}),
+    ...(rec.windowTitle ? { windowTitle: rec.windowTitle } : {}),
+    ...(rec.pageUrl ? { pageUrl: rec.pageUrl } : {}),
+    turnCount: rec.turns.length,
+    hasCaptureImage: Boolean(rec.captureImageAsset),
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+  }
+}
+
+export class ConversationArchiveService {
+  private readonly filePath: string
+  private readonly assetsDir: string
+  private readonly settingsService: SettingsService
+  private readonly logger?: StructuredLogger
+  private readonly onChanged?: (summaries: ArchivedConversationSummary[]) => void
+  private records: ArchivedConversationRecord[] = []
+
+  constructor(options: ConversationArchiveServiceOptions) {
+    this.filePath = path.join(options.userDataDir, CONVERSATIONS_FILE_NAME)
+    this.assetsDir = path.join(options.userDataDir, ASSETS_DIR_NAME)
+    this.settingsService = options.settingsService
+    this.logger = options.logger
+    this.onChanged = options.onChanged
+    this.records = this.loadFromDisk()
+  }
+
+  listSummaries(): ArchivedConversationSummary[] {
+    return this.records
+      .slice()
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map(toSummary)
+  }
+
+  getById(id: string): ArchivedConversationRecord | null {
+    const found = this.records.find((r) => r.id === id)
+    if (!found) return null
+    const captureImageDataUrl = found.captureImageAsset
+      ? this.readAssetAsDataUrl(found.captureImageAsset)
+      : undefined
+    return {
+      ...found,
+      turns: found.turns.map((t) => ({ ...t })),
+      ...(captureImageDataUrl ? { captureImageDataUrl } : {}),
+    }
+  }
+
+  /**
+   * 在主窗口点击“新建会话”时创建一条空白自由对话记录。
+   */
+  createChat(title?: string): ArchivedConversationRecord {
+    const now = new Date().toISOString()
+    const record: ArchivedConversationRecord = {
+      id: randomUUID(),
+      title: title?.trim() || '新会话',
+      origin: 'chat',
+      turnCount: 0,
+      hasCaptureImage: false,
+      createdAt: now,
+      updatedAt: now,
+      turns: [],
+    }
+    this.records.unshift(record)
+    this.pruneOverflow()
+    this.persistAtomic()
+    this.emitChanged()
+    return { ...record, turns: [] }
+  }
+
+  /**
+   * 自动留档单轮问答（既支持悬浮结果面板的划词/截图/链接/页面会话，也支持主窗自由对话）。
+   * 若 archive.enabled 关闭且 origin !== 'chat'，则跳过持久化。
+   */
+  upsertTurn(params: {
+    conversationId: string
+    origin: ArchivedConversationOrigin
+    titleHint?: string
+    sourceApp?: string
+    windowTitle?: string
+    pageUrl?: string
+    selectionText?: string
+    ocrText?: string | null
+    captureImageDataUrl?: string | null
+    turn: ArchivedConversationTurn
+  }): ArchivedConversationRecord | null {
+    const archiveCfg = this.settingsService.getSettingsView().archive
+    if (!archiveCfg.enabled && params.origin !== 'chat') {
+      return null
+    }
+
+    const now = params.turn.createdAt || new Date().toISOString()
+    let existing = this.records.find((r) => r.id === params.conversationId)
+
+    if (!existing) {
+      const assetName =
+        archiveCfg.saveCaptureImages && params.captureImageDataUrl
+          ? this.writeAssetFromDataUrl(params.conversationId, params.captureImageDataUrl)
+          : undefined
+
+      const title = deriveConversationTitle({
+        answerTitle: params.turn.answer?.title,
+        promptText: params.turn.promptText,
+        selectionText: params.selectionText,
+        windowTitle: params.windowTitle,
+        fallback: params.titleHint,
+      })
+
+      existing = {
+        id: params.conversationId,
+        title,
+        origin: params.origin,
+        ...(params.sourceApp ? { sourceApp: params.sourceApp } : {}),
+        ...(params.windowTitle ? { windowTitle: params.windowTitle } : {}),
+        ...(params.pageUrl ? { pageUrl: params.pageUrl } : {}),
+        ...(params.selectionText ? { selectionText: params.selectionText } : {}),
+        ...(params.ocrText ? { ocrText: params.ocrText } : {}),
+        ...(assetName ? { captureImageAsset: assetName } : {}),
+        turnCount: 1,
+        hasCaptureImage: Boolean(assetName),
+        createdAt: now,
+        updatedAt: now,
+        turns: [params.turn],
+      }
+      this.records.unshift(existing)
+    } else {
+      const existingTurnIndex = existing.turns.findIndex(
+        (t) => t.requestId === params.turn.requestId,
+      )
+      if (existingTurnIndex >= 0) {
+        existing.turns[existingTurnIndex] = params.turn
+      } else {
+        existing.turns.push(params.turn)
+      }
+
+      // 若是空白自由对话收到首条消息，用首轮标题更新会话名称
+      if (
+        (existing.title === '新会话' || existing.title === 'New Conversation') &&
+        existing.turns.length === 1
+      ) {
+        existing.title = deriveConversationTitle({
+          answerTitle: params.turn.answer?.title,
+          promptText: params.turn.promptText,
+          selectionText: params.selectionText,
+          windowTitle: params.windowTitle,
+          fallback: params.titleHint,
+        })
+      }
+
+      if (
+        !existing.captureImageAsset &&
+        archiveCfg.saveCaptureImages &&
+        params.captureImageDataUrl
+      ) {
+        const assetName = this.writeAssetFromDataUrl(existing.id, params.captureImageDataUrl)
+        if (assetName) {
+          existing.captureImageAsset = assetName
+          existing.hasCaptureImage = true
+        }
+      }
+      if (!existing.ocrText && params.ocrText) {
+        existing.ocrText = params.ocrText
+      }
+      existing.turnCount = existing.turns.length
+      existing.updatedAt = now
+    }
+
+    this.pruneOverflow()
+    this.persistAtomic()
+    this.emitChanged()
+    return this.getById(existing.id)
+  }
+
+  deleteConversation(id: string): boolean {
+    const idx = this.records.findIndex((r) => r.id === id)
+    if (idx < 0) return false
+    const [removed] = this.records.splice(idx, 1)
+    if (removed?.captureImageAsset) {
+      this.removeAsset(removed.captureImageAsset)
+    }
+    this.persistAtomic()
+    this.emitChanged()
+    return true
+  }
+
+  clearAll(): void {
+    for (const rec of this.records) {
+      if (rec.captureImageAsset) {
+        this.removeAsset(rec.captureImageAsset)
+      }
+    }
+    this.records = []
+    this.persistAtomic()
+    this.emitChanged()
+  }
+
+  /**
+   * 构造最近 20 轮对话历史，支持用户在主窗口对任意历史会话继续追问。
+   */
+  getHistoryTurnsForModel(id: string): ConversationTurn[] {
+    const rec = this.records.find((r) => r.id === id)
+    if (!rec) return []
+    const turns: ConversationTurn[] = []
+    for (const item of rec.turns) {
+      if (!item.answer) continue
+      if (item.promptText.trim()) {
+        turns.push({ role: 'user', content: item.promptText.trim() })
+      }
+      const assistantSummary = item.answer.evidenceSpan
+        ? `${item.answer.coreMeaning}\n证据：${item.answer.evidenceSpan}`
+        : item.answer.coreMeaning
+      turns.push({ role: 'assistant', content: assistantSummary })
+    }
+    return turns.slice(-40)
+  }
+
+  private emitChanged(): void {
+    this.onChanged?.(this.listSummaries())
+  }
+
+  private pruneOverflow(): void {
+    if (this.records.length <= MAX_ARCHIVED_CONVERSATIONS) return
+    this.records.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    const dropped = this.records.splice(MAX_ARCHIVED_CONVERSATIONS)
+    for (const item of dropped) {
+      if (item.captureImageAsset) {
+        this.removeAsset(item.captureImageAsset)
+      }
+    }
+  }
+
+  private writeAssetFromDataUrl(conversationId: string, dataUrl: string): string | undefined {
+    const parsed = parseDataUrl(dataUrl)
+    if (!parsed) return undefined
+    try {
+      fs.mkdirSync(this.assetsDir, { recursive: true })
+      const safeId = conversationId.replace(/[^a-zA-Z0-9_-]/g, '')
+      const fileName = `${safeId}.${parsed.ext}`
+      const target = path.join(this.assetsDir, fileName)
+      const tmp = `${target}.tmp-${process.pid}-${Date.now()}`
+      fs.writeFileSync(tmp, parsed.buffer)
+      fs.renameSync(tmp, target)
+      return fileName
+    } catch (err) {
+      this.logger?.warn('conversations', {
+        message: `保存会话截图资产失败: ${err instanceof Error ? err.message : String(err)}`,
+      })
+      return undefined
+    }
+  }
+
+  private readAssetAsDataUrl(fileName: string): string | undefined {
+    const base = path.basename(fileName)
+    const full = path.join(this.assetsDir, base)
+    try {
+      if (!fs.existsSync(full)) return undefined
+      const buf = fs.readFileSync(full)
+      const ext = path.extname(base).toLowerCase()
+      const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg'
+      return `data:${mime};base64,${buf.toString('base64')}`
+    } catch {
+      return undefined
+    }
+  }
+
+  private removeAsset(fileName: string): void {
+    const base = path.basename(fileName)
+    const full = path.join(this.assetsDir, base)
+    try {
+      if (fs.existsSync(full)) {
+        fs.unlinkSync(full)
+      }
+    } catch {
+      // 忽略资产文件已不存在或占用错误
+    }
+  }
+
+  private loadFromDisk(): ArchivedConversationRecord[] {
+    if (!fs.existsSync(this.filePath)) return []
+    try {
+      const raw = fs.readFileSync(this.filePath, 'utf8')
+      const parsed = JSON.parse(raw) as Partial<PersistedConversationsPayload>
+      if (!parsed || !Array.isArray(parsed.conversations)) return []
+      return parsed.conversations
+        .filter((item): item is ArchivedConversationRecord =>
+          Boolean(item && typeof item.id === 'string' && Array.isArray(item.turns)),
+        )
+        .map((item) => {
+          // 清理可能意外残留的内联 dataUrl，仅保留文件名引用
+          const { captureImageDataUrl: _inline, ...rest } = item
+          void _inline
+          return {
+            ...rest,
+            turnCount: item.turns.length,
+            hasCaptureImage: Boolean(item.captureImageAsset),
+          }
+        })
+    } catch (err) {
+      this.logger?.warn('conversations', {
+        message: `读取 conversations.json 失败，已初始化为空列表: ${err instanceof Error ? err.message : String(err)}`,
+      })
+      return []
+    }
+  }
+
+  private persistAtomic(): void {
+    try {
+      fs.mkdirSync(path.dirname(this.filePath), { recursive: true })
+      const sanitized: PersistedConversationsPayload = {
+        version: 1,
+        conversations: this.records.map((rec) => {
+          const { captureImageDataUrl: _inline, ...rest } = rec
+          void _inline
+          return {
+            ...rest,
+            turnCount: rec.turns.length,
+            hasCaptureImage: Boolean(rec.captureImageAsset),
+          }
+        }),
+      }
+      const tmpPath = `${this.filePath}.tmp-${process.pid}-${Date.now()}`
+      fs.writeFileSync(tmpPath, JSON.stringify(sanitized, null, 2), 'utf8')
+      fs.renameSync(tmpPath, this.filePath)
+    } catch (err) {
+      this.logger?.warn('conversations', {
+        message: `写入 conversations.json 失败: ${err instanceof Error ? err.message : String(err)}`,
+      })
+    }
+  }
+}

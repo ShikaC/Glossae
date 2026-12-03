@@ -5,6 +5,67 @@
   background: var(--bg-app);
 }
 
+.embeddedShell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg-app);
+}
+
+.embeddedHeader {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 28px 10px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.embeddedTitleRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.embeddedTitle {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.embeddedTabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.embeddedTabBtn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    color 120ms ease;
+}
+
+.embeddedTabBtn:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.embeddedTabBtnActive {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 .sidebar {
   display: flex;
   flex-direction: column;

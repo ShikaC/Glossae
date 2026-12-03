@@ -345,14 +345,33 @@ test('M3 语境采集、页面抓取、长文分片与混合联网搜索真机�
     )
     expect(mapCallCount).toBeGreaterThanOrEqual(2)
 
-    // 4. 点击结果面板底部“联网查证”按钮，验证联网来源注入 Prompt 并在界面展示可点击的“参考来源”
+    // 4. 点击结果面板底部“联网查证”按钮，验证不覆盖此前摘要而是追加新轮次，并展示可点击的“参考来源”
     await resultPage.getByRole('button', { name: '联网查证' }).click()
+    await expect(resultPage.getByRole('dialog', { name: 'Glossae Result' })).toContainText(
+      '全部分段已合并完成',
+    )
     await expect(resultPage.getByRole('dialog', { name: 'Glossae Result' })).toContainText(
       'Pebrel（pebrel.com）是 Rust 开源语料与项目索引站',
       { timeout: 15000 },
     )
     await expect(resultPage.getByLabel('联网参考来源')).toContainText('Pebrel — Rust Corpus Hub')
     expect(webSourcePromptSawPebrel).toBe(true)
+
+    // 5. 点击结果面板顶栏“在主窗打开”，验证主窗口会话工作台已自动留档该会话并保留全部轮次
+    await resultPage.getByRole('button', { name: '在主窗打开会话' }).click()
+    await expect(settingsPage.getByLabel('历史会话列表')).toContainText('长文综合摘要', {
+      timeout: 10000,
+    })
+    await expect(settingsPage.getByText('全部分段已合并完成')).toBeVisible()
+    await expect(
+      settingsPage.getByText('Pebrel（pebrel.com）是 Rust 开源语料与项目索引站'),
+    ).toBeVisible()
+
+    // 验证主窗口左侧“新建会话”与“知识库”入口可流畅切换
+    await settingsPage.getByRole('link', { name: /知识库/ }).click()
+    await expect(settingsPage.getByRole('heading', { name: /知识库/ })).toBeVisible()
+    await settingsPage.getByRole('button', { name: '新建会话' }).click()
+    await expect(settingsPage.getByLabel('会话输入框')).toBeVisible()
   } finally {
     await electronApp.close()
     await new Promise<void>((resolve) => mockServer.close(() => resolve()))

@@ -17,6 +17,7 @@ import type {
   RuntimeConfigView,
   SelectionSnapshot,
   SettingsSection,
+  WorkspaceView,
 } from '@contracts/types'
 import {
   computeFloatingWindowPosition,
@@ -62,10 +63,10 @@ interface WindowSizeSpec {
 
 const SURFACE_SPECS: Readonly<Record<WindowSurface, WindowSizeSpec>> = {
   settings: {
-    width: 880,
-    height: 640,
-    minWidth: 720,
-    minHeight: 480,
+    width: 1040,
+    height: 720,
+    minWidth: 820,
+    minHeight: 540,
     frame: true,
     resizable: true,
   },
@@ -285,7 +286,36 @@ export class WindowManager {
   }
 
   /**
-   * 打开并聚焦设置窗口；窗口尚未加载完成时将 settings:navigate 排队至 did-finish-load。
+   * 打开并聚焦主应用窗口（会话工作台 / 知识库 / 待审核 / 设置）。
+   */
+  openWorkspace(target?: {
+    view?: WorkspaceView
+    conversationId?: string
+    section?: SettingsSection
+  }): BrowserWindow {
+    const view: WorkspaceView = target?.view ?? 'conversations'
+    if (target?.section) {
+      this.currentSettingsSection = target.section
+    }
+    const entry = this.ensureSingleWindow('settings', { show: true })
+    if (entry.window.isMinimized()) {
+      entry.window.restore()
+    }
+    if (process.platform === 'darwin') {
+      app.focus({ steal: true })
+    }
+    entry.window.show()
+    entry.window.focus()
+    this.sendToEntry(entry, 'workspace:navigate', {
+      view,
+      ...(target?.conversationId ? { conversationId: target.conversationId } : {}),
+      ...(target?.section ? { section: target.section } : {}),
+    })
+    return entry.window
+  }
+
+  /**
+   * 打开并聚焦设置视图；窗口尚未加载完成时将导航指令排队至 did-finish-load。
    */
   openSettings(section: SettingsSection = 'general'): BrowserWindow {
     this.currentSettingsSection = section
@@ -299,6 +329,7 @@ export class WindowManager {
     entry.window.show()
     entry.window.focus()
     this.sendToEntry(entry, 'settings:navigate', { section })
+    this.sendToEntry(entry, 'workspace:navigate', { view: 'settings', section })
     return entry.window
   }
 

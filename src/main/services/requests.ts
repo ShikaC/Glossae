@@ -6,6 +6,8 @@ import type {
   AiErrorPayload,
   AiStartedPayload,
   AnswerPayload,
+  ArchivedConversationRecord,
+  ArchivedConversationTurn,
   ContextSnapshot,
   ConversationSession,
   ConversationTurn,
@@ -46,6 +48,7 @@ import {
 } from '@core/routing/index'
 import { isAbortError } from '../providers/http'
 import type { CaptureExplainLaunchPayload } from './capture'
+import type { ConversationArchiveService } from './conversations'
 import type { StructuredLogger } from './logger'
 import type { SelectionContextService } from './selection'
 import type { SettingsService } from './settings'
@@ -126,6 +129,25 @@ export interface RequestPipelineCallbacks {
   onReleaseCaptureSession?: (sessionId: string) => void
   /** M2：视觉请求遇 400/415 时按会话副本 -> 即时 OCR 顺序获取降级文本（AC-05） */
   resolveOcrForVisionFallback?: (sessionId: string) => Promise<string | null>
+  /** 主窗口工作台自由聊天与历史会话追问流式事件 */
+  sendWorkspaceAiStarted?: (payload: { conversationId: string; requestId: string }) => void
+  sendWorkspaceAiDelta?: (payload: {
+    conversationId: string
+    requestId: string
+    type: 'text' | 'reasoning'
+    text: string
+  }) => void
+  sendWorkspaceAiDone?: (payload: {
+    conversationId: string
+    requestId: string
+    turn: ArchivedConversationTurn
+    conversation: ArchivedConversationRecord
+  }) => void
+  sendWorkspaceAiError?: (payload: {
+    conversationId: string
+    requestId: string
+    error: AppError
+  }) => void
 }
 
 export interface RequestPipelineOptions {
@@ -134,6 +156,7 @@ export interface RequestPipelineOptions {
   providerPort: ProviderPort
   windowPort: WindowPort
   callbacks: RequestPipelineCallbacks
+  conversationArchive?: ConversationArchiveService
   pageFetchPort?: PageFetchPort
   webSearchPort?: WebSearchPort
   getWebSearchApiKey?: () => string | null
@@ -181,6 +204,7 @@ export class RequestPipelineService {
   private readonly providerPort: ProviderPort
   private readonly windowPort: WindowPort
   private readonly callbacks: RequestPipelineCallbacks
+  private readonly conversationArchive?: ConversationArchiveService
   private readonly pageFetchPort?: PageFetchPort
   private readonly webSearchPort?: WebSearchPort
   private readonly getWebSearchApiKey?: () => string | null
@@ -189,6 +213,7 @@ export class RequestPipelineService {
   private readonly readyTimeoutMs: number
   private readonly l2WaitTimeoutMs: number
   private conversation: ActiveConversationState | null = null
+  private activeWorkspaceChat: { requestId: string; abortController: AbortController } | null = null
 
   constructor(options: RequestPipelineOptions) {
     this.settingsService = options.settingsService
@@ -196,6 +221,7 @@ export class RequestPipelineService {
     this.providerPort = options.providerPort
     this.windowPort = options.windowPort
     this.callbacks = options.callbacks
+    this.conversationArchive = options.conversationArchive
     this.pageFetchPort = options.pageFetchPort
     this.webSearchPort = options.webSearchPort
     this.getWebSearchApiKey = options.getWebSearchApiKey
@@ -1407,6 +1433,35 @@ export class RequestPipelineService {
         message: `stream=${String(streamEnabled)} chunks=${textChunkCount} reasoning=${reasoningChunkCount} firstMs=${String(firstChunkMs)} coreMs=${String(firstCoreMeaningMs)} firstKey=${String(firstJsonKey)}`,
       })
 
+      const archivedPromptText =
+        record.requestKind === 'followUp'
+          ? record.instruction?.trim() || '继续追问'
+          : record.instruction?.trim() ||
+            snapshot.selection.trim() ||
+            snapshot.windowTitle?.trim() ||
+            '截图内容'
+
+      this.conversationArchive?.upsertTurn({
+        conversationId: conv.session.baseRequestId,
+        origin: snapshot.origin === 'clipboard' ? 'selection' : snapshot.origin,
+        titleHint: finalAnswer.title || snapshot.windowTitle,
+        sourceApp: snapshot.sourceApp,
+        windowTitle: snapshot.windowTitle,
+        pageUrl: snapshot.pageUrl,
+        selectionText: snapshot.selection,
+        ocrText: conv.captureOcrText,
+        captureImageDataUrl: conv.captureImageDataUrl,
+        turn: {
+          requestId: record.requestId,
+          requestKind: record.requestKind,
+          actionId: record.actionId,
+          promptText: archivedPromptText,
+          answer: finalAnswer,
+          ...(wantsWebSearch ? { enableWebSearch: true } : {}),
+          createdAt: new Date().toISOString(),
+        },
+      })
+
       this.callbacks.sendAiDone({ requestId: record.requestId, answer: finalAnswer })
     } catch (err) {
       if (
@@ -1761,6 +1816,353 @@ export class RequestPipelineService {
       throw new GlossaeError('E_REQUEST_STATE', '当前回答尚未完成')
     }
     return record as ManagedRequestRecord & { answer: AnswerPayload }
+  }
+
+  /**
+   * 主窗口工作台会话续聊 / 自由对话入口：
+   * 支持对任意历史留档会话继续追问或在“新建会话”中自由提问，复用统一模型协议、混合联网搜索与用量统计。
+   */
+  runWorkspaceChatTurn(params: {
+    conversationId: string
+    instruction: string
+    enableWebSearch?: boolean
+  }): { conversationId: string; requestId: string } {
+    if (!this.conversationArchive) {
+      throw new GlossaeError('E_REQUEST_STATE', '会话留档服务尚未初始化')
+    }
+    const activeProfile = this.settingsService.getActiveProfile()
+    if (!activeProfile) {
+      throw new GlossaeError('E_MODEL_PROFILE_INVALID', '请先在设置中配置并选择当前模型档案')
+    }
+    const record = this.conversationArchive.getById(params.conversationId)
+    if (!record) {
+      throw new GlossaeError('E_REQUEST_NOT_FOUND', '指定的历史会话不存在或已被删除')
+    }
+    const trimmed = params.instruction.trim()
+    if (!trimmed) {
+      throw new GlossaeError('E_CONTRACT_INVALID', '请输入提问内容')
+    }
+
+    // 中止上一次未完成的主窗聊天请求
+    if (this.activeWorkspaceChat) {
+      this.activeWorkspaceChat.abortController.abort()
+      this.activeWorkspaceChat = null
+    }
+
+    const requestId = randomUUID()
+    const abortController = new AbortController()
+    this.activeWorkspaceChat = { requestId, abortController }
+
+    void this.executeWorkspaceChatTurn({
+      conversationId: record.id,
+      requestId,
+      record,
+      instruction: trimmed,
+      enableWebSearch: params.enableWebSearch,
+      abortController,
+    })
+
+    return { conversationId: record.id, requestId }
+  }
+
+  cancelWorkspaceChatTurn(requestId: string): void {
+    if (this.activeWorkspaceChat?.requestId === requestId) {
+      this.activeWorkspaceChat.abortController.abort()
+      this.activeWorkspaceChat = null
+    }
+  }
+
+  private async executeWorkspaceChatTurn(params: {
+    conversationId: string
+    requestId: string
+    record: ArchivedConversationRecord
+    instruction: string
+    enableWebSearch?: boolean
+    abortController: AbortController
+  }): Promise<void> {
+    const profile = this.settingsService.getActiveProfile()
+    if (!profile || !this.conversationArchive) return
+
+    const settings = this.settingsService.getSettingsView()
+    const streamEnabled = settings.streamOutput ?? true
+    const startedAt = Date.now()
+    const { abortController, conversationId, requestId, instruction } = params
+
+    this.callbacks.sendWorkspaceAiStarted?.({ conversationId, requestId })
+
+    let degradedReasons: DegradationReason[] = []
+    let webSources: WebSourceRef[] = []
+    const addDegraded = (reason: DegradationReason) => {
+      if (!degradedReasons.includes(reason)) {
+        degradedReasons = [...degradedReasons, reason]
+      }
+    }
+
+    try {
+      const historyTurns = this.conversationArchive.getHistoryTurnsForModel(conversationId)
+      const isFirstTurn = params.record.turns.length === 0
+      const baseSelection =
+        params.record.selectionText?.trim() || params.record.ocrText?.trim() || instruction
+      const snapshot: ContextSnapshot = {
+        id: randomUUID(),
+        selection: baseSelection,
+        mode: 'selection',
+        origin: params.record.origin === 'chat' ? 'selection' : params.record.origin,
+        ...(params.record.sourceApp ? { sourceApp: params.record.sourceApp } : {}),
+        ...(params.record.windowTitle ? { windowTitle: params.record.windowTitle } : {}),
+        ...(params.record.pageUrl ? { pageUrl: params.record.pageUrl } : {}),
+        budgetTokens: settings.context.budgetTokens,
+        layers: {
+          l1: Boolean(params.record.windowTitle),
+          l2: false,
+          l3: Boolean(params.record.pageUrl),
+          l4: false,
+        },
+        capturedAt: new Date().toISOString(),
+      }
+
+      const webSearchCfg = settings.search.webSearch
+      const wantsWebSearch =
+        params.enableWebSearch === true ||
+        (params.enableWebSearch !== false &&
+          webSearchCfg.mode !== 'off' &&
+          webSearchCfg.trigger === 'auto')
+      let useNativeWebSearch = wantsWebSearch && webSearchCfg.mode === 'native'
+
+      const runBuiltinSearch = async (): Promise<WebSourceRef[]> => {
+        if (!this.webSearchPort) return []
+        const { query, directUrls } = extractSearchQueryFromContext({
+          selection: params.record.selectionText || params.record.ocrText || '',
+          instruction,
+          windowTitle: params.record.windowTitle,
+        })
+        if (!query && directUrls.length === 0) return []
+        const collected: WebSourceRef[] = []
+        if (query) {
+          try {
+            const searched = await this.webSearchPort.search(query, {
+              provider: webSearchCfg.provider,
+              maxResults: webSearchCfg.maxResults,
+              searxngBaseUrl: webSearchCfg.searxngBaseUrl,
+              apiKey: this.getWebSearchApiKey?.() ?? null,
+              signal: abortController.signal,
+            })
+            collected.push(...searched)
+          } catch {
+            // 尝试下方官网直抓兜底
+          }
+        }
+        if (directUrls.length > 0 && this.pageFetchPort) {
+          const primaryDirectUrl = directUrls[0]!
+          if (!collected.some((item) => item.url.startsWith(primaryDirectUrl))) {
+            try {
+              const page = await this.pageFetchPort.fetchUrl(
+                primaryDirectUrl,
+                abortController.signal,
+              )
+              collected.unshift({
+                title: page.title || primaryDirectUrl,
+                url: page.url || primaryDirectUrl,
+                snippet: sliceByCodePoints(page.text.replace(/\s+/g, ' '), 300),
+                ...(page.siteName ? { siteName: page.siteName } : {}),
+              })
+            } catch {
+              // 官网直抓失败不阻塞主流程
+            }
+          }
+        }
+        return collected.slice(0, webSearchCfg.maxResults)
+      }
+
+      if (wantsWebSearch && !useNativeWebSearch) {
+        const fetched = await runBuiltinSearch()
+        if (abortController.signal.aborted) return
+        if (fetched.length > 0) webSources = fetched
+        else addDegraded('webSearchFailed')
+      }
+
+      const runPass = async (nativeFlag: boolean, sources: WebSourceRef[]) => {
+        const prompt = buildActionPrompt({
+          actionId: 'explain',
+          context: snapshot,
+          translationTargetLanguage: settings.translationTargetLanguage,
+          instruction,
+          history: historyTurns.length > 0 ? historyTurns : undefined,
+          includeDocumentText: false,
+          hasAttachedImage: false,
+          ...(sources.length > 0 ? { webSources: sources } : {}),
+        })
+
+        let rawBuffer = ''
+        const usage = {
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          sawProviderUsage: false,
+        }
+
+        for await (const delta of this.providerPort.stream(
+          {
+            profile,
+            system: prompt.system,
+            messages: prompt.messages,
+            maxOutputTokens: profile.maxOutputTokens,
+            temperature: profile.temperature,
+            jsonMode: profile.jsonMode,
+            stream: streamEnabled,
+            ...(nativeFlag ? { enableNativeWebSearch: true } : {}),
+          },
+          abortController.signal,
+        )) {
+          if (abortController.signal.aborted) return null
+          if (delta.type === 'text') {
+            rawBuffer += delta.text
+            if (streamEnabled) {
+              this.callbacks.sendWorkspaceAiDelta?.({
+                conversationId,
+                requestId,
+                type: 'text',
+                text: delta.text,
+              })
+            }
+          } else if (delta.type === 'reasoning') {
+            if (streamEnabled) {
+              this.callbacks.sendWorkspaceAiDelta?.({
+                conversationId,
+                requestId,
+                type: 'reasoning',
+                text: delta.text,
+              })
+            }
+          } else if (delta.type === 'usage') {
+            usage.sawProviderUsage = true
+            usage.promptTokens = Math.max(usage.promptTokens, delta.promptTokens)
+            usage.completionTokens = Math.max(usage.completionTokens, delta.completionTokens)
+            usage.totalTokens = Math.max(
+              usage.totalTokens,
+              delta.totalTokens ?? delta.promptTokens + delta.completionTokens,
+            )
+          }
+        }
+        return { rawBuffer, prompt, usage }
+      }
+
+      let passResult: Awaited<ReturnType<typeof runPass>>
+      try {
+        passResult = await runPass(useNativeWebSearch, webSources)
+      } catch (err) {
+        const status = err instanceof GlossaeError ? Number(err.appError.details?.status) : 0
+        const isNativeReject =
+          useNativeWebSearch &&
+          err instanceof GlossaeError &&
+          err.appError.code === 'E_PROVIDER_BAD_REQUEST' &&
+          (status === 400 || status === 404 || status === 422)
+        if (!isNativeReject || abortController.signal.aborted) throw err
+        useNativeWebSearch = false
+        if (webSearchCfg.fallbackToBuiltin) {
+          const fallbackSources = await runBuiltinSearch()
+          if (abortController.signal.aborted) return
+          if (fallbackSources.length > 0) webSources = fallbackSources
+          else addDegraded('webSearchFailed')
+        } else {
+          addDegraded('webSearchFailed')
+        }
+        passResult = await runPass(false, webSources)
+      }
+
+      if (!passResult || abortController.signal.aborted) return
+
+      const fallbackTitle = sliceByCodePoints(instruction, 40)
+      const parsed = parseModelAnswerJson(passResult.rawBuffer, 'explain', fallbackTitle)
+      let answer: AnswerPayload = parsed.ok
+        ? parsed.answer
+        : buildSchemaFallbackAnswer(passResult.rawBuffer, 'explain', fallbackTitle)
+
+      if (degradedReasons.length > 0) {
+        answer = {
+          ...answer,
+          degradedReasons: Array.from(
+            new Set([...(answer.degradedReasons ?? []), ...degradedReasons]),
+          ),
+        }
+      }
+      if (webSources.length > 0) {
+        answer = { ...answer, webSources }
+      }
+
+      const estimatedUsage = !passResult.usage.sawProviderUsage
+      const promptTokens = estimatedUsage
+        ? passResult.prompt.estimatedInputTokens
+        : passResult.usage.promptTokens
+      const completionTokens = estimatedUsage
+        ? estimateTokens(passResult.rawBuffer)
+        : passResult.usage.completionTokens
+      this.usageService?.recordSuccess({
+        profileId: profile.id,
+        promptTokens,
+        completionTokens,
+        totalTokens: promptTokens + completionTokens,
+        estimated: estimatedUsage,
+      })
+
+      const turn: ArchivedConversationTurn = {
+        requestId,
+        requestKind: isFirstTurn ? 'first' : 'followUp',
+        actionId: 'explain',
+        promptText: instruction,
+        answer,
+        ...(wantsWebSearch ? { enableWebSearch: true } : {}),
+        createdAt: new Date().toISOString(),
+      }
+      const updated = this.conversationArchive.upsertTurn({
+        conversationId,
+        origin: params.record.origin,
+        titleHint: answer.title || instruction,
+        sourceApp: params.record.sourceApp,
+        windowTitle: params.record.windowTitle,
+        pageUrl: params.record.pageUrl,
+        selectionText: params.record.selectionText,
+        ocrText: params.record.ocrText,
+        turn,
+      })
+
+      if (this.activeWorkspaceChat?.requestId === requestId) {
+        this.activeWorkspaceChat = null
+      }
+      if (updated) {
+        this.callbacks.sendWorkspaceAiDone?.({
+          conversationId,
+          requestId,
+          turn,
+          conversation: updated,
+        })
+      }
+    } catch (err) {
+      if (abortController.signal.aborted || isAbortError(err)) {
+        if (this.activeWorkspaceChat?.requestId === requestId) {
+          this.activeWorkspaceChat = null
+        }
+        return
+      }
+      if (this.activeWorkspaceChat?.requestId === requestId) {
+        this.activeWorkspaceChat = null
+      }
+      const appError =
+        err instanceof GlossaeError
+          ? err.appError
+          : createAppError(
+              'E_PROVIDER_TIMEOUT',
+              err instanceof Error ? err.message : '模型请求失败',
+            )
+      this.usageService?.recordFailure({ profileId: profile.id })
+      this.logger?.error('requests', {
+        requestId,
+        code: appError.code,
+        durationMs: Date.now() - startedAt,
+        message: `workspaceChat failed: ${appError.message}`,
+      })
+      this.callbacks.sendWorkspaceAiError?.({ conversationId, requestId, error: appError })
+    }
   }
 
   private getFallbackTitle(snapshot: ContextSnapshot): string {

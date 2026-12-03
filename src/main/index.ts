@@ -22,6 +22,7 @@ import { HybridWebSearchAdapter } from './platform/web-search'
 import { ElectronWindowAdapter } from './platform/window'
 import { CompositeProviderAdapter } from './providers/registry'
 import { CaptureService } from './services/capture'
+import { ConversationArchiveService } from './services/conversations'
 import { StructuredLogger } from './services/logger'
 import { RequestPipelineService } from './services/requests'
 import { SearchService } from './services/search'
@@ -54,7 +55,7 @@ if (!hasSingleInstanceLock) {
   app.quit()
 } else {
   app.on('second-instance', () => {
-    windowManager?.openSettings('general')
+    windowManager?.openWorkspace({ view: 'conversations' })
   })
 
   app.whenReady().then(() => {
@@ -84,7 +85,7 @@ if (!hasSingleInstanceLock) {
 
   app.on('activate', (_event, hasVisibleWindows) => {
     if (!hasVisibleWindows) {
-      windowManager?.openSettings('general')
+      windowManager?.openWorkspace({ view: 'conversations' })
     }
   })
 }
@@ -450,11 +451,21 @@ function bootstrapMainProcess(): void {
     logger,
   })
 
+  const conversationArchive = new ConversationArchiveService({
+    userDataDir,
+    settingsService,
+    logger,
+    onChanged: (summaries) => {
+      windowManager?.sendToSurface('settings', 'conversations:changed', summaries)
+    },
+  })
+
   const requestPipeline = new RequestPipelineService({
     settingsService,
     selectionService,
     providerPort,
     windowPort,
+    conversationArchive,
     pageFetchPort,
     webSearchPort,
     getWebSearchApiKey: () => settingsService.getDecryptedWebSearchApiKey(),
@@ -481,6 +492,18 @@ function bootstrapMainProcess(): void {
       },
       sendAiError: (payload) => {
         windowManager?.sendToSurface('result', 'ai:error', payload)
+      },
+      sendWorkspaceAiStarted: (payload) => {
+        windowManager?.sendToSurface('settings', 'workspace:aiStarted', payload)
+      },
+      sendWorkspaceAiDelta: (payload) => {
+        windowManager?.sendToSurface('settings', 'workspace:aiDelta', payload)
+      },
+      sendWorkspaceAiDone: (payload) => {
+        windowManager?.sendToSurface('settings', 'workspace:aiDone', payload)
+      },
+      sendWorkspaceAiError: (payload) => {
+        windowManager?.sendToSurface('settings', 'workspace:aiError', payload)
       },
       writeClipboardText: platformHelpers.writeClipboardText,
       openExternalUrl: platformHelpers.openExternal,
@@ -572,6 +595,7 @@ function bootstrapMainProcess(): void {
     requestPipeline,
     searchService,
     captureService,
+    conversationArchive,
     usageService,
     onAccessibilityGranted: () => {
       selectionAdapter?.ensureStarted()
@@ -579,6 +603,9 @@ function bootstrapMainProcess(): void {
     setResultPinned: (pinned) => windowManager?.setResultPinned(pinned) ?? pinned,
     openSettingsWindow: (section) => {
       windowManager?.openSettings(section)
+    },
+    openWorkspaceWindow: (target) => {
+      windowManager?.openWorkspace(target)
     },
     ...platformHelpers,
     logger,
@@ -714,6 +741,11 @@ function createAppTray(
 
   const contextMenu = Menu.buildFromTemplate([
     {
+      label: '打开主窗口（会话与知识库）',
+      click: () => manager.openWorkspace({ view: 'conversations' }),
+    },
+    { type: 'separator' },
+    {
       label: '截图解释',
       click: () => {
         void captureService.startCapture().catch((err) => {
@@ -730,12 +762,12 @@ function createAppTray(
       },
     },
     {
-      label: '打开设置',
-      click: () => manager.openSettings('general'),
+      label: '打开知识库',
+      click: () => manager.openWorkspace({ view: 'knowledge' }),
     },
     {
-      label: '打开知识库（M4）',
-      enabled: false,
+      label: '打开设置',
+      click: () => manager.openSettings('general'),
     },
     { type: 'separator' },
     {
@@ -750,6 +782,6 @@ function createAppTray(
 
   tray.setContextMenu(contextMenu)
   tray.on('click', () => {
-    manager.openSettings('general')
+    manager.openWorkspace({ view: 'conversations' })
   })
 }

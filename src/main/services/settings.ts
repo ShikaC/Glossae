@@ -369,6 +369,7 @@ export class SettingsService {
       activeProfileId: nextActiveProfileId,
       context: patch.context ?? this.state.context,
       knowledge: nextKnowledge,
+      archive: patch.archive ?? this.state.archive,
       shortcuts: patch.shortcuts ?? this.state.shortcuts,
       search: nextSearch,
       excludedApps: patch.excludedApps ?? this.state.excludedApps,

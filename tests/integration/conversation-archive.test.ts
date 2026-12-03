@@ -1,0 +1,262 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import type {
+  ArchivedConversationRecord,
+  ArchivedConversationTurn,
+  WebSourceRef,
+} from '@contracts/types'
+import type {
+  ProviderDelta,
+  ProviderPort,
+  ProviderRequest,
+  SecretPort,
+  WebSearchPort,
+  WindowPort,
+} from '@core/ports/index'
+import { extractSearchQueryFromContext } from '@core/routing/index'
+import { ConversationArchiveService } from '@main/services/conversations'
+import { RequestPipelineService } from '@main/services/requests'
+import { SelectionContextService } from '@main/services/selection'
+import { SettingsService } from '@main/services/settings'
+
+class FakeSecretPort implements SecretPort {
+  isAvailable = () => true
+  encrypt = (p: string) => `b64:${Buffer.from(p, 'utf8').toString('base64')}`
+  decrypt = (c: string) => Buffer.from(c.slice(4), 'base64').toString('utf8')
+}
+
+class FakeWindowPort implements WindowPort {
+  async getActiveWindow() {
+    return null
+  }
+  async activateWindow() {
+    return true
+  }
+}
+
+class MockChatProvider implements ProviderPort {
+  requests: ProviderRequest[] = []
+
+  async *stream(req: ProviderRequest): AsyncIterable<ProviderDelta> {
+    this.requests.push(req)
+    const n = this.requests.length
+    const answer = JSON.stringify({
+      kind: 'term',
+      title: n === 1 ? 'Pebrel 介绍' : '联网核验补充',
+      coreMeaning: n === 1 ? '首轮回答内容' : '第 ' + n + ' 轮联网核验回复',
+      keyPoints: [`要点 #${n}`],
+      evidenceSpan: 'pebrel.com',
+      confidence: 'high',
+      alternatives: [],
+    })
+    yield { type: 'text', text: answer }
+    yield { type: 'usage', promptTokens: 80, completionTokens: 40, totalTokens: 120 }
+    yield { type: 'done' }
+  }
+
+  async listModels() {
+    return ['mock-chat']
+  }
+
+  async test() {
+    return { ok: true, latencyMs: 3, models: ['mock-chat'] }
+  }
+}
+
+const TINY_PNG_DATA_URL =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+
+const tempDirs: string[] = []
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  throw new Error('waitUntil timed out')
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir && fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+describe('会话留档、本地截图资产清理与主窗工作台续聊集成测试', () => {
+  it('纯“联网查证”指令不会稀释原选区检索关键词', () => {
+    const res = extractSearchQueryFromContext({
+      selection: 'WTRENDSHIFT RuSt pebrel.com',
+      instruction: '请联网搜索并核验上述内容，补充准确背景与参考来源。',
+      windowTitle: 'Chrome',
+    })
+    expect(res.query).toContain('pebrel.com')
+    expect(res.query).not.toContain('请联网搜索并核验')
+    expect(res.directUrls).toContain('https://pebrel.com')
+  })
+
+  it('悬浮窗截图解释与追问自动留档、图片独立落盘、重载恢复且删除会话同步清理图片', async () => {
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'glossae-archive-'))
+    tempDirs.push(userDataDir)
+
+    const settingsService = new SettingsService({
+      userDataDir,
+      secretPort: new FakeSecretPort(),
+    })
+    settingsService.updateSettings({
+      profiles: [
+        {
+          id: 'p1',
+          name: 'Mock',
+          protocol: 'openai',
+          baseUrl: 'https://api.example.com/v1',
+          model: 'mock-chat',
+          contextWindow: 8192,
+          maxOutputTokens: 1024,
+          vision: false,
+          temperature: 0.3,
+          jsonMode: false,
+        },
+      ],
+      activeProfileId: 'p1',
+      apiKeyWrites: [{ profileId: 'p1', apiKey: 'sk-test-1234' }],
+    })
+
+    const archive = new ConversationArchiveService({ userDataDir, settingsService })
+    const provider = new MockChatProvider()
+    const webSearchPort: WebSearchPort = {
+      async search(): Promise<WebSourceRef[]> {
+        return [
+          {
+            title: 'Pebrel Official',
+            url: 'https://pebrel.com/',
+            snippet: 'Rust corpus hub',
+            siteName: 'pebrel.com',
+          },
+        ]
+      },
+    }
+
+    const doneIds: string[] = []
+    const workspaceDone: Array<{
+      conversationId: string
+      turn: ArchivedConversationTurn
+      conversation: ArchivedConversationRecord
+    }> = []
+
+    const selectionService = new SelectionContextService({
+      settingsService,
+      onSelectionShow: () => undefined,
+      onContextChanged: () => undefined,
+      onToolbarHide: () => undefined,
+    })
+
+    const pipeline = new RequestPipelineService({
+      settingsService,
+      selectionService,
+      providerPort: provider,
+      windowPort: new FakeWindowPort(),
+      conversationArchive: archive,
+      webSearchPort,
+      callbacks: {
+        openResultPanel: () => undefined,
+        closeResultPanel: () => undefined,
+        hideToolbar: () => undefined,
+        sendAiStarted: () => undefined,
+        sendAiDelta: () => undefined,
+        sendAiDone: (p) => doneIds.push(p.requestId),
+        sendAiError: () => undefined,
+        writeClipboardText: () => undefined,
+        openExternalUrl: async () => undefined,
+        sendWorkspaceAiDone: (p) => workspaceDone.push(p),
+      },
+    })
+
+    // 1. 发起截图解释并完成首轮
+    const firstReqId = pipeline.runCaptureAction({
+      captureSessionId: 'cap-1',
+      context: {
+        id: 'ctx-1',
+        selection: 'Website pebrel.com',
+        mode: 'capture',
+        origin: 'capture',
+        sourceApp: 'Chrome',
+        windowTitle: 'Trendshift',
+        captureSessionId: 'cap-1',
+        budgetTokens: 1200,
+        layers: { l1: true, l2: false, l3: false, l4: false },
+        capturedAt: new Date().toISOString(),
+      },
+      imageDataUrl: TINY_PNG_DATA_URL,
+      originalImageDataUrl: TINY_PNG_DATA_URL,
+      ocrText: 'Website pebrel.com',
+      includeImage: false,
+    })
+    pipeline.handleResultReady(firstReqId)
+    await waitUntil(() => doneIds.length === 1)
+
+    // 2. 在结果面板追加“联网查证”追问（不覆盖首轮回答）
+    const verifyReqId = pipeline.followUp({
+      baseRequestId: firstReqId,
+      instruction: '请联网搜索并核验上述内容，补充准确背景与参考来源。',
+      enableWebSearch: true,
+    })
+    pipeline.handleResultReady(verifyReqId)
+    await waitUntil(() => doneIds.length === 2)
+
+    // 3. 验证 conversations.json 留档完整且不含内联 base64，图片存在独立资产目录
+    const rawIndex = fs.readFileSync(path.join(userDataDir, 'conversations.json'), 'utf8')
+    expect(rawIndex).not.toContain('data:image/')
+    const assetsDir = path.join(userDataDir, 'conversation-assets')
+    expect(fs.readdirSync(assetsDir)).toHaveLength(1)
+
+    // 4. 模拟重启重载 ConversationArchiveService，验证历史轮次与截图 data URL 完整还原
+    const reloaded = new ConversationArchiveService({ userDataDir, settingsService })
+    const restored = reloaded.getById(firstReqId)
+    expect(restored).not.toBeNull()
+    expect(restored?.turns).toHaveLength(2)
+    expect(restored?.turns[0]?.answer?.coreMeaning).toBe('首轮回答内容')
+    expect(restored?.turns[1]?.answer?.webSources?.[0]?.url).toBe('https://pebrel.com/')
+    expect(restored?.captureImageDataUrl).toBe(TINY_PNG_DATA_URL)
+
+    // 5. 在主窗口继续对历史留档会话发消息（runWorkspaceChatTurn），验证历史注入与新轮落盘
+    pipeline.runWorkspaceChatTurn({
+      conversationId: firstReqId,
+      instruction: '主窗继续追问一下它的生态',
+      enableWebSearch: true,
+    })
+    await waitUntil(() => workspaceDone.length === 1)
+    expect(workspaceDone[0]?.conversation.turns).toHaveLength(3)
+    expect(workspaceDone[0]?.turn.answer?.webSources?.length).toBe(1)
+
+    // 6. 删除会话同步清理本地图片资产文件
+    expect(archive.deleteConversation(firstReqId)).toBe(true)
+    expect(archive.listSummaries()).toHaveLength(0)
+    expect(fs.readdirSync(assetsDir)).toHaveLength(0)
+
+    // 7. 关闭 saveCaptureImages 后再留档，仅存文字不写图片文件
+    settingsService.updateSettings({
+      archive: { enabled: true, saveCaptureImages: false },
+    })
+    const noImg = archive.upsertTurn({
+      conversationId: 'conv-text-only',
+      origin: 'capture',
+      selectionText: 'Only text archived',
+      captureImageDataUrl: TINY_PNG_DATA_URL,
+      turn: {
+        requestId: 'r-only-text',
+        requestKind: 'first',
+        actionId: 'explain',
+        promptText: 'Only text archived',
+        createdAt: new Date().toISOString(),
+      },
+    })
+    expect(noImg?.hasCaptureImage).toBe(false)
+    expect(fs.readdirSync(assetsDir)).toHaveLength(0)
+  })
+})

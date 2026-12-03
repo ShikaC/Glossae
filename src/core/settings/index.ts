@@ -138,6 +138,16 @@ export interface SearchRuntimeView {
   webSearch: WebSearchRuntimeView
 }
 
+export interface ArchiveSettings {
+  enabled: boolean
+  saveCaptureImages: boolean
+}
+
+export const DEFAULT_ARCHIVE_SETTINGS: ArchiveSettings = {
+  enabled: true,
+  saveCaptureImages: true,
+}
+
 export interface AppSettings {
   configVersion: number
   language: UiLanguageSetting
@@ -151,6 +161,7 @@ export interface AppSettings {
   activeProfileId: string | null
   context: ContextSettings
   knowledge: KnowledgeSettings
+  archive: ArchiveSettings
   shortcuts: ShortcutSettings
   search: SearchSettings
   excludedApps: string[]

@@ -114,10 +114,33 @@ function formatPermissionBadge(
 
 type ShortcutField = 'triggerToolbar' | 'capture' | 'closePanel'
 
-export function SettingsSurface() {
+export interface SettingsSurfaceProps {
+  embedded?: boolean
+  requestedSection?: SettingsSection
+  onSectionChange?: (section: SettingsSection) => void
+  onSettingsChanged?: (view: AppSettingsView) => void
+}
+
+export function SettingsSurface({
+  embedded = false,
+  requestedSection,
+  onSectionChange,
+  onSettingsChanged,
+}: SettingsSurfaceProps = {}) {
   const [settings, setSettings] = useState<AppSettingsView | null>(null)
   const [permissions, setPermissions] = useState<PermissionStatus | null>(null)
-  const [section, setSection] = useState<SettingsSection>('general')
+  const [internalSection, setInternalSection] = useState<SettingsSection>(
+    requestedSection ?? 'general',
+  )
+  const section: SettingsSection = requestedSection ?? internalSection
+
+  const selectSection = useCallback(
+    (next: SettingsSection) => {
+      setInternalSection(next)
+      onSectionChange?.(next)
+    },
+    [onSectionChange],
+  )
   const [statusMessage, setStatusMessage] = useState<{
     id: number
     kind: 'success' | 'error'
@@ -202,7 +225,7 @@ export function SettingsSurface() {
     void load()
 
     const unsubscribe = window.glossae.on('settings:navigate', ({ section: nextSection }) => {
-      setSection(nextSection)
+      selectSection(nextSection)
     })
 
     const onFocus = () => {
@@ -215,7 +238,7 @@ export function SettingsSurface() {
       unsubscribe()
       window.removeEventListener('focus', onFocus)
     }
-  }, [showToast, refreshModelUsage])
+  }, [showToast, refreshModelUsage, selectSection])
 
   useEffect(() => {
     if (section !== 'model') return
@@ -250,6 +273,7 @@ export function SettingsSurface() {
       try {
         const updated = await window.glossae.invoke('settings:update', patch)
         setSettings(updated)
+        onSettingsChanged?.(updated)
         showToast('success', successMessage ?? t.app.saved)
         return true
       } catch (err) {
@@ -260,7 +284,7 @@ export function SettingsSurface() {
         setSaving(false)
       }
     },
-    [showToast, t.app.saved],
+    [onSettingsChanged, showToast, t.app.saved],
   )
 
   // 快捷键按键录制监听
@@ -534,23 +558,43 @@ export function SettingsSurface() {
   const screenBadge = permissions ? formatPermissionBadge(permissions.screen, isZh) : null
 
   return (
-    <div className={styles.shell}>
-      <aside className={styles.sidebar} aria-label="Settings Navigation">
-        <div className={styles.brand}>
-          <div className={styles.brandTitle}>{t.app.name}</div>
-          <div className={styles.brandSub}>{t.app.tagline}</div>
-        </div>
-        {SECTIONS.map((item) => (
-          <button
-            key={item}
-            type="button"
-            className={`${styles.navButton} ${section === item ? styles.navButtonActive : ''}`}
-            onClick={() => setSection(item)}
-          >
-            {t.nav[item]}
-          </button>
-        ))}
-      </aside>
+    <div className={embedded ? styles.embeddedShell : styles.shell}>
+      {embedded ? (
+        <header className={styles.embeddedHeader} aria-label="Settings Navigation">
+          <div className={styles.embeddedTitleRow}>
+            <h1 className={styles.embeddedTitle}>{isZh ? '应用设置' : 'Settings'}</h1>
+          </div>
+          <nav className={styles.embeddedTabs}>
+            {SECTIONS.map((item) => (
+              <button
+                key={item}
+                type="button"
+                className={`${styles.embeddedTabBtn} ${section === item ? styles.embeddedTabBtnActive : ''}`}
+                onClick={() => selectSection(item)}
+              >
+                {t.nav[item]}
+              </button>
+            ))}
+          </nav>
+        </header>
+      ) : (
+        <aside className={styles.sidebar} aria-label="Settings Navigation">
+          <div className={styles.brand}>
+            <div className={styles.brandTitle}>{t.app.name}</div>
+            <div className={styles.brandSub}>{t.app.tagline}</div>
+          </div>
+          {SECTIONS.map((item) => (
+            <button
+              key={item}
+              type="button"
+              className={`${styles.navButton} ${section === item ? styles.navButtonActive : ''}`}
+              onClick={() => selectSection(item)}
+            >
+              {t.nav[item]}
+            </button>
+          ))}
+        </aside>
+      )}
 
       <main className={styles.content}>
         {!settings.onboardingCompleted && (
@@ -847,6 +891,76 @@ export function SettingsSurface() {
                     </button>
                   </div>
                 </div>
+              </div>
+            </section>
+
+            <section className={styles.card}>
+              <h2 className={styles.sectionTitle}>
+                {isZh ? '会话留档与本地历史' : 'Conversation Archive'}
+              </h2>
+              <span className={styles.hint}>
+                {isZh
+                  ? '自动将悬浮窗中的划词解释、截图提问与页面解读保存到主窗口左侧历史列表，所有数据仅存于本地应用目录。'
+                  : 'Automatically archive floating inquiries to the main workspace sidebar. Stored strictly on your local machine.'}
+              </span>
+              <label className={styles.checkboxRow}>
+                <input
+                  type="checkbox"
+                  checked={settings.archive.enabled}
+                  onChange={(e) => {
+                    const nextArchive = { ...settings.archive, enabled: e.target.checked }
+                    setSettings({ ...settings, archive: nextArchive })
+                    void savePatch({ archive: nextArchive })
+                  }}
+                />
+                <span>
+                  {isZh
+                    ? '自动留档每次悬浮窗询问到历史会话列表'
+                    : 'Auto-archive floating inquiries to conversation history'}
+                </span>
+              </label>
+              <label className={styles.checkboxRow}>
+                <input
+                  type="checkbox"
+                  disabled={!settings.archive.enabled}
+                  checked={settings.archive.saveCaptureImages}
+                  onChange={(e) => {
+                    const nextArchive = {
+                      ...settings.archive,
+                      saveCaptureImages: e.target.checked,
+                    }
+                    setSettings({ ...settings, archive: nextArchive })
+                    void savePatch({ archive: nextArchive })
+                  }}
+                />
+                <span>
+                  {isZh
+                    ? '留档时保存截图图片至本地（删除会话或清空历史时同步删除）'
+                    : 'Save captured screenshots locally (deleted when conversation is removed)'}
+                </span>
+              </label>
+              <div className={styles.actions}>
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnSm}`}
+                  disabled={saving}
+                  onClick={async () => {
+                    try {
+                      await window.glossae.invoke('conversations:clear')
+                      showToast(
+                        'success',
+                        isZh
+                          ? '已清空全部历史会话及本地截图资产'
+                          : 'All archived conversations cleared',
+                      )
+                    } catch (err) {
+                      const appErr = err as AppError
+                      showToast('error', appErr.message ?? '清空失败')
+                    }
+                  }}
+                >
+                  {isZh ? '清空全部历史会话' : 'Clear All Conversations'}
+                </button>
               </div>
             </section>
           </>
