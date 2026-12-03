@@ -349,6 +349,21 @@ export function SearchSurface() {
         <button
           type="button"
           className={styles.iconBtn}
+          aria-label={isZh ? '查术语库' : 'Search Glossary'}
+          title={isZh ? '在本地术语库中检索当前关键词' : 'Search local glossary'}
+          onClick={() =>
+            void window.glossae.invoke('knowledge:open', {
+              view: 'entries',
+              ...(queryInput.trim() ? { query: queryInput.trim() } : {}),
+            })
+          }
+        >
+          {isZh ? '术语库' : 'Glossary'}
+        </button>
+
+        <button
+          type="button"
+          className={styles.iconBtn}
           disabled={!state.url && !state.lastUrl}
           aria-label={isZh ? '在浏览器中打开' : 'Open in Browser'}
           title={isZh ? '在系统浏览器中打开 (⌘/Ctrl+Shift+O)' : 'Open in default browser'}

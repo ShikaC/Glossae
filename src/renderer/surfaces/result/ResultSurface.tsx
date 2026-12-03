@@ -4,9 +4,11 @@ import type {
   AiStartedPayload,
   AnswerPayload,
   AppError,
+  DraftEntryView,
   ModelActionId,
   ResultOpenPayload,
   RuntimeConfigView,
+  SinkReport,
 } from '@contracts/types'
 import { DocumentAttachmentCard } from '@renderer/components/DocumentAttachmentCard'
 import { getMessages } from '@renderer/i18n/index'
@@ -154,9 +156,13 @@ export function ResultSurface() {
   const [expandedCaptureImage, setExpandedCaptureImage] = useState(false)
   const [followUpText, setFollowUpText] = useState('')
   const [followUpWebSearch, setFollowUpWebSearch] = useState(false)
+  const [activeDraft, setActiveDraft] = useState<DraftEntryView | null>(null)
+  const [draftError, setDraftError] = useState<AppError | null>(null)
+  const [sinkReport, setSinkReport] = useState<SinkReport | null>(null)
   const [toast, setToast] = useState<string | null>(null)
 
   const currentRequestIdRef = useRef<string | null>(null)
+  const activeDraftIdRef = useRef<string | null>(null)
   const pendingFollowUpTextRef = useRef<string | null>(null)
   const threadEndRef = useRef<HTMLDivElement | null>(null)
   const configRef = useRef<RuntimeConfigView | null>(null)
@@ -198,6 +204,10 @@ export function ResultSurface() {
         setBaseRequestId(payload.requestId)
         setExpandedCaptureImage(false)
         setFollowUpText('')
+        setActiveDraft(null)
+        activeDraftIdRef.current = null
+        setDraftError(null)
+        setSinkReport(null)
         const curCfg = configRef.current
         setFollowUpWebSearch(
           Boolean(curCfg?.search.webSearch.enabled && curCfg.search.webSearch.trigger === 'auto'),
@@ -360,6 +370,22 @@ export function ResultSurface() {
       )
     })
 
+    const unsubDraftCreated = window.glossae.on('draft:create', (payload) => {
+      if ('draft' in payload) {
+        setActiveDraft(payload.draft)
+        activeDraftIdRef.current = payload.draft.id
+        setDraftError(null)
+      } else {
+        setDraftError(payload.error)
+      }
+    })
+
+    const unsubSinkStatus = window.glossae.on('knowledge:sinkStatus', (report) => {
+      if (activeDraftIdRef.current && report.draftId === activeDraftIdRef.current) {
+        setSinkReport(report)
+      }
+    })
+
     return () => {
       active = false
       delete document.documentElement.dataset.transparent
@@ -369,6 +395,8 @@ export function ResultSurface() {
       unsubDelta()
       unsubDone()
       unsubError()
+      unsubDraftCreated()
+      unsubSinkStatus()
     }
   }, [])
 
@@ -605,6 +633,71 @@ export function ResultSurface() {
     } catch (err) {
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '保存原图失败' : 'Failed to save image'))
+    }
+  }
+
+  async function handleOpenReview(): Promise<void> {
+    if (!activeDraft) return
+    try {
+      await window.glossae.invoke('draft:open', { draftId: activeDraft.id })
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '打开审核窗口失败' : 'Failed to open review'))
+    }
+  }
+
+  async function handleCreateRevisionAndReview(): Promise<void> {
+    if (!openPayload) return
+    try {
+      const { draftId } = await window.glossae.invoke('draft:createRevision', {
+        requestId: openPayload.requestId,
+      })
+      activeDraftIdRef.current = draftId
+      await window.glossae.invoke('draft:open', { draftId })
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '更新术语草稿失败' : 'Failed to update term draft'))
+    }
+  }
+
+  async function handleOpenKnowledge(): Promise<void> {
+    const q = firstTurn?.answer?.title?.trim() || openPayload?.view.selectionPreview?.trim() || ''
+    try {
+      await window.glossae.invoke('knowledge:open', {
+        view: 'entries',
+        ...(q ? { query: q } : {}),
+      })
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '打开术语库失败' : 'Failed to open knowledge base'))
+    }
+  }
+
+  async function handleRetrySinkInResult(): Promise<void> {
+    if (!sinkReport) return
+    try {
+      const next = await window.glossae.invoke('knowledge:retrySink', {
+        entryId: sinkReport.entryId,
+      })
+      setSinkReport(next)
+      showToast(isZh ? '已重试写入' : 'Sink retried')
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '重试写入失败' : 'Retry failed'))
+    }
+  }
+
+  async function handleStopRetryInResult(): Promise<void> {
+    if (!sinkReport) return
+    try {
+      const next = await window.glossae.invoke('knowledge:stopRetry', {
+        entryId: sinkReport.entryId,
+      })
+      setSinkReport(next)
+      showToast(isZh ? '已停止重试，JSONL 已保留' : 'Retry stopped')
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '停止重试失败' : 'Stop retry failed'))
     }
   }
 
@@ -1225,6 +1318,65 @@ export function ResultSurface() {
 
         {(streaming || canRetry || Boolean(activeAnswer)) && (
           <footer className={styles.footer}>
+            {sinkReport && (
+              <div className={styles.metaRow} style={{ marginBottom: 6 }}>
+                {(() => {
+                  const okCount = sinkReport.results.filter((r) => r.status === 'ok').length
+                  const total = sinkReport.results.length
+                  const failedNames = sinkReport.results
+                    .filter((r) => r.status === 'failed' || r.status === 'blocked')
+                    .map((r) => r.sink)
+                  const summaryText =
+                    okCount === total
+                      ? isZh
+                        ? `已写入知识库（${okCount}/${total}）`
+                        : `Saved (${okCount}/${total})`
+                      : isZh
+                        ? `已写入 ${okCount}/${total}，${failedNames.join('/')} 待处理`
+                        : `Saved ${okCount}/${total}, ${failedNames.join('/')} pending`
+                  const hasRetryable = sinkReport.results.some(
+                    (r) => r.status === 'failed' || r.status === 'blocked',
+                  )
+                  const hasPendingOrFailed = sinkReport.results.some(
+                    (r) => r.status === 'pending' || r.status === 'failed',
+                  )
+                  return (
+                    <>
+                      <span
+                        className={`${styles.badge} ${okCount < total ? styles.badgeWarn : ''}`}
+                      >
+                        {summaryText}
+                      </span>
+                      {hasRetryable && (
+                        <button
+                          type="button"
+                          className={styles.btn}
+                          onClick={() => void handleRetrySinkInResult()}
+                        >
+                          {isZh ? '重试写入' : 'Retry Write'}
+                        </button>
+                      )}
+                      {okCount > 0 && hasPendingOrFailed && (
+                        <button
+                          type="button"
+                          className={styles.btn}
+                          onClick={() => void handleStopRetryInResult()}
+                        >
+                          {isZh ? '停止重试' : 'Stop Retry'}
+                        </button>
+                      )}
+                    </>
+                  )
+                })()}
+              </div>
+            )}
+            {draftError && (
+              <div className={styles.metaRow} style={{ marginBottom: 6 }}>
+                <span className={`${styles.badge} ${styles.badgeWarn}`}>
+                  {draftError.code}: {draftError.message}
+                </span>
+              </div>
+            )}
             <div className={styles.actions}>
               {streaming ? (
                 <button
@@ -1245,6 +1397,29 @@ export function ResultSurface() {
                       {isZh ? '重试' : 'Retry'}
                     </button>
                   )}
+                  {activeAnswer &&
+                    !activeAnswer.interrupted &&
+                    activeDraft &&
+                    activeTurn.requestKind === 'first' && (
+                      <button
+                        type="button"
+                        className={`${styles.btn} ${styles.btnPrimary}`}
+                        onClick={() => void handleOpenReview()}
+                      >
+                        {isZh ? '审核并保存' : 'Review & Save'}
+                      </button>
+                    )}
+                  {activeAnswer &&
+                    !activeAnswer.interrupted &&
+                    activeTurn.requestKind === 'followUp' && (
+                      <button
+                        type="button"
+                        className={`${styles.btn} ${styles.btnPrimary}`}
+                        onClick={() => void handleCreateRevisionAndReview()}
+                      >
+                        {isZh ? '更新术语' : 'Update Term'}
+                      </button>
+                    )}
                   <button
                     type="button"
                     className={styles.btn}
@@ -1252,6 +1427,15 @@ export function ResultSurface() {
                   >
                     {isZh ? '联网查证' : 'Verify on Web'}
                   </button>
+                  {activeAnswer && (
+                    <button
+                      type="button"
+                      className={styles.btn}
+                      onClick={() => void handleOpenKnowledge()}
+                    >
+                      {isZh ? '查术语库' : 'Glossary'}
+                    </button>
+                  )}
                 </>
               )}
             </div>

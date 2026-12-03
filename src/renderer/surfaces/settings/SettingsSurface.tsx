@@ -1816,10 +1816,11 @@ export function SettingsSurface({
                 <button
                   type="button"
                   className={`${styles.btn} ${styles.btnSm}`}
-                  disabled
-                  title={isZh ? '将在 M4 知识库里程碑开放应用内浏览与审核' : 'Available in M4'}
+                  onClick={() =>
+                    void window.glossae.invoke('workspace:open', { view: 'knowledge' })
+                  }
                 >
-                  {isZh ? '在应用内查看词条（M4）' : 'Browse Entries (M4)'}
+                  {isZh ? '在应用内查看词条' : 'Browse Entries'}
                 </button>
               </div>
               <span className={styles.hint}>
@@ -1873,10 +1874,24 @@ export function SettingsSurface({
                 <button
                   type="button"
                   className={`${styles.btn} ${styles.btnSm}`}
-                  disabled
-                  title={isZh ? '将在 M4 知识库里程碑支持按需一键导出' : 'Available in M4'}
+                  disabled={saving}
+                  onClick={async () => {
+                    try {
+                      const rebuilt = await window.glossae.invoke('knowledge:rebuild')
+                      setSettings((prev) => (prev ? { ...prev, knowledgeStatus: rebuilt } : prev))
+                      showToast(
+                        'success',
+                        isZh
+                          ? `检索索引已重建（共 ${rebuilt.entryCount} 条词条）`
+                          : `Index rebuilt (${rebuilt.entryCount} entries)`,
+                      )
+                    } catch (err) {
+                      const appErr = err as AppError
+                      showToast('error', appErr.message ?? '重建索引失败')
+                    }
+                  }}
                 >
-                  {isZh ? '立即导出（M4）' : 'Export Now (M4)'}
+                  {isZh ? '重建检索索引' : 'Rebuild Index'}
                 </button>
               </div>
               <span className={styles.hint}>

@@ -1,6 +1,8 @@
 import { WINDOW_SURFACES, type WindowSurface } from '@contracts/channels'
 import { CaptureSurface } from '@renderer/surfaces/capture/CaptureSurface'
+import { KnowledgeSurface } from '@renderer/surfaces/knowledge/KnowledgeSurface'
 import { ResultSurface } from '@renderer/surfaces/result/ResultSurface'
+import { ReviewSurface } from '@renderer/surfaces/review/ReviewSurface'
 import { SearchSurface } from '@renderer/surfaces/search/SearchSurface'
 import { RuntimeSkeletonSurface } from '@renderer/surfaces/skeleton/RuntimeSkeletonSurface'
 import { ToolbarSurface } from '@renderer/surfaces/toolbar/ToolbarSurface'
@@ -31,6 +33,12 @@ export function App() {
   }
   if (surface === 'capture') {
     return <CaptureSurface />
+  }
+  if (surface === 'knowledge') {
+    return <KnowledgeSurface />
+  }
+  if (surface === 'review') {
+    return <ReviewSurface />
   }
   return <RuntimeSkeletonSurface surface={surface} />
 }

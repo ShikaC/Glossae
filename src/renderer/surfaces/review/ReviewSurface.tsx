@@ -1,0 +1,828 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  buildObsidianCandidateFileNames,
+  renderNewObsidianNote,
+  renderObsidianSubfolder,
+} from '@contracts/facade'
+import type {
+  AppError,
+  DraftEntryView,
+  GlossaryEntry,
+  MergeMode,
+  ReviewFieldError,
+  RuntimeConfigView,
+  SinkReport,
+  SinkTarget,
+} from '@contracts/types'
+import { getMessages } from '@renderer/i18n/index'
+import styles from './ReviewSurface.module.css'
+
+/**
+ * 独立术语审核窗口（M4 · 720 × 720 单实例，PROJECT-SPEC.md 6.7.1 / AC-08 / AC-09 / AC-14 / AC-57 / AC-68）：
+ * - 接收 draft:init { draftId } 后立即调用 draft:get 与 knowledge:getSinkStatus 完成 2 秒握手
+ * - 支持编辑术语、领域、核心含义、要点与证据片段，失焦或确认前通过 draft:update 落入草稿队列
+ * - 命中同词同域条目时展示已有含义与出现次数，支持在“合并证据”与“新建独立条目”间切换
+ * - 展示冻结的写入目标状态（JSONL / Obsidian / SQLite）以及重试 / 停止重试 / 结束处理操作
+ */
+
+function statusLabel(status: DraftEntryView['status'], isZh: boolean): string {
+  switch (status) {
+    case 'draft':
+      return isZh ? '待审核' : 'Pending Review'
+    case 'approved':
+      return isZh ? '写入中' : 'Approved'
+    case 'written':
+      return isZh ? '已收录' : 'Written'
+    case 'partial':
+      return isZh ? '部分写入（待处理）' : 'Partial'
+    case 'failed':
+      return isZh ? '写入失败' : 'Failed'
+    case 'rejected':
+      return isZh ? '已放弃' : 'Rejected'
+  }
+}
+
+function sinkStatusLabel(status: SinkReport['results'][number]['status'], isZh: boolean): string {
+  switch (status) {
+    case 'ok':
+      return isZh ? '已写入' : 'OK'
+    case 'pending':
+      return isZh ? '待写入' : 'Pending'
+    case 'failed':
+      return isZh ? '写入失败（待重试）' : 'Failed'
+    case 'blocked':
+      return isZh ? '已阻断（需手动处理）' : 'Blocked'
+  }
+}
+
+function sinkLabel(sink: SinkTarget): string {
+  switch (sink) {
+    case 'jsonl':
+      return 'JSONL'
+    case 'obsidian':
+      return 'Obsidian'
+    case 'sqlite':
+      return 'SQLite'
+  }
+}
+
+export function ReviewSurface() {
+  const [config, setConfig] = useState<RuntimeConfigView | null>(null)
+  const [draft, setDraft] = useState<DraftEntryView | null>(null)
+  const [duplicateEntry, setDuplicateEntry] = useState<GlossaryEntry | null>(null)
+  const [sinkReport, setSinkReport] = useState<SinkReport | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [fieldError, setFieldError] = useState<ReviewFieldError | null>(null)
+  const [toast, setToast] = useState<string | null>(null)
+
+  // 可编辑表单本地状态（切换 draftId 时由 loadDraft 重置）
+  const [term, setTerm] = useState('')
+  const [domain, setDomain] = useState('')
+  const [coreMeaning, setCoreMeaning] = useState('')
+  const [keyPointsText, setKeyPointsText] = useState('')
+  const [evidenceQuote, setEvidenceQuote] = useState('')
+  const [mergeMode, setMergeMode] = useState<MergeMode>('create')
+  const [dirty, setDirty] = useState(false)
+
+  const activeDraftIdRef = useRef<string | null>(null)
+
+  const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
+  const isZh = locale === 'zh-CN'
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg)
+    window.setTimeout(() => {
+      setToast((prev) => (prev === msg ? null : prev))
+    }, 3200)
+  }, [])
+
+  const applyDraftToForm = useCallback((next: DraftEntryView) => {
+    setDraft(next)
+    setTerm(next.review.term)
+    setDomain(next.review.domain ?? '')
+    setCoreMeaning(next.review.coreMeaning)
+    setKeyPointsText(next.review.keyPoints.join('\n'))
+    setEvidenceQuote(next.review.evidenceQuote)
+    setMergeMode(next.mergeMode)
+    setDirty(false)
+    setFieldError(null)
+  }, [])
+
+  const loadDuplicateEntry = useCallback(async (entryId: string | null) => {
+    if (!entryId) {
+      setDuplicateEntry(null)
+      return
+    }
+    try {
+      const entry = await window.glossae.invoke('knowledge:getEntry', { entryId })
+      setDuplicateEntry(entry)
+    } catch {
+      setDuplicateEntry(null)
+    }
+  }, [])
+
+  const loadDraft = useCallback(
+    async (draftId: string) => {
+      activeDraftIdRef.current = draftId
+      setLoading(true)
+      setLoadError(null)
+      try {
+        const [loadedDraft, report] = await Promise.all([
+          window.glossae.invoke('draft:get', { draftId }),
+          window.glossae.invoke('knowledge:getSinkStatus', { draftId }),
+        ])
+        if (activeDraftIdRef.current !== draftId) return
+        applyDraftToForm(loadedDraft)
+        setSinkReport(report)
+        await loadDuplicateEntry(loadedDraft.duplicateOf)
+      } catch (err) {
+        if (activeDraftIdRef.current !== draftId) return
+        const appErr = err as AppError
+        setLoadError(appErr.message || '加载草稿失败')
+      } finally {
+        if (activeDraftIdRef.current === draftId) {
+          setLoading(false)
+        }
+      }
+    },
+    [applyDraftToForm, loadDuplicateEntry],
+  )
+
+  useEffect(() => {
+    let alive = true
+    void window.glossae
+      .invoke('app:getRuntimeConfig')
+      .then((cfg) => {
+        if (alive) setConfig(cfg)
+      })
+      .catch(() => undefined)
+
+    const unsubCfg = window.glossae.on('app:runtimeConfigChanged', (next) => {
+      setConfig(next)
+    })
+
+    const unsubInit = window.glossae.on('draft:init', ({ draftId }) => {
+      void loadDraft(draftId)
+    })
+
+    const unsubSink = window.glossae.on('knowledge:sinkStatus', (report) => {
+      if (activeDraftIdRef.current && report.draftId === activeDraftIdRef.current) {
+        setSinkReport(report)
+        void window.glossae
+          .invoke('draft:get', { draftId: report.draftId })
+          .then((latest) => {
+            if (activeDraftIdRef.current === report.draftId) {
+              setDraft(latest)
+            }
+          })
+          .catch(() => undefined)
+      }
+    })
+
+    return () => {
+      alive = false
+      unsubCfg()
+      unsubInit()
+      unsubSink()
+    }
+  }, [loadDraft])
+
+  useEffect(() => {
+    document.documentElement.lang = locale
+    if (config) {
+      const prefersDark =
+        typeof window !== 'undefined' &&
+        window.matchMedia &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches
+      document.documentElement.dataset.theme =
+        config.theme === 'system' ? (prefersDark ? 'dark' : 'light') : config.theme
+    }
+  }, [locale, config])
+
+  const parsedKeyPoints = useMemo(
+    () =>
+      keyPointsText
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0),
+    [keyPointsText],
+  )
+
+  const persistDraftEdits = useCallback(
+    async (override?: { mergeMode?: MergeMode }): Promise<DraftEntryView | null> => {
+      if (!draft || draft.status !== 'draft') return draft
+      try {
+        const updated = await window.glossae.invoke('draft:update', {
+          draftId: draft.id,
+          patch: {
+            term,
+            domain: domain.trim() ? domain.trim() : null,
+            coreMeaning,
+            keyPoints: parsedKeyPoints,
+            evidenceQuote,
+            mergeMode: override?.mergeMode ?? mergeMode,
+          },
+        })
+        setDraft(updated)
+        setMergeMode(updated.mergeMode)
+        setDirty(false)
+        await loadDuplicateEntry(updated.duplicateOf)
+        return updated
+      } catch (err) {
+        const appErr = err as AppError
+        showToast(appErr.message || (isZh ? '保存草稿修改失败' : 'Failed to save draft changes'))
+        return null
+      }
+    },
+    [
+      coreMeaning,
+      domain,
+      draft,
+      evidenceQuote,
+      isZh,
+      loadDuplicateEntry,
+      mergeMode,
+      parsedKeyPoints,
+      showToast,
+      term,
+    ],
+  )
+
+  async function handleApprove(): Promise<void> {
+    if (!draft || draft.status !== 'draft') return
+    setBusy(true)
+    setFieldError(null)
+    try {
+      const latest = dirty ? await persistDraftEdits() : draft
+      if (!latest) return
+      const res = await window.glossae.invoke('knowledge:approve', { draftIds: [latest.id] })
+      if (res.invalid.length > 0) {
+        setFieldError(res.invalid[0]!)
+        showToast(res.invalid[0]!.message)
+        return
+      }
+      if (res.reports.length > 0) {
+        const report = res.reports[0]!
+        setSinkReport(report)
+        const refreshed = await window.glossae.invoke('draft:get', { draftId: latest.id })
+        applyDraftToForm(refreshed)
+        const okCount = report.results.filter((r) => r.status === 'ok').length
+        const total = report.results.length
+        showToast(
+          okCount === total
+            ? isZh
+              ? `已成功写入知识库（${okCount}/${total}）`
+              : `Saved to knowledge base (${okCount}/${total})`
+            : isZh
+              ? `部分目标未完成（已写入 ${okCount}/${total}），请查看下方状态`
+              : `Partial write (${okCount}/${total})`,
+        )
+      }
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '确认写入失败' : 'Approve failed'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleReject(): Promise<void> {
+    if (!draft) return
+    setBusy(true)
+    try {
+      const updated = await window.glossae.invoke('draft:reject', { draftId: draft.id })
+      applyDraftToForm(updated)
+      setSinkReport(null)
+      showToast(isZh ? '已放弃该草稿' : 'Draft rejected')
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '操作失败' : 'Action failed'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleRetrySink(): Promise<void> {
+    if (!sinkReport) return
+    setBusy(true)
+    try {
+      const report = await window.glossae.invoke('knowledge:retrySink', {
+        entryId: sinkReport.entryId,
+      })
+      setSinkReport(report)
+      if (draft) {
+        const latest = await window.glossae.invoke('draft:get', { draftId: draft.id })
+        setDraft(latest)
+      }
+      showToast(isZh ? '已执行重试写入' : 'Sink retry finished')
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '重试失败' : 'Retry failed'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleStopRetry(): Promise<void> {
+    if (!sinkReport) return
+    setBusy(true)
+    try {
+      const report = await window.glossae.invoke('knowledge:stopRetry', {
+        entryId: sinkReport.entryId,
+      })
+      setSinkReport(report)
+      showToast(isZh ? '已停止重试，已写入的 JSONL 条目已保留' : 'Retry stopped')
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '停止重试失败' : 'Stop retry failed'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const previewInfo = useMemo(() => {
+    if (!draft) return null
+    const nowIso = draft.updatedAt
+    const previewEntry: GlossaryEntry = {
+      id: draft.duplicateOf ?? draft.id,
+      term: term.trim() || draft.review.term || 'term',
+      normalizedTerm: (term.trim() || draft.review.term || 'term').toLowerCase(),
+      domain: domain.trim() ? domain.trim() : null,
+      action: draft.action,
+      kind: draft.answer.kind,
+      coreMeaning: coreMeaning.trim() || draft.review.coreMeaning,
+      keyPoints: parsedKeyPoints,
+      evidenceQuote: evidenceQuote.trim(),
+      sourceUrl: draft.sourceUrl,
+      sourceApp: draft.sourceApp,
+      sourceTitle: draft.sourceTitle,
+      capturedAt: draft.capturedAt,
+      reviewedAt: nowIso,
+      draftId: draft.id,
+      model: draft.model,
+      confidence: draft.answer.confidence,
+      alternatives: draft.answer.alternatives,
+      createdAt: duplicateEntry?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+      occurrences: [
+        ...(mergeMode === 'merge' && duplicateEntry ? duplicateEntry.occurrences : []),
+        {
+          id: 'preview',
+          evidenceQuote: evidenceQuote.trim(),
+          sourceUrl: draft.sourceUrl,
+          sourceApp: draft.sourceApp,
+          sourceTitle: draft.sourceTitle,
+          capturedAt: draft.capturedAt,
+          reviewedAt: nowIso,
+          draftId: draft.id,
+          model: draft.model,
+          confidence: draft.answer.confidence,
+        },
+      ],
+      revisions: duplicateEntry?.revisions ?? [],
+    }
+    const folderTemplate = config?.knowledge.obsidian.folder ?? 'Glossae'
+    const fileTemplate = config?.knowledge.obsidian.fileNameTemplate ?? '{{term}}.md'
+    const subfolder = renderObsidianSubfolder(folderTemplate, previewEntry.domain)
+    const fileName =
+      buildObsidianCandidateFileNames({
+        template: fileTemplate,
+        term: previewEntry.term,
+        domain: previewEntry.domain,
+      })[0] ?? 'term.md'
+    return {
+      relativePath: `${subfolder}/${fileName}`,
+      markdown: renderNewObsidianNote(previewEntry),
+    }
+  }, [
+    config?.knowledge.obsidian.fileNameTemplate,
+    config?.knowledge.obsidian.folder,
+    coreMeaning,
+    domain,
+    draft,
+    duplicateEntry,
+    evidenceQuote,
+    mergeMode,
+    parsedKeyPoints,
+    term,
+  ])
+
+  const isEditable = draft?.status === 'draft'
+  const canRetrySink = Boolean(
+    sinkReport &&
+    sinkReport.results.some(
+      (r) => r.status === 'failed' || r.status === 'blocked' || r.status === 'pending',
+    ),
+  )
+  const canStopRetry = Boolean(
+    draft?.status === 'partial' &&
+    sinkReport &&
+    sinkReport.results.some((r) => r.status === 'pending' || r.status === 'failed'),
+  )
+  const canFinishPartial = Boolean(
+    draft?.status === 'partial' &&
+    sinkReport &&
+    sinkReport.results.every((r) => r.status === 'ok' || r.status === 'blocked'),
+  )
+  const canRejectDraft = Boolean(
+    draft &&
+    (draft.status === 'draft' ||
+      draft.status === 'failed' ||
+      canFinishPartial ||
+      (draft.status === 'approved' &&
+        (!sinkReport || sinkReport.results.every((r) => r.status !== 'ok')))),
+  )
+
+  return (
+    <div className={styles.page}>
+      <header className={styles.header}>
+        <div className={styles.headerLeft}>
+          <h1 className={styles.title}>{isZh ? '术语审核与收录' : 'Glossary Review'}</h1>
+          {draft && (
+            <>
+              <span
+                className={`${styles.badge} ${
+                  draft.status === 'written'
+                    ? styles.badgeOk
+                    : draft.status === 'partial'
+                      ? styles.badgeWarn
+                      : draft.status === 'failed'
+                        ? styles.badgeDanger
+                        : styles.badgePrimary
+                }`}
+              >
+                {statusLabel(draft.status, isZh)}
+              </span>
+              <span className={styles.badge}>
+                {draft.draftKind === 'revision'
+                  ? isZh
+                    ? '修订草稿'
+                    : 'Revision'
+                  : isZh
+                    ? '自动草稿'
+                    : 'Auto Draft'}
+              </span>
+              <span className={styles.badge}>{draft.answer.kind}</span>
+            </>
+          )}
+        </div>
+        <button type="button" className={styles.btn} onClick={() => window.close()}>
+          {isZh ? '暂不保存' : 'Close'}
+        </button>
+      </header>
+
+      {loading && (
+        <div className={styles.emptyState}>{isZh ? '正在加载词条草稿…' : 'Loading draft…'}</div>
+      )}
+
+      {!loading && loadError && (
+        <div className={styles.emptyState} role="alert">
+          {loadError}
+        </div>
+      )}
+
+      {!loading && !loadError && !draft && (
+        <div className={styles.emptyState}>
+          {isZh ? '等待选择待审核词条…' : 'Waiting for draft…'}
+        </div>
+      )}
+
+      {!loading && draft && (
+        <>
+          <main className={styles.body}>
+            {duplicateEntry && (
+              <section
+                className={styles.dupBanner}
+                aria-label={isZh ? '重复词条提示' : 'Duplicate entry'}
+              >
+                <div className={styles.dupTitle}>
+                  {isZh
+                    ? `检测到同词同域已有词条「${duplicateEntry.term}」（已记录 ${duplicateEntry.occurrences.length} 次出现）`
+                    : `Existing entry matched: "${duplicateEntry.term}" (${duplicateEntry.occurrences.length} occurrences)`}
+                </div>
+                <p className={styles.dupPreview}>
+                  {isZh ? '已有核心含义：' : 'Existing meaning: '}
+                  {duplicateEntry.coreMeaning}
+                </p>
+                {isEditable && (
+                  <div className={styles.radioRow}>
+                    <label className={styles.radioLabel}>
+                      <input
+                        type="radio"
+                        name="mergeMode"
+                        checked={mergeMode === 'merge'}
+                        onChange={() => {
+                          setMergeMode('merge')
+                          void persistDraftEdits({ mergeMode: 'merge' })
+                        }}
+                      />
+                      <span>
+                        {isZh ? '合并证据到已有词条（推荐）' : 'Merge into existing entry'}
+                      </span>
+                    </label>
+                    <label className={styles.radioLabel}>
+                      <input
+                        type="radio"
+                        name="mergeMode"
+                        checked={mergeMode === 'create'}
+                        onChange={() => {
+                          setMergeMode('create')
+                          void persistDraftEdits({ mergeMode: 'create' })
+                        }}
+                      />
+                      <span>
+                        {isZh
+                          ? '新建独立条目（需填写不同领域）'
+                          : 'Create separate entry (new domain)'}
+                      </span>
+                    </label>
+                  </div>
+                )}
+                {fieldError?.field === 'mergeMode' && (
+                  <span className={styles.fieldError}>{fieldError.message}</span>
+                )}
+              </section>
+            )}
+
+            <section className={styles.card}>
+              <h2 className={styles.cardTitle}>{isZh ? '基本信息与释义' : 'Term & Meaning'}</h2>
+              <div className={styles.gridTwo}>
+                <label className={styles.field}>
+                  <span className={styles.label}>{isZh ? '术语 / 标题' : 'Term'}</span>
+                  <input
+                    className={`${styles.input} ${fieldError?.field === 'term' ? styles.inputError : ''}`}
+                    aria-label={isZh ? '术语' : 'Term'}
+                    disabled={!isEditable}
+                    value={term}
+                    onChange={(e) => {
+                      setTerm(e.target.value)
+                      setDirty(true)
+                    }}
+                    onBlur={() => void persistDraftEdits()}
+                  />
+                  {fieldError?.field === 'term' && (
+                    <span className={styles.fieldError}>{fieldError.message}</span>
+                  )}
+                </label>
+
+                <label className={styles.field}>
+                  <span className={styles.label}>
+                    {isZh ? '领域 / 站点（可选）' : 'Domain (optional)'}
+                  </span>
+                  <input
+                    className={`${styles.input} ${fieldError?.field === 'domain' ? styles.inputError : ''}`}
+                    aria-label={isZh ? '领域' : 'Domain'}
+                    disabled={!isEditable}
+                    placeholder={isZh ? '留空归入通用领域' : 'Leave empty for general'}
+                    value={domain}
+                    onChange={(e) => {
+                      setDomain(e.target.value)
+                      setDirty(true)
+                    }}
+                    onBlur={() => void persistDraftEdits()}
+                  />
+                  {fieldError?.field === 'domain' && (
+                    <span className={styles.fieldError}>{fieldError.message}</span>
+                  )}
+                </label>
+              </div>
+
+              <label className={styles.field}>
+                <span className={styles.label}>{isZh ? '核心含义' : 'Core Meaning'}</span>
+                <textarea
+                  className={`${styles.textarea} ${fieldError?.field === 'coreMeaning' ? styles.inputError : ''}`}
+                  aria-label={isZh ? '核心含义' : 'Core Meaning'}
+                  rows={4}
+                  disabled={!isEditable}
+                  value={coreMeaning}
+                  onChange={(e) => {
+                    setCoreMeaning(e.target.value)
+                    setDirty(true)
+                  }}
+                  onBlur={() => void persistDraftEdits()}
+                />
+                {fieldError?.field === 'coreMeaning' && (
+                  <span className={styles.fieldError}>{fieldError.message}</span>
+                )}
+              </label>
+
+              <label className={styles.field}>
+                <span className={styles.label}>
+                  {isZh ? '要点（每行一条，最多 12 条）' : 'Key Points (one per line, max 12)'}
+                </span>
+                <textarea
+                  className={`${styles.textarea} ${fieldError?.field === 'keyPoints' ? styles.inputError : ''}`}
+                  aria-label={isZh ? '要点' : 'Key Points'}
+                  rows={3}
+                  disabled={!isEditable}
+                  value={keyPointsText}
+                  onChange={(e) => {
+                    setKeyPointsText(e.target.value)
+                    setDirty(true)
+                  }}
+                  onBlur={() => void persistDraftEdits()}
+                />
+                {fieldError?.field === 'keyPoints' && (
+                  <span className={styles.fieldError}>{fieldError.message}</span>
+                )}
+              </label>
+
+              <label className={styles.field}>
+                <span className={styles.label}>{isZh ? '证据片段' : 'Evidence Quote'}</span>
+                <textarea
+                  className={`${styles.textarea} ${fieldError?.field === 'evidenceQuote' ? styles.inputError : ''}`}
+                  aria-label={isZh ? '证据片段' : 'Evidence Quote'}
+                  rows={2}
+                  disabled={!isEditable}
+                  value={evidenceQuote}
+                  onChange={(e) => {
+                    setEvidenceQuote(e.target.value)
+                    setDirty(true)
+                  }}
+                  onBlur={() => void persistDraftEdits()}
+                />
+                {fieldError?.field === 'evidenceQuote' && (
+                  <span className={styles.fieldError}>{fieldError.message}</span>
+                )}
+              </label>
+            </section>
+
+            <section className={styles.card}>
+              <h2 className={styles.cardTitle}>{isZh ? '写入目标与状态' : 'Write Targets'}</h2>
+              <div className={styles.sinkList}>
+                {sinkReport ? (
+                  sinkReport.results.map((item) => (
+                    <div key={item.sink} className={styles.sinkRow}>
+                      <div>
+                        <span className={styles.sinkName}>{sinkLabel(item.sink)}</span>
+                        {item.code && <span className={styles.sinkPath}> · {item.code}</span>}
+                      </div>
+                      <span
+                        className={`${styles.badge} ${
+                          item.status === 'ok'
+                            ? styles.badgeOk
+                            : item.status === 'blocked'
+                              ? styles.badgeWarn
+                              : item.status === 'failed'
+                                ? styles.badgeDanger
+                                : styles.badgePrimary
+                        }`}
+                      >
+                        {sinkStatusLabel(item.status, isZh)}
+                      </span>
+                    </div>
+                  ))
+                ) : (
+                  <>
+                    <div className={styles.sinkRow}>
+                      <span className={styles.sinkName}>JSONL</span>
+                      <span className={styles.sinkPath}>
+                        {config?.knowledge.jsonlPath ?? 'glossary.jsonl'}
+                      </span>
+                      <span className={`${styles.badge} ${styles.badgeOk}`}>
+                        {isZh ? '始终启用' : 'Always On'}
+                      </span>
+                    </div>
+                    <div className={styles.sinkRow}>
+                      <span className={styles.sinkName}>Obsidian</span>
+                      <span className={styles.sinkPath}>
+                        {config?.knowledge.obsidian.enabled
+                          ? `${config.knowledge.obsidian.vaultPath ?? ''} / ${previewInfo?.relativePath ?? ''}`
+                          : isZh
+                            ? '当前未启用（可在设置中开启）'
+                            : 'Disabled'}
+                      </span>
+                      <span
+                        className={`${styles.badge} ${
+                          config?.knowledge.obsidian.enabled ? styles.badgeOk : ''
+                        }`}
+                      >
+                        {config?.knowledge.obsidian.enabled
+                          ? isZh
+                            ? '已启用'
+                            : 'Enabled'
+                          : isZh
+                            ? '未启用'
+                            : 'Off'}
+                      </span>
+                    </div>
+                    <div className={styles.sinkRow}>
+                      <span className={styles.sinkName}>SQLite FTS5</span>
+                      <span className={styles.sinkPath}>glossary.db</span>
+                      <span
+                        className={`${styles.badge} ${
+                          config?.knowledge.sqlite.enabled ? styles.badgeOk : ''
+                        }`}
+                      >
+                        {config?.knowledge.sqlite.enabled
+                          ? isZh
+                            ? '已启用'
+                            : 'Enabled'
+                          : isZh
+                            ? '未启用'
+                            : 'Off'}
+                      </span>
+                    </div>
+                  </>
+                )}
+              </div>
+            </section>
+
+            <section className={styles.card}>
+              <h2 className={styles.cardTitle}>{isZh ? '来源信息' : 'Source'}</h2>
+              <div className={styles.metaGrid}>
+                <div className={styles.metaItem}>
+                  <span className={styles.label}>{isZh ? '来源应用' : 'Source App'}</span>
+                  <span className={styles.metaValue}>{draft.sourceApp || '—'}</span>
+                </div>
+                <div className={styles.metaItem}>
+                  <span className={styles.label}>{isZh ? '窗口标题' : 'Window Title'}</span>
+                  <span className={styles.metaValue}>{draft.sourceTitle || '—'}</span>
+                </div>
+                <div className={styles.metaItem}>
+                  <span className={styles.label}>{isZh ? '页面链接' : 'Source URL'}</span>
+                  <span className={styles.metaValue}>{draft.sourceUrl || '—'}</span>
+                </div>
+                <div className={styles.metaItem}>
+                  <span className={styles.label}>
+                    {isZh ? '捕获时间 / 模型' : 'Captured / Model'}
+                  </span>
+                  <span className={styles.metaValue}>
+                    {draft.capturedAt.slice(0, 19).replace('T', ' ')} · {draft.model}
+                  </span>
+                </div>
+              </div>
+            </section>
+
+            {previewInfo && (
+              <details className={styles.previewDetails}>
+                <summary className={styles.previewSummary}>
+                  {isZh
+                    ? `Obsidian 笔记预览（${previewInfo.relativePath}）`
+                    : `Obsidian Note Preview (${previewInfo.relativePath})`}
+                </summary>
+                <pre className={styles.previewPre}>{previewInfo.markdown}</pre>
+              </details>
+            )}
+          </main>
+
+          <footer className={styles.footer}>
+            <div className={styles.footerGroup}>
+              {canRejectDraft && (
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnDanger}`}
+                  disabled={busy}
+                  onClick={() => void handleReject()}
+                >
+                  {canFinishPartial ? (isZh ? '结束处理' : 'Finish') : isZh ? '丢弃' : 'Discard'}
+                </button>
+              )}
+              {canStopRetry && (
+                <button
+                  type="button"
+                  className={styles.btn}
+                  disabled={busy}
+                  onClick={() => void handleStopRetry()}
+                >
+                  {isZh ? '停止重试' : 'Stop Retry'}
+                </button>
+              )}
+            </div>
+
+            <div className={styles.footerGroup}>
+              {canRetrySink && (
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnPrimary}`}
+                  disabled={busy}
+                  onClick={() => void handleRetrySink()}
+                >
+                  {isZh ? '重试写入' : 'Retry Write'}
+                </button>
+              )}
+              {isEditable && (
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnPrimary}`}
+                  disabled={busy}
+                  onClick={() => void handleApprove()}
+                >
+                  {isZh ? '确认写入' : 'Approve & Save'}
+                </button>
+              )}
+            </div>
+          </footer>
+        </>
+      )}
+
+      {toast && (
+        <div className={styles.toast} role="status">
+          {toast}
+        </div>
+      )}
+    </div>
+  )
+}

@@ -170,6 +170,10 @@ export function WorkspaceSurface() {
       )
     })
 
+    const unsubIndexStatus = window.glossae.on('knowledge:indexStatus', (status) => {
+      setSettings((prev) => (prev ? { ...prev, knowledgeStatus: status } : prev))
+    })
+
     return () => {
       alive = false
       unsubNavSettings()
@@ -178,6 +182,7 @@ export function WorkspaceSurface() {
       unsubWsDelta()
       unsubWsError()
       unsubWsDone()
+      unsubIndexStatus()
     }
   }, [loadConversationDetail])
 
