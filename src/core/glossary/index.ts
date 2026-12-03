@@ -169,7 +169,39 @@ export function extractSiteTagFromUrl(rawUrl: string | null | undefined): string
 }
 
 /**
- * 归一化领域/站点标签：拆分合并分隔符并统一以 ", " 连接，空值与保留字 general 映射为 null。
+ * 将站点标签字符串拆分为独立标签列表（不按 `/` 切分，保留域名路径且不剔除 general）。
+ */
+export function parseSiteTags(raw: string | null | undefined): string[] {
+  if (!raw) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of raw.split(/[,，、|;；]+/)) {
+    const cleaned = part.trim()
+    if (!cleaned) continue
+    const extracted = /^https?:\/\//i.test(cleaned)
+      ? (extractSiteTagFromUrl(cleaned) ?? cleaned)
+      : cleaned
+    const key = extracted.toLowerCase()
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(extracted)
+    }
+  }
+  return out
+}
+
+/**
+ * 归一化站点标签：保留域名/站点标识并去重以 ", " 连接。
+ */
+export function normalizeSite(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null
+  const tags = parseSiteTags(raw)
+  if (tags.length === 0) return null
+  return tags.join(', ')
+}
+
+/**
+ * 归一化领域标签：拆分合并分隔符并统一以 ", " 连接，空值与保留字 general 映射为 null。
  */
 export function normalizeDomain(raw: string | null | undefined): string | null {
   if (raw === null || raw === undefined) return null
@@ -181,21 +213,60 @@ export function normalizeDomain(raw: string | null | undefined): string | null {
 }
 
 /**
- * 构建术语去重键：normalizedTerm + "::" + (domain ?? "general")。
+ * 构建术语去重键：normalizedTerm + "::" + 排序且小写化后的规范领域键（避免大小写或标签顺序差异产生重复条目）。
  */
 export function buildDedupeKey(term: string, domain: string | null | undefined): string {
   const normalizedTerm = normalizeTerm(term)
-  const normalizedDomain = normalizeDomain(domain)
-  return `${normalizedTerm}::${normalizedDomain ?? 'general'}`
+  const tags = parseDomainTags(domain)
+    .map((t) => t.toLowerCase())
+    .sort()
+  return `${normalizedTerm}::${tags.length > 0 ? tags.join(', ') : 'general'}`
 }
 
+const WINDOWS_RESERVED_BASENAMES = new Set([
+  'con',
+  'prn',
+  'aux',
+  'nul',
+  'com1',
+  'com2',
+  'com3',
+  'com4',
+  'com5',
+  'com6',
+  'com7',
+  'com8',
+  'com9',
+  'lpt1',
+  'lpt2',
+  'lpt3',
+  'lpt4',
+  'lpt5',
+  'lpt6',
+  'lpt7',
+  'lpt8',
+  'lpt9',
+])
+
 /**
- * 净化 Obsidian 文件名或领域后缀，过滤跨平台非法文件名字符。
+ * 净化 Obsidian 文件名或领域后缀：过滤跨平台非法字符、ASCII 控制字符、前导/尾部点号与 Windows 保留设备名。
  */
 export function sanitizeFileNameSegment(raw: string, fallback = 'untitled'): string {
-  const cleaned = raw
+  let cleaned = ''
+  for (const ch of raw) {
+    const code = ch.charCodeAt(0)
+    if (code >= 0x20 && code !== 0x7f) {
+      cleaned += ch
+    }
+  }
+  cleaned = cleaned
     .replace(/[/\\:*?"<>|]/g, '')
     .replace(/\s+/g, ' ')
+    .replace(/^[.\s]+|[.\s]+$/g, '')
     .trim()
-  return cleaned || fallback
+  if (!cleaned) return fallback
+  if (WINDOWS_RESERVED_BASENAMES.has(cleaned.toLowerCase())) {
+    return `_${cleaned}`
+  }
+  return cleaned.slice(0, 120)
 }

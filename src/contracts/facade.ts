@@ -30,8 +30,10 @@ export {
   buildDedupeKey,
   extractSiteTagFromUrl,
   normalizeDomain,
+  normalizeSite,
   normalizeTerm,
   parseDomainTags,
+  parseSiteTags,
   sanitizeFileNameSegment,
 } from '../core/glossary/index'
 export {

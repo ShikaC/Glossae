@@ -136,7 +136,12 @@ export async function fetchWithRetryAndTimeout(params: {
   init: RequestInit
   signal?: AbortSignal
   options?: ProviderHttpOptions
-}): Promise<{ response: Response; clearTotalTimeout: () => void; controller: AbortController }> {
+}): Promise<{
+  response: Response
+  clearTotalTimeout: () => void
+  controller: AbortController
+  isTimedOut: () => boolean
+}> {
   const fetchFn = params.options?.fetchImpl ?? globalThis.fetch
   const totalTimeoutMs = params.options?.totalTimeoutMs ?? DEFAULT_HTTP_OPTIONS.totalTimeoutMs
   const maxRetries = params.options?.maxNetworkRetries ?? DEFAULT_HTTP_OPTIONS.maxNetworkRetries
@@ -169,6 +174,8 @@ export async function fetchWithRetryAndTimeout(params: {
     try {
       const response = await fetchFn(params.url, {
         ...params.init,
+        // 禁止带认证头的模型 API 自动跟随重定向，防止跨源泄露 x-api-key 等自定义密钥头
+        redirect: 'error',
         signal: controller.signal,
       })
 
@@ -181,7 +188,7 @@ export async function fetchWithRetryAndTimeout(params: {
         continue
       }
 
-      return { response, clearTotalTimeout, controller }
+      return { response, clearTotalTimeout, controller, isTimedOut: () => timedOut }
     } catch (fetchErr) {
       clearTotalTimeout()
       if (timedOut) {

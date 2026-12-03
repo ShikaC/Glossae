@@ -145,7 +145,7 @@ export interface ArchiveSettings {
 
 export const DEFAULT_ARCHIVE_SETTINGS: ArchiveSettings = {
   enabled: true,
-  saveCaptureImages: true,
+  saveCaptureImages: false,
 }
 
 export interface AppSettings {
@@ -239,7 +239,10 @@ export function isValidObsidianRelativeFolder(folder: string): boolean {
   if (trimmed.startsWith('/') || trimmed.startsWith('\\')) return false
   if (/^[a-zA-Z]:/.test(trimmed)) return false
   const segments = trimmed.split(/[/\\]+/)
-  return segments.every((seg) => seg !== '' && seg !== '.' && seg !== '..')
+  return segments.every((rawSeg) => {
+    const seg = rawSeg.trim()
+    return seg !== '' && seg !== '.' && seg !== '..'
+  })
 }
 
 /**

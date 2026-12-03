@@ -29,6 +29,7 @@ import {
   isValidObsidianRelativeFolder,
 } from '@core/settings/index'
 import type { StructuredLogger } from './logger'
+import { atomicWriteFileSync } from '../storage/jsonl-store'
 
 /**
  * 设置服务（单一权威）：负责 {userData}/settings.json 的加载、迁移、校验、原子持久化、
@@ -300,12 +301,21 @@ export class SettingsService {
       }
     }
 
-    // 2.5 合并 search.webSearch 与 webSearchApiKeyWrite（保留既有 apiKeyRef，清除时同步删除密文）
+    // 2.5 合并 search.webSearch 与 webSearchApiKeyWrite（切换供应商未提供新密钥时自动解绑旧密文，防跨商泄露）
     const existingWebSearch = this.state.search.webSearch ?? DEFAULT_WEB_SEARCH_SETTINGS
     const nextWebSearch = {
       ...existingWebSearch,
       ...(patch.search?.webSearch ?? {}),
       apiKeyRef: existingWebSearch.apiKeyRef,
+    }
+    if (
+      patch.search?.webSearch?.provider &&
+      patch.search.webSearch.provider !== existingWebSearch.provider &&
+      patch.webSearchApiKeyWrite === undefined &&
+      nextWebSearch.apiKeyRef
+    ) {
+      delete nextSecrets[nextWebSearch.apiKeyRef]
+      nextWebSearch.apiKeyRef = null
     }
     if (patch.webSearchApiKeyWrite !== undefined) {
       const trimmedKey = patch.webSearchApiKeyWrite.apiKey.trim()
@@ -443,7 +453,16 @@ export class SettingsService {
       }
 
       const prev = existingById.get(input.id)
-      const apiKeyRef = prev ? prev.apiKeyRef : `secret_${randomUUID()}`
+      let apiKeyRef = prev ? prev.apiKeyRef : `secret_${randomUUID()}`
+      if (prev) {
+        const prevOrigin = safeOrigin(prev.baseUrl)
+        const nextOrigin = safeOrigin(input.baseUrl)
+        // 修改既有档案的 baseUrl origin 或协议时强制解绑并清除旧密钥引用，防止旧密钥被转发至新地址
+        if (prevOrigin !== nextOrigin || prev.protocol !== input.protocol) {
+          delete secrets[prev.apiKeyRef]
+          apiKeyRef = `secret_${randomUUID()}`
+        }
+      }
       merged.push({
         ...input,
         apiKeyRef,
@@ -508,16 +527,8 @@ export class SettingsService {
   }
 
   private persistAtomic(settings: PersistedSettings): void {
-    const tmpPath = `${this.settingsPath}.tmp-${process.pid}-${Date.now()}`
     const content = `${JSON.stringify(settings, null, 2)}\n`
-    const fd = fs.openSync(tmpPath, 'w', 0o600)
-    try {
-      fs.writeFileSync(fd, content, 'utf8')
-      fs.fsyncSync(fd)
-    } finally {
-      fs.closeSync(fd)
-    }
-    fs.renameSync(tmpPath, this.settingsPath)
+    atomicWriteFileSync(this.settingsPath, content)
   }
 
   private createDefaultKnowledgeStatus(): KnowledgeStatus {
@@ -591,5 +602,13 @@ export function migrateSettingsObject(raw: unknown): unknown {
     selectionTriggerMode: normalizedSelectionTriggerMode,
     streamOutput: normalizedStreamOutput,
     shortcuts: normalizedShortcuts,
+  }
+}
+
+function safeOrigin(rawUrl: string): string {
+  try {
+    return new URL(rawUrl.trim()).origin.toLowerCase()
+  } catch {
+    return rawUrl.trim().toLowerCase()
   }
 }

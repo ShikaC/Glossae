@@ -56,7 +56,30 @@ function parseYamlScalar(raw: string): { ok: true; value: unknown } | { ok: fals
     if (!s.endsWith(']')) return { ok: false }
     const inner = s.slice(1, -1).trim()
     if (!inner) return { ok: true, value: [] }
-    const items = inner.split(',').map((part) => parseYamlScalar(part))
+    // 支持带逗号的引号数组元素（例如 ["a, b", "c"]）
+    const parts: string[] = []
+    let cur = ''
+    let quote: '"' | "'" | null = null
+    for (let i = 0; i < inner.length; i += 1) {
+      const ch = inner[i]!
+      if (quote) {
+        cur += ch
+        if (ch === quote && inner[i - 1] !== '\\') {
+          quote = null
+        }
+      } else if (ch === '"' || ch === "'") {
+        quote = ch
+        cur += ch
+      } else if (ch === ',') {
+        parts.push(cur)
+        cur = ''
+      } else {
+        cur += ch
+      }
+    }
+    if (quote) return { ok: false }
+    parts.push(cur)
+    const items = parts.map((part) => parseYamlScalar(part))
     if (items.some((item) => !item.ok)) return { ok: false }
     return { ok: true, value: items.map((item) => (item as { ok: true; value: unknown }).value) }
   }
@@ -87,7 +110,7 @@ function parseSimpleYamlMap(yamlText: string): Record<string, unknown> | null {
       continue
     }
 
-    const keyMatch = /^([A-Za-z0-9_-]+)\s*:(.*)$/.exec(rawLine)
+    const keyMatch = /^([^\s:#[\]{},][^:]*?)\s*:(.*)$/.exec(rawLine)
     if (!keyMatch) {
       return null
     }
@@ -195,8 +218,21 @@ export function parseObsidianNote(raw: string): ParsedObsidianNote {
   }
 }
 
+const MANAGED_FRONTMATTER_KEYS = new Set([
+  'glossae_id',
+  'term',
+  'domain',
+  'site',
+  'kind',
+  'confidence',
+  'source_url',
+  'created',
+  'updated',
+])
+
 /**
- * 生成 8 个固定 frontmatter 字段，合并保留用户自定义键。
+ * 生成固定受管 frontmatter 字段，合并保留用户自定义键。
+ * site 属于受管键：存在值时写入，清空时从合并结果中移除旧值。
  */
 export function buildManagedFrontmatter(
   entry: GlossaryEntry,
@@ -220,11 +256,17 @@ export function buildManagedFrontmatter(
 
   const merged: Record<string, unknown> = { ...fixed }
   for (const [key, value] of Object.entries(existing)) {
-    if (!(key in fixed)) {
+    if (!MANAGED_FRONTMATTER_KEYS.has(key)) {
       merged[key] = value
     }
   }
   return merged
+}
+
+function escapeManagedBlockMarkers(text: string): string {
+  return text
+    .replace(/<!--\s*glossae:begin\s*-->/gi, '&lt;!-- glossae:begin --&gt;')
+    .replace(/<!--\s*glossae:end\s*-->/gi, '&lt;!-- glossae:end --&gt;')
 }
 
 function formatIsoDateDay(iso: string): string {
@@ -239,17 +281,19 @@ function formatIsoDateDay(iso: string): string {
 export function renderManagedBlockContent(entry: GlossaryEntry): string {
   const sections: string[] = []
 
-  sections.push(`## 核心含义\n\n${entry.coreMeaning.trim()}`)
+  sections.push(`## 核心含义\n\n${escapeManagedBlockMarkers(entry.coreMeaning.trim())}`)
 
   if (entry.keyPoints.length > 0) {
-    const bulletLines = entry.keyPoints.map((pt) => `- ${pt.trim()}`).join('\n')
+    const bulletLines = entry.keyPoints
+      .map((pt) => `- ${escapeManagedBlockMarkers(pt.trim())}`)
+      .join('\n')
     sections.push(`## 要点\n\n${bulletLines}`)
   }
 
   const occLines = entry.occurrences.map((occ) => {
     const day = formatIsoDateDay(occ.capturedAt || occ.reviewedAt)
     const contextTag = entry.domain || occ.sourceApp || 'general'
-    const quote = occ.evidenceQuote.trim().replace(/\s+/g, ' ')
+    const quote = escapeManagedBlockMarkers(occ.evidenceQuote.trim().replace(/\s+/g, ' '))
     return quote ? `- ${day} · ${contextTag} · 「${quote}」` : `- ${day} · ${contextTag}`
   })
   if (occLines.length > 0) {

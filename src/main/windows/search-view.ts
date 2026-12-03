@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto'
-import { BrowserWindow, session, shell, WebContentsView, type WebContents } from 'electron'
+import { BrowserWindow, session, WebContentsView, type WebContents } from 'electron'
 import type { Rect, SearchState, SelectionSnapshot } from '@contracts/types'
 import type { StructuredLogger } from '../services/logger'
 import { isSafeExternalUrl } from './manager'
 
 /**
  * 搜索窗口内置 WebContentsView 控制器（M1b）：
- * - 使用独立会话分区 persist:search，与系统浏览器 Cookie/登录态完全隔离
- * - target=_blank / window.open 在同一视图内打开（AC-21）；下载交由系统浏览器处理
+ * - 使用独立会话分区 persist:search，与系统浏览器 Cookie/登录态完全隔离，并显式拒绝全部 Web 敏感权限请求
+ * - target=_blank / window.open 在同一视图内打开（AC-21）；拦截自动下载，避免页面未经确认唤起系统默认浏览器
  * - 监听加载进度、失败与崩溃，同步推送 SearchState；失败或空白起始页时隐藏视图以露出外壳错误页/起始页
  * - 监听搜索页内鼠标松开选区，构造 surface: 'search' 的 SelectionSnapshot 唤醒划词工具栏（AC-26）
  * - 关闭搜索窗口时释放 WebContentsView 内存，保留 persist:search Cookie；退出时清理临时缓存
@@ -15,6 +15,7 @@ import { isSafeExternalUrl } from './manager'
 
 export const SEARCH_PARTITION = 'persist:search'
 export const SEARCH_TOP_BAR_HEIGHT = 48
+const MAX_EXTRACTED_HTML_CHARS = 2 * 1024 * 1024
 
 export interface SearchViewControllerOptions {
   onStatePatch: (patch: Partial<SearchState>) => void
@@ -45,12 +46,14 @@ export class SearchViewController {
     if (downloadHookInstalled) return
     downloadHookInstalled = true
     const searchSession = session.fromPartition(SEARCH_PARTITION)
-    searchSession.on('will-download', (event, item) => {
+    // 严格拒绝搜索页内的剪贴板/摄像头/麦克风/录屏/定位/通知等全部 Web 权限请求
+    searchSession.setPermissionRequestHandler((_wc, _permission, callback) => {
+      callback(false)
+    })
+    searchSession.setPermissionCheckHandler(() => false)
+    // 禁止第三方网页通过自动下载事件未经确认唤起系统默认浏览器
+    searchSession.on('will-download', (event) => {
       event.preventDefault()
-      const url = item.getURL()
-      if (isSafeExternalUrl(url)) {
-        void shell.openExternal(url)
-      }
     })
   }
 
@@ -95,6 +98,7 @@ export class SearchViewController {
     try {
       await view.webContents.loadURL(url)
     } catch (err) {
+      if (this.view !== view) return
       const code = (err as { code?: string; errno?: number })?.errno
       // ERR_ABORTED (-3) 属于用户点击停止或发起新导航的正常中止，不视为错误
       if (code === -3) return
@@ -227,9 +231,19 @@ export class SearchViewController {
       return { action: 'deny' }
     })
 
-    // 仅允许 http 与 https 导航
+    // 仅允许 http 与 https 导航、重定向与子帧导航
     wc.on('will-navigate', (event, targetUrl) => {
       if (!isSafeExternalUrl(targetUrl)) {
+        event.preventDefault()
+      }
+    })
+    wc.on('will-redirect', (event, targetUrl) => {
+      if (!isSafeExternalUrl(targetUrl)) {
+        event.preventDefault()
+      }
+    })
+    wc.on('will-frame-navigate', (event) => {
+      if (event.url && event.url !== 'about:blank' && !isSafeExternalUrl(event.url)) {
         event.preventDefault()
       }
     })
@@ -268,7 +282,7 @@ export class SearchViewController {
     })
 
     wc.on('did-fail-load', (_event, errorCode, _errorDesc, validatedUrl, isMainFrame) => {
-      if (!isMainFrame || errorCode === -3) return
+      if (this.view?.webContents !== wc || !isMainFrame || errorCode === -3) return
       this.overlayMode = true
       this.syncBounds()
       this.onStatePatch({
@@ -284,6 +298,7 @@ export class SearchViewController {
     })
 
     wc.on('render-process-gone', () => {
+      if (this.view?.webContents !== wc) return
       this.overlayMode = true
       this.syncBounds()
       this.onStatePatch({
@@ -341,8 +356,17 @@ export class SearchViewController {
         url: string
       } | null
 
-      if (!result || !result.text.trim()) {
+      if (!result || !result.text.trim() || win.isDestroyed() || !win.isVisible()) {
         return false
+      }
+      if (
+        result.rect &&
+        (!Number.isFinite(result.rect.x) ||
+          !Number.isFinite(result.rect.y) ||
+          !Number.isFinite(result.rect.width) ||
+          !Number.isFinite(result.rect.height))
+      ) {
+        result.rect = null
       }
 
       const contentBounds = win.getContentBounds()
@@ -422,13 +446,14 @@ export class SearchViewController {
           } catch {}
         }
         for (const node of toRemove) node.remove();
+        const rawHtml = clone.outerHTML || '';
         return {
-          html: clone.outerHTML,
+          html: rawHtml.length > ${MAX_EXTRACTED_HTML_CHARS} ? rawHtml.slice(0, ${MAX_EXTRACTED_HTML_CHARS}) : rawHtml,
           url: location.href || '',
           title: document.title || '',
         };
       })()`,
-      true,
+      false,
     )) as { html: string; url: string; title: string }
     return payload
   }

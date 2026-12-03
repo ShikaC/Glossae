@@ -213,4 +213,23 @@ describe('M3 适配器：SafePageFetchAdapter SSRF 守卫、HTML 正文提取与
     expect(items[0]?.snippet).toContain('open source Rust repository & corpus hub')
     expect(items[1]?.url).toBe('https://trendshift.io/repositories/123')
   })
+
+  it('SSRF 边界：拦截 IPv4 映射 IPv6、尾点 localhost 与 302 内网重定向，同时放行 fdroid.org / fc2.com', async () => {
+    expect(isBlockedPrivateHost('localhost.')).toBe(true)
+    expect(isBlockedPrivateHost('[::ffff:127.0.0.1]')).toBe(true)
+    expect(isBlockedPrivateHost('[::ffff:7f00:1]')).toBe(true)
+    expect(isBlockedPrivateHost('100.64.0.1')).toBe(true)
+    expect(isBlockedPrivateHost('fe90::1')).toBe(true)
+    expect(isBlockedPrivateHost('fdroid.org')).toBe(false)
+    expect(isBlockedPrivateHost('fc2.com')).toBe(false)
+
+    const adapter = new SafePageFetchAdapter({
+      fetchImpl: (async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: 'http://127.0.0.1:8080/secret' },
+        })) as unknown as typeof fetch,
+    })
+    await expect(adapter.fetchUrl('https://example.com/jump')).rejects.toThrow(/内网|本机/)
+  })
 })

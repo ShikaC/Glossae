@@ -17,6 +17,17 @@ export function bindRouterToElectronIpc(
   for (const channel of INVOKE_CHANNELS) {
     ipcMain.removeHandler(channel)
     ipcMain.handle(channel, async (event, payload) => {
+      // 纵深防御：仅接受顶层主帧发送的 IPC 请求，阻断意外子帧调用
+      if (event.senderFrame && event.senderFrame !== event.sender.mainFrame) {
+        return {
+          ok: false,
+          error: {
+            code: 'E_CONTRACT_INVALID',
+            message: '仅允许应用主帧发起 IPC 调用',
+            retryable: false,
+          },
+        }
+      }
       const sender = windowManager.resolveSenderContext(event.sender.id)
       const startedAt = Date.now()
       const result = await router.dispatch(channel, payload, sender)

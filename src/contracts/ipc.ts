@@ -253,7 +253,22 @@ export const contextUpdatePayloadSchema: z.ZodType<ContextUpdatePayload> = z.dis
         selectionId: nonEmptyString,
         layer: z.literal('l3'),
         enabled: z.boolean().optional(),
-        pageUrl: z.string().optional(),
+        pageUrl: z
+          .string()
+          .refine(
+            (val) => {
+              const trimmed = val.trim()
+              if (!trimmed) return true
+              try {
+                const parsed = new URL(trimmed)
+                return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+              } catch {
+                return false
+              }
+            },
+            { message: 'L3 pageUrl 仅允许空值或 http/https 链接' },
+          )
+          .optional(),
       })
       .strict(),
     z

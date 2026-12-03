@@ -46,7 +46,41 @@ function isPathInsideDirectory(parentDir: string, candidatePath: string): boolea
   return !rel.startsWith('..') && !path.isAbsolute(rel)
 }
 
-function collectMarkdownFiles(rootDir: string, maxDepth = 4): string[] {
+/**
+ * 核验目标路径链不含符号链接，且真实物理路径严格落在 realVaultRoot 目录内部，防止 Vault 越界读写。
+ */
+function assertNoSymlinkEscape(realVaultRoot: string, candidatePath: string): void {
+  const resolved = path.resolve(candidatePath)
+  if (!isPathInsideDirectory(realVaultRoot, resolved)) {
+    throw new ObsidianSinkError('E_SINK_BLOCKED', 'Obsidian 目标路径越出 Vault 根目录，已阻断写入')
+  }
+  const rel = path.relative(realVaultRoot, resolved)
+  if (!rel) return
+  const parts = rel.split(path.sep).filter(Boolean)
+  let current = realVaultRoot
+  for (const part of parts) {
+    current = path.join(current, part)
+    if (!fs.existsSync(current)) {
+      break
+    }
+    const stat = fs.lstatSync(current)
+    if (stat.isSymbolicLink()) {
+      throw new ObsidianSinkError(
+        'E_SINK_BLOCKED',
+        '检测到 Obsidian 目标路径包含符号链接，已阻断写入以防越界',
+      )
+    }
+    const realCurrent = fs.realpathSync(current)
+    if (!isPathInsideDirectory(realVaultRoot, realCurrent)) {
+      throw new ObsidianSinkError(
+        'E_SINK_BLOCKED',
+        'Obsidian 目标真实路径越出 Vault 根目录，已阻断写入',
+      )
+    }
+  }
+}
+
+function collectMarkdownFiles(rootDir: string, realVaultRoot: string, maxDepth = 4): string[] {
   if (!fs.existsSync(rootDir)) return []
   const result: string[] = []
 
@@ -59,8 +93,14 @@ function collectMarkdownFiles(rootDir: string, maxDepth = 4): string[] {
       return
     }
     for (const item of entries) {
-      if (item.name.startsWith('.')) continue
+      if (item.name.startsWith('.') || item.isSymbolicLink()) continue
       const full = path.join(dir, item.name)
+      try {
+        const realFull = fs.realpathSync(full)
+        if (!isPathInsideDirectory(realVaultRoot, realFull)) continue
+      } catch {
+        continue
+      }
       if (item.isDirectory()) {
         walk(full, depth + 1)
       } else if (item.isFile() && item.name.toLowerCase().endsWith('.md')) {
@@ -77,9 +117,14 @@ export class ObsidianSinkAdapter {
   /**
    * 扫描指定根目录（通常为配置子目录根或目标子目录）下所有包含 glossae_id 的托管 Markdown 文件。
    */
-  scanManagedIndex(searchRoot: string): Map<string, string[]> {
+  scanManagedIndex(searchRoot: string, realVaultRoot?: string): Map<string, string[]> {
     const index = new Map<string, string[]>()
-    const files = collectMarkdownFiles(searchRoot)
+    const rootBoundary = realVaultRoot
+      ? path.resolve(realVaultRoot)
+      : fs.existsSync(searchRoot)
+        ? fs.realpathSync(searchRoot)
+        : path.resolve(searchRoot)
+    const files = collectMarkdownFiles(searchRoot, rootBoundary)
     for (const filePath of files) {
       try {
         const raw = fs.readFileSync(filePath, 'utf8')
@@ -115,23 +160,19 @@ export class ObsidianSinkAdapter {
       throw new ObsidianSinkError('E_SINK_BLOCKED', 'Obsidian 文件名模板不合法，已阻断写入')
     }
 
+    const realVaultRoot = fs.realpathSync(vaultPath)
     const renderedSubfolder = renderObsidianSubfolder(settings.folder, entry.domain)
-    const targetDir = path.resolve(vaultPath, renderedSubfolder)
-    if (!isPathInsideDirectory(vaultPath, targetDir)) {
-      throw new ObsidianSinkError(
-        'E_SINK_BLOCKED',
-        'Obsidian 目标目录越出 Vault 根目录，已阻断写入',
-      )
-    }
+    const targetDir = path.resolve(realVaultRoot, renderedSubfolder)
+    assertNoSymlinkEscape(realVaultRoot, targetDir)
 
     // 扫描根目录：若子目录包含 {{domain}} 变量，从固定前缀目录向上扫描以覆盖重命名文件
     const folderPrefixBeforeVar = settings.folder.split('{{')[0]?.replace(/[/\\]+$/, '') ?? ''
     const scanRoot = folderPrefixBeforeVar
-      ? path.resolve(vaultPath, folderPrefixBeforeVar)
+      ? path.resolve(realVaultRoot, folderPrefixBeforeVar)
       : targetDir
-    const effectiveScanRoot = isPathInsideDirectory(vaultPath, scanRoot) ? scanRoot : targetDir
+    const effectiveScanRoot = isPathInsideDirectory(realVaultRoot, scanRoot) ? scanRoot : targetDir
 
-    const managedIndex = this.scanManagedIndex(effectiveScanRoot)
+    const managedIndex = this.scanManagedIndex(effectiveScanRoot, realVaultRoot)
     const existingMatches = managedIndex.get(entry.id) ?? []
 
     if (existingMatches.length > 1) {
@@ -143,6 +184,7 @@ export class ObsidianSinkAdapter {
 
     if (existingMatches.length === 1) {
       const existingPath = existingMatches[0]!
+      assertNoSymlinkEscape(realVaultRoot, existingPath)
       const existingRaw = this.readFileSafe(existingPath)
       const merged = mergeObsidianManagedNote(existingRaw, entry)
       if (!merged.ok) {
@@ -165,6 +207,7 @@ export class ObsidianSinkAdapter {
         `创建 Obsidian 子目录失败：${err instanceof Error ? err.message : String(err)}`,
       )
     }
+    assertNoSymlinkEscape(realVaultRoot, targetDir)
 
     const candidates = buildObsidianCandidateFileNames({
       template: settings.fileNameTemplate,
@@ -179,6 +222,7 @@ export class ObsidianSinkAdapter {
       if (!isPathInsideDirectory(targetDir, candidatePath)) {
         continue
       }
+      assertNoSymlinkEscape(realVaultRoot, candidatePath)
 
       if (!fs.existsSync(candidatePath)) {
         const content = renderNewObsidianNote(entry)

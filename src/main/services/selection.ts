@@ -205,8 +205,11 @@ export class SelectionContextService {
     timeoutMs = 1500,
   ): Promise<{ surrounding: string | null; timedOut: boolean }> {
     const rec = this.current
-    if (!rec || rec.selection.id !== selectionId || !rec.l2Task) {
-      return { surrounding: rec?.context.surrounding ?? null, timedOut: false }
+    if (!rec || rec.selection.id !== selectionId) {
+      return { surrounding: null, timedOut: false }
+    }
+    if (!rec.l2Task) {
+      return { surrounding: rec.context.surrounding ?? null, timedOut: false }
     }
     if (rec.l2Task.settled) {
       return { surrounding: rec.context.surrounding ?? null, timedOut: false }

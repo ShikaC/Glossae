@@ -11,6 +11,7 @@ import { deriveConversationTitle } from '@core/conversations/index'
 import type { ConversationTurn } from '@contracts/types'
 import type { StructuredLogger } from './logger'
 import type { SettingsService } from './settings'
+import { atomicWriteFileSync } from '../storage/jsonl-store'
 
 /**
  * 本地会话留档持久化服务（单一权威）：
@@ -251,6 +252,16 @@ export class ConversationArchiveService {
         this.removeAsset(rec.captureImageAsset)
       }
     }
+    // 同步清扫目录内可能因异常落盘残留的孤立截图资产文件
+    try {
+      if (fs.existsSync(this.assetsDir)) {
+        for (const name of fs.readdirSync(this.assetsDir)) {
+          this.removeAsset(name)
+        }
+      }
+    } catch {
+      // ignore sweep error
+    }
     this.records = []
     this.persistAtomic()
     this.emitChanged()
@@ -294,16 +305,30 @@ export class ConversationArchiveService {
   private writeAssetFromDataUrl(conversationId: string, dataUrl: string): string | undefined {
     const parsed = parseDataUrl(dataUrl)
     if (!parsed) return undefined
+    let tmp = ''
     try {
-      fs.mkdirSync(this.assetsDir, { recursive: true })
+      fs.mkdirSync(this.assetsDir, { recursive: true, mode: 0o700 })
       const safeId = conversationId.replace(/[^a-zA-Z0-9_-]/g, '')
       const fileName = `${safeId}.${parsed.ext}`
       const target = path.join(this.assetsDir, fileName)
-      const tmp = `${target}.tmp-${process.pid}-${Date.now()}`
-      fs.writeFileSync(tmp, parsed.buffer)
+      tmp = `${target}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+      const fd = fs.openSync(tmp, 'w', 0o600)
+      try {
+        fs.writeFileSync(fd, parsed.buffer)
+        fs.fsyncSync(fd)
+      } finally {
+        fs.closeSync(fd)
+      }
       fs.renameSync(tmp, target)
       return fileName
     } catch (err) {
+      if (tmp && fs.existsSync(tmp)) {
+        try {
+          fs.unlinkSync(tmp)
+        } catch {
+          // ignore cleanup error
+        }
+      }
       this.logger?.warn('conversations', {
         message: `保存会话截图资产失败: ${err instanceof Error ? err.message : String(err)}`,
       })
@@ -367,7 +392,6 @@ export class ConversationArchiveService {
 
   private persistAtomic(): void {
     try {
-      fs.mkdirSync(path.dirname(this.filePath), { recursive: true })
       const sanitized: PersistedConversationsPayload = {
         version: 1,
         conversations: this.records.map((rec) => {
@@ -380,9 +404,7 @@ export class ConversationArchiveService {
           }
         }),
       }
-      const tmpPath = `${this.filePath}.tmp-${process.pid}-${Date.now()}`
-      fs.writeFileSync(tmpPath, JSON.stringify(sanitized, null, 2), 'utf8')
-      fs.renameSync(tmpPath, this.filePath)
+      atomicWriteFileSync(this.filePath, `${JSON.stringify(sanitized, null, 2)}\n`)
     } catch (err) {
       this.logger?.warn('conversations', {
         message: `写入 conversations.json 失败: ${err instanceof Error ? err.message : String(err)}`,

@@ -26,8 +26,10 @@ import type {
 import {
   buildDedupeKey,
   normalizeDomain,
+  normalizeSite,
   normalizeTerm,
   parseDomainTags,
+  parseSiteTags,
 } from '@core/glossary/index'
 import {
   canPurgeDraft,
@@ -454,7 +456,7 @@ export class KnowledgeService {
     const nowIso = this.now().toISOString()
     const term = input.term.trim()
     const domain = normalizeDomain(input.domain)
-    const site = normalizeDomain(input.site)
+    const site = normalizeSite(input.site)
     const coreMeaning = input.coreMeaning.trim()
     const keyPoints = (input.keyPoints ?? []).map((item) => item.trim()).filter(Boolean)
     const evidenceQuote = (input.evidenceQuote ?? '').trim()
@@ -550,7 +552,7 @@ export class KnowledgeService {
       throw new GlossaeError('E_DRAFT_STATE', `当前草稿状态为 ${existing.status}，不允许编辑`)
     }
 
-    const nextSite = patch.site !== undefined ? normalizeDomain(patch.site) : existing.review.site
+    const nextSite = patch.site !== undefined ? normalizeSite(patch.site) : existing.review.site
     const nextReview = {
       term: patch.term !== undefined ? patch.term : existing.review.term,
       domain: patch.domain !== undefined ? normalizeDomain(patch.domain) : existing.review.domain,
@@ -667,7 +669,7 @@ export class KnowledgeService {
   } {
     this.ensureInitialized()
     const uniqueIds = deduplicateIdsInOrder(draftIds)
-    let purged = 0
+    const toPurgeIds: string[] = []
     const skips: DraftSkipReason[] = []
 
     for (const draftId of uniqueIds) {
@@ -680,15 +682,19 @@ export class KnowledgeService {
         skips.push({ draftId, reason: 'notPurgeable' })
         continue
       }
-      this.drafts.delete(draftId)
-      purged += 1
+      toPurgeIds.push(draftId)
     }
 
-    if (purged > 0) {
-      this.rewriteDraftsAtomically()
+    if (toPurgeIds.length > 0) {
+      // 先完成原子落盘再删除内存状态，避免磁盘写失败造成内存与 drafts.jsonl 分叉
+      const remaining = Array.from(this.drafts.values()).filter((d) => !toPurgeIds.includes(d.id))
+      this.rewriteDraftsAtomically(remaining)
+      for (const draftId of toPurgeIds) {
+        this.drafts.delete(draftId)
+      }
       this.notifyIndexStatus()
     }
-    return { purged, skipped: skips.length, skips }
+    return { purged: toPurgeIds.length, skipped: skips.length, skips }
   }
 
   // ==================== 审核确认、多目标写入与重试 ====================
@@ -932,6 +938,10 @@ export class KnowledgeService {
     const read = readJsonlLatestWinsSync(this.glossaryPath, isValidGlossaryRecord)
     this.entries = read.items
     this.jsonlOk = read.corruptLines === 0
+    if (read.ignoredTrailingHalfLine) {
+      // 立即修复尾部崩溃半行，防止后续 appendJsonlLineSync 紧贴残缺行导致新词条损坏丢失
+      this.rewriteGlossaryAtomically()
+    }
     if (read.corruptLines > 0) {
       this.logger?.error('knowledge', {
         code: 'E_STORE_CORRUPT',
@@ -944,6 +954,9 @@ export class KnowledgeService {
     const read = readJsonlLatestWinsSync(this.draftsPath, isValidDraftRecord)
     this.drafts = read.items
     this.draftStoreOk = read.corruptLines === 0
+    if (read.ignoredTrailingHalfLine) {
+      this.rewriteDraftsAtomically()
+    }
     if (read.corruptLines > 0) {
       this.logger?.error('knowledge', {
         code: 'E_STORE_CORRUPT',
@@ -984,32 +997,50 @@ export class KnowledgeService {
     this.retryRecords.clear()
     let corruptDetected = false
 
+    const tryLoadRetryFile = (filePath: string): boolean => {
+      const raw = fs.readFileSync(filePath, 'utf8')
+      const parsed: unknown = JSON.parse(raw)
+      if (!Array.isArray(parsed)) {
+        throw new Error('sink-retry.json root is not array')
+      }
+      for (const item of parsed) {
+        if (!this.isValidRetryRecord(item)) {
+          throw new Error('invalid SinkRetryRecord item')
+        }
+        // 已进入终态（written / rejected）的草稿不再恢复重试意图，防止旧 .bak 复活已结束草稿
+        const linkedDraft = this.drafts.get(item.draftId)
+        if (!linkedDraft || linkedDraft.status === 'written' || linkedDraft.status === 'rejected') {
+          continue
+        }
+        const prev = this.retryRecords.get(item.entryId)
+        if (!prev || Date.parse(item.updatedAt) >= Date.parse(prev.updatedAt)) {
+          this.retryRecords.set(item.entryId, item)
+        }
+      }
+      return true
+    }
+
     if (fs.existsSync(this.sinkRetryPath)) {
       try {
-        const raw = fs.readFileSync(this.sinkRetryPath, 'utf8')
-        const parsed: unknown = JSON.parse(raw)
-        if (!Array.isArray(parsed)) {
-          throw new Error('sink-retry.json root is not array')
-        }
-        for (const item of parsed) {
-          if (!this.isValidRetryRecord(item)) {
-            throw new Error('invalid SinkRetryRecord item')
-          }
-          // 同一 entryId 仅保留最新 updatedAt 记录
-          const prev = this.retryRecords.get(item.entryId)
-          if (!prev || Date.parse(item.updatedAt) >= Date.parse(prev.updatedAt)) {
-            this.retryRecords.set(item.entryId, item)
-          }
-        }
+        tryLoadRetryFile(this.sinkRetryPath)
         this.sinkRetryOk = true
       } catch {
         corruptDetected = true
         this.sinkRetryOk = false
+        this.retryRecords.clear()
         const corruptBackup = path.join(this.userDataDir, `sink-retry.corrupt-${Date.now()}.json`)
         try {
           fs.copyFileSync(this.sinkRetryPath, corruptBackup)
         } catch {
           // ignore backup error
+        }
+        // 主文件损坏时优先尝试回退校验 .bak 备份
+        if (fs.existsSync(this.sinkRetryBackupPath)) {
+          try {
+            tryLoadRetryFile(this.sinkRetryBackupPath)
+          } catch {
+            this.retryRecords.clear()
+          }
         }
         this.logger?.error('knowledge', {
           code: 'E_SINK_STORE_CORRUPT',
@@ -1020,7 +1051,8 @@ export class KnowledgeService {
       this.sinkRetryOk = true
     }
 
-    // 为缺少 sink-retry 记录的未完成草稿（approved / partial / failed）重建意图
+    // 为缺少 sink-retry 记录的未完成草稿（approved / partial / failed）重建意图；
+    // 若对应词条已有更新版本快照，先收敛旧草稿为 written，防止产生孤立僵尸 partial 草稿与幽灵重放。
     let rebuiltCount = 0
     let unrecoverableCount = 0
 
@@ -1029,6 +1061,16 @@ export class KnowledgeService {
         continue
       }
       if (this.findRetryRecordByDraftId(draft.id)) {
+        continue
+      }
+      const existingEntry = this.findEntryByDraftId(draft.id)
+      const draftStamp = Date.parse(draft.reviewedAt ?? draft.updatedAt)
+      if (
+        existingEntry &&
+        existingEntry.draftId !== draft.id &&
+        Date.parse(existingEntry.updatedAt) > draftStamp
+      ) {
+        this.transitionDraftAfterSinks(draft.id, 'written')
         continue
       }
       const rebuilt = this.rebuildRetryIntentForDraft(draft)
@@ -1118,7 +1160,8 @@ export class KnowledgeService {
         currentInJsonl &&
         Date.parse(currentInJsonl.updatedAt) > Date.parse(record.snapshot.updatedAt)
       ) {
-        // 已有更新的快照，丢弃过期记录
+        // 已有更新的快照：收敛旧草稿状态并丢弃过期重试记录，防止下次重启反复重建
+        this.transitionDraftAfterSinks(record.draftId, 'written')
         this.retryRecords.delete(record.entryId)
         this.persistSinkRetryAtomically()
         continue
@@ -1214,7 +1257,12 @@ export class KnowledgeService {
     // 1. 先将 approved 草稿（含冻结目标集合）持久化到 drafts.jsonl
     this.persistDraftAppend(approvedDraft)
 
-    // 2. 在首个目标写入前生成 sink-retry 意图（替换同一 entryId 旧记录）
+    // 2. 在首个目标写入前生成 sink-retry 意图；若替换同一 entryId 的旧未完成记录，先收敛旧草稿状态防止遗留僵尸 partial
+    const supersededRetry = this.retryRecords.get(snapshot.id)
+    if (supersededRetry && supersededRetry.draftId !== approvedDraft.id) {
+      const oldJsonlOk = supersededRetry.targets.find((t) => t.sink === 'jsonl')?.status === 'ok'
+      this.transitionDraftAfterSinks(supersededRetry.draftId, oldJsonlOk ? 'written' : 'failed')
+    }
     const retryRecord: SinkRetryRecord = {
       entryId: snapshot.id,
       draftId: approvedDraft.id,
@@ -1420,7 +1468,7 @@ export class KnowledgeService {
       this.settingsService.getKnowledgeSettings().draftRetentionDays,
     )
     const cutoffMs = this.now().getTime() - retentionDays * 24 * 60 * 60 * 1000
-    let removed = 0
+    const toRemoveIds: string[] = []
 
     for (const [id, draft] of this.drafts.entries()) {
       // 6.7.1：仅清理 draft / written / rejected；approved / partial / failed 永不因保留期删除
@@ -1429,20 +1477,38 @@ export class KnowledgeService {
       }
       const updatedMs = Date.parse(draft.updatedAt)
       if (Number.isFinite(updatedMs) && updatedMs < cutoffMs) {
-        this.drafts.delete(id)
-        removed += 1
+        toRemoveIds.push(id)
       }
     }
 
-    if (removed > 0) {
-      this.rewriteDraftsAtomically()
+    if (toRemoveIds.length > 0) {
+      const remaining = Array.from(this.drafts.values()).filter((d) => !toRemoveIds.includes(d.id))
+      this.rewriteDraftsAtomically(remaining)
+      for (const id of toRemoveIds) {
+        this.drafts.delete(id)
+      }
     }
-    return removed
+    return toRemoveIds.length
   }
 
   private ensureDraftCapacityForNew(): void {
     if (this.drafts.size < DRAFT_QUEUE_LIMIT) return
     this.runRetentionCleanup()
+    if (this.drafts.size >= DRAFT_QUEUE_LIMIT) {
+      // 容量紧张时优先淘汰最旧的终态历史草稿（written / rejected），避免 7 天内已处理的记录阻塞新划词
+      const terminalDrafts = Array.from(this.drafts.values())
+        .filter((d) => d.status === 'written' || d.status === 'rejected')
+        .sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt))
+      if (terminalDrafts.length > 0) {
+        const overflow = this.drafts.size - DRAFT_QUEUE_LIMIT + 1
+        const evictIds = new Set(terminalDrafts.slice(0, overflow).map((d) => d.id))
+        const remaining = Array.from(this.drafts.values()).filter((d) => !evictIds.has(d.id))
+        this.rewriteDraftsAtomically(remaining)
+        for (const id of evictIds) {
+          this.drafts.delete(id)
+        }
+      }
+    }
     if (this.drafts.size >= DRAFT_QUEUE_LIMIT) {
       throw new GlossaeError(
         'E_DRAFT_LIMIT',
@@ -1467,8 +1533,9 @@ export class KnowledgeService {
     }
   }
 
-  private rewriteDraftsAtomically(): void {
-    const lines = Array.from(this.drafts.values())
+  private rewriteDraftsAtomically(sourceDrafts?: readonly DraftEntry[]): void {
+    const list = sourceDrafts ?? Array.from(this.drafts.values())
+    const lines = list
       .map((draft) =>
         JSON.stringify({
           ...draft,
@@ -1484,6 +1551,21 @@ export class KnowledgeService {
         'E_DRAFT_STORE_FAILED',
         `重写草稿队列失败：${err instanceof Error ? err.message : String(err)}`,
       )
+    }
+  }
+
+  private rewriteGlossaryAtomically(): void {
+    const lines = Array.from(this.entries.values())
+      .map((entry) => JSON.stringify(entry))
+      .join('\n')
+    const content = lines ? `${lines}\n` : ''
+    try {
+      atomicWriteFileSync(this.glossaryPath, content)
+    } catch {
+      this.logger?.warn('knowledge', {
+        code: 'E_SINK_WRITE_FAILED',
+        message: '修复 glossary.jsonl 尾部半行失败',
+      })
     }
   }
 
@@ -1557,18 +1639,33 @@ export class KnowledgeService {
     offset: number
   }): GlossaryEntry[] {
     const q = params.query?.trim().toLowerCase() ?? ''
-    const d = params.domain?.trim().toLowerCase() ?? ''
+    const rawD = params.domain?.trim() ?? ''
+    const prefixMatch = /^(domain|site):(.*)$/i.exec(rawD)
+    const filterKind = prefixMatch ? prefixMatch[1]!.toLowerCase() : 'any'
+    const d = (prefixMatch ? prefixMatch[2]! : rawD).trim().toLowerCase()
 
     const filtered: GlossaryEntry[] = []
     for (const entry of this.entries.values()) {
       if (d) {
         const rawDomain = (entry.domain ?? '').trim()
         const rawSite = (entry.site ?? '').trim()
-        const exactMatch = rawDomain.toLowerCase() === d || rawSite.toLowerCase() === d
-        const tagMatch = [...parseDomainTags(rawDomain), ...parseDomainTags(rawSite)]
-          .map((t) => t.toLowerCase())
-          .includes(d)
-        if (!exactMatch && !tagMatch) {
+        const domainMatch =
+          rawDomain.toLowerCase() === d ||
+          parseDomainTags(rawDomain)
+            .map((t) => t.toLowerCase())
+            .includes(d)
+        const siteMatch =
+          rawSite.toLowerCase() === d ||
+          parseSiteTags(rawSite)
+            .map((t) => t.toLowerCase())
+            .includes(d)
+        const ok =
+          filterKind === 'domain'
+            ? domainMatch
+            : filterKind === 'site'
+              ? siteMatch
+              : domainMatch || siteMatch
+        if (!ok) {
           continue
         }
       }

@@ -25,6 +25,7 @@ import type {
   WebSourceRef,
 } from '@contracts/types'
 import { ACTION_REGISTRY } from '@core/actions/index'
+import { stripOcrTextFromAnswer } from '@core/review/transitions'
 import {
   buildActionPrompt,
   buildEvidenceRepairPrompt,
@@ -1548,6 +1549,12 @@ export class RequestPipelineService {
           ? snapshot.selection.trim()
           : undefined)
 
+      const allowCaptureMediaArchive =
+        this.settingsService.getSettingsView().archive.saveCaptureImages
+      const archivedAnswer = allowCaptureMediaArchive
+        ? finalAnswer
+        : stripOcrTextFromAnswer(finalAnswer)
+
       this.conversationArchive?.upsertTurn({
         conversationId: conv.session.baseRequestId,
         origin: snapshot.origin === 'clipboard' ? 'selection' : snapshot.origin,
@@ -1557,14 +1564,14 @@ export class RequestPipelineService {
         pageUrl: snapshot.pageUrl,
         selectionText: snapshot.selection,
         ...(archivedDocText ? { documentText: archivedDocText } : {}),
-        ocrText: conv.captureOcrText,
-        captureImageDataUrl: conv.captureImageDataUrl,
+        ...(allowCaptureMediaArchive ? { ocrText: conv.captureOcrText } : {}),
+        ...(allowCaptureMediaArchive ? { captureImageDataUrl: conv.captureImageDataUrl } : {}),
         turn: {
           requestId: record.requestId,
           requestKind: record.requestKind,
           actionId: record.actionId,
           promptText: archivedPromptText,
-          answer: finalAnswer,
+          answer: archivedAnswer,
           ...(wantsWebSearch ? { enableWebSearch: true } : {}),
           createdAt: new Date().toISOString(),
         },

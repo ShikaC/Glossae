@@ -15,6 +15,43 @@ import { decodeHtmlEntities } from './page-fetch'
 
 const DEFAULT_WEB_SEARCH_TIMEOUT_MS = 8_000
 const MAX_SNIPPET_LENGTH = 320
+const MAX_SEARCH_RESPONSE_BYTES = 2 * 1024 * 1024
+
+async function readBoundedResponseText(
+  response: Response,
+  maxBytes = MAX_SEARCH_RESPONSE_BYTES,
+): Promise<string> {
+  if (!response.body) {
+    const raw = await response.text()
+    return raw.length > maxBytes ? raw.slice(0, maxBytes) : raw
+  }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let total = 0
+  let out = ''
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (value) {
+        total += value.byteLength
+        if (total > maxBytes) {
+          const allowed = value.byteLength - (total - maxBytes)
+          if (allowed > 0) {
+            out += decoder.decode(value.subarray(0, allowed), { stream: false })
+          }
+          await reader.cancel().catch(() => undefined)
+          break
+        }
+        out += decoder.decode(value, { stream: true })
+      }
+    }
+    out += decoder.decode()
+    return out
+  } finally {
+    reader.releaseLock()
+  }
+}
 
 export interface HybridWebSearchAdapterOptions {
   timeoutMs?: number
@@ -101,7 +138,7 @@ export class HybridWebSearchAdapter implements WebSearchPort {
         retryable: true,
       })
     }
-    const html = await response.text()
+    const html = await readBoundedResponseText(response)
     return parseDuckDuckGoHtml(html, limit)
   }
 
@@ -129,7 +166,7 @@ export class HybridWebSearchAdapter implements WebSearchPort {
         retryable: true,
       })
     }
-    const json = (await response.json()) as {
+    const json = JSON.parse(await readBoundedResponseText(response)) as {
       results?: Array<{ title?: string; url?: string; content?: string }>
     }
     return (json.results ?? []).slice(0, limit).map((item) => ({
@@ -150,6 +187,7 @@ export class HybridWebSearchAdapter implements WebSearchPort {
     }
     const response = await this.fetchImpl('https://api.tavily.com/search', {
       method: 'POST',
+      redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
       },
@@ -170,7 +208,7 @@ export class HybridWebSearchAdapter implements WebSearchPort {
         retryable: true,
       })
     }
-    const json = (await response.json()) as {
+    const json = JSON.parse(await readBoundedResponseText(response)) as {
       results?: Array<{ title?: string; url?: string; content?: string }>
     }
     return (json.results ?? []).slice(0, limit).map((item) => ({
@@ -192,6 +230,7 @@ export class HybridWebSearchAdapter implements WebSearchPort {
     const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${limit}`
     const response = await this.fetchImpl(url, {
       method: 'GET',
+      redirect: 'error',
       headers: {
         Accept: 'application/json',
         'X-Subscription-Token': apiKey.trim(),
@@ -206,7 +245,7 @@ export class HybridWebSearchAdapter implements WebSearchPort {
         retryable: true,
       })
     }
-    const json = (await response.json()) as {
+    const json = JSON.parse(await readBoundedResponseText(response)) as {
       web?: {
         results?: Array<{ title?: string; url?: string; description?: string }>
       }

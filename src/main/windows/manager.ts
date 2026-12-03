@@ -181,6 +181,12 @@ export class WindowManager {
     this.onResultPanelReloaded = options.onResultPanelReloaded
     this.onToolbarReloaded = options.onToolbarReloaded
 
+    // 外壳窗口默认拒绝所有敏感 Web 权限请求，避免渲染层绕过主进程权限网关
+    session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => {
+      callback(false)
+    })
+    session.defaultSession.setPermissionCheckHandler(() => false)
+
     // 生产模式下在共享 defaultSession 上集中注册唯一一次 CSP 拦截器，
     // 覆盖全部托管外壳窗口，避免每个窗口重复注册相互覆盖导致其余窗口失去 CSP。
     if (!this.options.isDev) {

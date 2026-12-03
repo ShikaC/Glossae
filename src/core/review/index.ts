@@ -3,6 +3,7 @@ import type { AnswerPayload } from '../answer/index'
 import {
   buildDedupeKey,
   normalizeDomain,
+  normalizeSite,
   normalizeTerm,
   type GlossaryEntry,
 } from '../glossary/index'
@@ -154,7 +155,7 @@ export function validateDraftReview(params: {
     }
   }
 
-  const normalizedSite = normalizeDomain(review.site)
+  const normalizedSite = normalizeSite(review.site)
   if (normalizedSite !== null && normalizedSite.length > 80) {
     return {
       draftId,

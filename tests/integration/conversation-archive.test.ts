@@ -125,6 +125,8 @@ describe('会话留档、本地截图资产清理与主窗工作台续聊集成�
       ],
       activeProfileId: 'p1',
       apiKeyWrites: [{ profileId: 'p1', apiKey: 'sk-test-1234' }],
+      // 显式开启截图原图留档以验证图片资产写入与删除同步清理
+      archive: { enabled: true, saveCaptureImages: true },
     })
 
     const archive = new ConversationArchiveService({ userDataDir, settingsService })

@@ -33,6 +33,20 @@ export interface LogRecord {
 const MAX_FILE_BYTES = 5 * 1024 * 1024
 const MAX_ROTATED_FILES = 5
 
+/**
+ * 脱敏日志文本：遮蔽 Bearer / sk- 密钥形态、URL 查询参数与用户信息，防止敏感片段落盘。
+ */
+export function sanitizeLogMessage(raw: string): string {
+  return raw
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(
+      /\b(sk-[A-Za-z0-9_-]{8,}|tvly-[A-Za-z0-9_-]{8,}|BSA[A-Za-z0-9_-]{8,})\b/g,
+      '[REDACTED]',
+    )
+    .replace(/(https?:\/\/)([^/\s@]+)@/gi, '$1[REDACTED]@')
+    .replace(/(https?:\/\/[^\s?#]+)\?[^\s#]*/gi, '$1?[REDACTED]')
+}
+
 export class StructuredLogger {
   private readonly logDir: string
   private readonly appVersion: string
@@ -42,7 +56,7 @@ export class StructuredLogger {
     this.logDir = logDir
     this.appVersion = appVersion
     this.baseFilePath = path.join(logDir, 'glossae.log')
-    fs.mkdirSync(this.logDir, { recursive: true })
+    fs.mkdirSync(this.logDir, { recursive: true, mode: 0o700 })
   }
 
   getLogDir(): string {
@@ -54,17 +68,23 @@ export class StructuredLogger {
     scope: string,
     fields?: Omit<LogRecord, 'ts' | 'level' | 'scope' | 'appVersion'>,
   ): void {
+    const safeFields = fields?.message
+      ? { ...fields, message: sanitizeLogMessage(fields.message) }
+      : fields
     const entry: LogRecord = {
       ts: new Date().toISOString(),
       level,
       scope,
       appVersion: this.appVersion,
-      ...fields,
+      ...safeFields,
     }
 
     try {
       this.rotateIfNeeded()
-      fs.appendFileSync(this.baseFilePath, `${JSON.stringify(entry)}\n`, 'utf8')
+      fs.appendFileSync(this.baseFilePath, `${JSON.stringify(entry)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      })
     } catch {
       // 日志写入失败时静默降级，避免阻断主业务流程
     }

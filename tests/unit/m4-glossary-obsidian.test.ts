@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import type { AnswerPayload, DraftEntry, GlossaryEntry } from '@contracts/types'
 import { formatReadableAnswerText } from '@core/answer/index'
-import { extractSiteTagFromUrl, normalizeDomain, parseDomainTags } from '@core/glossary/index'
+import {
+  buildDedupeKey,
+  extractSiteTagFromUrl,
+  normalizeDomain,
+  normalizeSite,
+  parseDomainTags,
+  sanitizeFileNameSegment,
+} from '@core/glossary/index'
 import {
   buildObsidianCandidateFileNames,
   mergeObsidianManagedNote,
@@ -326,5 +333,31 @@ describe('M4 草稿净化、合并修订与术语回灌纯逻辑', () => {
     const cleaned2 = sanitizeTermTextForGlossary('当前语境下，muse 指代某款编程模型。', 'linux.do')
     expect(cleaned2).not.toContain('当前语境')
     expect(cleaned2).toContain('linux.do')
+
+    // 去重键大小写与标签顺序无关；normalizeSite 保留路径；文件名拦截 Windows 保留设备名与前导点
+    expect(buildDedupeKey('LLM', 'AI, 编程')).toBe(buildDedupeKey('llm', '编程, ai'))
+    expect(normalizeSite('https://www.linux.do/t/1, github.com/org')).toBe(
+      'linux.do, github.com/org',
+    )
+    expect(sanitizeFileNameSegment('CON')).toBe('_CON')
+    expect(sanitizeFileNameSegment('.env')).toBe('env')
+
+    // Obsidian 合并：清空 site 后应从 frontmatter 中移除旧 site，并转义托管块内注释标记
+    const withSite = renderNewObsidianNote(
+      makeSampleEntry({
+        site: 'linux.do',
+        coreMeaning: '包含 <!-- glossae:end --> 文本的释义',
+      }),
+    )
+    expect(withSite).toContain('site: linux.do')
+    expect(withSite).toContain('&lt;!-- glossae:end --&gt;')
+    const cleared = mergeObsidianManagedNote(
+      withSite,
+      makeSampleEntry({ site: null, coreMeaning: '清空站点后的释义' }),
+    )
+    expect(cleared.ok).toBe(true)
+    if (cleared.ok) {
+      expect(cleared.content).not.toContain('site:')
+    }
   })
 })

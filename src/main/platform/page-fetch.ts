@@ -1,3 +1,5 @@
+import dns from 'node:dns/promises'
+import net from 'node:net'
 import { Readability } from '@mozilla/readability'
 import { parseHTML } from 'linkedom'
 import { GlossaeError } from '@contracts/errors'
@@ -6,14 +8,14 @@ import type { StructuredLogger } from '../services/logger'
 
 /**
  * M3 安全网页抓取与只读正文提取适配器：
- * - 仅允许 http/https；默认拦截环回、内网与链路本地地址，防止 SSRF
- * - 限制单次超时（默认 8s）与最大读取字节数（2MB）
- * - 使用 linkedom + @mozilla/readability（Firefox 阅读模式同源算法）自动提纯文章正文并过滤导航、订阅表单与相关推荐噪点
- * - 保留 Markdown 标题层级（`#`/`##`/`###`）与段落边界；非文章页（如首页或搜索结果页）平滑回退至精简正文抽取
+ * - 仅允许 http/https，逐跳手动跟随重定向（redirect: 'manual'，最多 5 跳），每跳复验协议、主机与 DNS 解析 IP
+ * - 拦截私网/环回/链路本地/CGNAT/IPv4 映射 IPv6（含 ::ffff:7f00:1）与尾点 FQDN，且不误伤 fdroid.org 等公网域名
+ * - 限制单次超时（默认 8s）与最大读取字节数（2MB），使用 linkedom + @mozilla/readability 提纯正文
  */
 
 const DEFAULT_FETCH_TIMEOUT_MS = 8_000
 const MAX_HTML_BYTES = 2 * 1024 * 1024
+const MAX_REDIRECT_HOPS = 5
 
 export interface SafePageFetchOptions {
   timeoutMs?: number
@@ -23,33 +25,87 @@ export interface SafePageFetchOptions {
   logger?: StructuredLogger
 }
 
+function isBlockedIpv4(ip: string): boolean {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip)
+  if (!match) return false
+  const a = Number(match[1])
+  const b = Number(match[2])
+  const c = Number(match[3])
+  const d = Number(match[4])
+  if (a > 255 || b > 255 || c > 255 || d > 255) return true
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true
+  if (a === 198 && (b === 18 || b === 19)) return true
+  if (a >= 224) return true
+  return false
+}
+
+function extractIpv4FromMappedIpv6(ipv6: string): string | null {
+  const lower = ipv6.toLowerCase()
+  const dotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(lower)
+  if (dotted?.[1]) return dotted[1]
+  // Node.js WHATWG URL 会将 [::ffff:127.0.0.1] 规范化为 ::ffff:7f00:1
+  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(lower)
+  if (hex?.[1] && hex[2]) {
+    const hi = Number.parseInt(hex[1], 16)
+    const lo = Number.parseInt(hex[2], 16)
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+  }
+  return null
+}
+
+export function isBlockedIpAddress(rawIp: string): boolean {
+  const ip = rawIp
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .split('%')[0]!
+  const ipVersion = net.isIP(ip)
+  if (ipVersion === 4) {
+    return isBlockedIpv4(ip)
+  }
+  if (ipVersion === 6) {
+    if (ip === '::' || ip === '::1') return true
+    const mappedV4 = extractIpv4FromMappedIpv6(ip)
+    if (mappedV4) return isBlockedIpv4(mappedV4)
+    const firstHextet = ip.split(':')[0] ?? ''
+    if (firstHextet) {
+      const value = Number.parseInt(firstHextet, 16)
+      if (!Number.isNaN(value)) {
+        if ((value & 0xfe00) === 0xfc00) return true
+        if ((value & 0xffc0) === 0xfe80) return true
+        if ((value & 0xff00) === 0xff00) return true
+      }
+    }
+    return false
+  }
+  return false
+}
+
 export function isBlockedPrivateHost(hostname: string): boolean {
   const host = hostname
     .trim()
     .toLowerCase()
     .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '')
   if (!host) return true
   if (
     host === 'localhost' ||
     host.endsWith('.localhost') ||
     host.endsWith('.local') ||
-    host === '0.0.0.0' ||
-    host === '::' ||
-    host === '::1'
+    host.endsWith('.internal')
   ) {
     return true
   }
-  if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) {
-    return true
+  if (net.isIP(host) !== 0) {
+    return isBlockedIpAddress(host)
   }
-  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
-  if (ipv4Match) {
-    const a = Number(ipv4Match[1])
-    const b = Number(ipv4Match[2])
-    if (a === 10 || a === 127 || a === 0) return true
-    if (a === 169 && b === 254) return true
-    if (a === 192 && b === 168) return true
-    if (a === 172 && b >= 16 && b <= 31) return true
+  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) {
+    return true
   }
   return false
 }
@@ -67,7 +123,7 @@ export class SafePageFetchAdapter implements PageFetchPort {
     this.logger = options.logger
   }
 
-  async fetchUrl(rawUrl: string, externalSignal?: AbortSignal): Promise<WebPageExtractResult> {
+  private async assertSafeUrl(rawUrl: string): Promise<URL> {
     let parsed: URL
     try {
       parsed = new URL(rawUrl.trim())
@@ -80,6 +136,28 @@ export class SafePageFetchAdapter implements PageFetchPort {
     if (!this.allowLoopbackForTest && isBlockedPrivateHost(parsed.hostname)) {
       throw new GlossaeError('E_SEARCH_EXTRACT_FAILED', '出于安全限制，不抓取内网或本机地址')
     }
+    if (
+      !this.allowLoopbackForTest &&
+      this.fetchImpl === globalThis.fetch &&
+      net.isIP(parsed.hostname.replace(/^\[|\]$/g, '')) === 0
+    ) {
+      let records: Array<{ address: string }>
+      try {
+        records = await dns.lookup(parsed.hostname.replace(/\.+$/, ''), { all: true })
+      } catch {
+        throw new GlossaeError('E_SEARCH_EXTRACT_FAILED', '网页域名解析失败，已中止抓取', {
+          retryable: true,
+        })
+      }
+      if (records.length === 0 || records.some((rec) => isBlockedIpAddress(rec.address))) {
+        throw new GlossaeError('E_SEARCH_EXTRACT_FAILED', '域名解析指向受限内网地址，已中止抓取')
+      }
+    }
+    return parsed
+  }
+
+  async fetchUrl(rawUrl: string, externalSignal?: AbortSignal): Promise<WebPageExtractResult> {
+    let currentUrl = await this.assertSafeUrl(rawUrl)
 
     const controller = new AbortController()
     const onExternalAbort = () => controller.abort()
@@ -90,17 +168,38 @@ export class SafePageFetchAdapter implements PageFetchPort {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs)
 
     try {
-      const response = await this.fetchImpl(parsed.toString(), {
-        method: 'GET',
-        redirect: 'follow',
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Glossae/1.0 Safari/537.36',
-          Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
-          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        },
-        signal: controller.signal,
-      })
+      let response: Response | null = null
+      for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+        response = await this.fetchImpl(currentUrl.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Glossae/1.0 Safari/537.36',
+            Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          },
+          signal: controller.signal,
+        })
+
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers.get('location')
+          if (!location) break
+          if (hop === MAX_REDIRECT_HOPS) {
+            throw new GlossaeError('E_SEARCH_EXTRACT_FAILED', '网页重定向次数过多，已中止抓取')
+          }
+          const nextHref = new URL(location, currentUrl).toString()
+          currentUrl = await this.assertSafeUrl(nextHref)
+          continue
+        }
+        break
+      }
+
+      if (!response) {
+        throw new GlossaeError('E_SEARCH_EXTRACT_FAILED', '网页抓取失败，未收到有效响应', {
+          retryable: true,
+        })
+      }
 
       if (!response.ok) {
         throw new GlossaeError(
@@ -110,15 +209,8 @@ export class SafePageFetchAdapter implements PageFetchPort {
         )
       }
 
-      const finalUrl = response.url || parsed.toString()
-      try {
-        const finalParsed = new URL(finalUrl)
-        if (!this.allowLoopbackForTest && isBlockedPrivateHost(finalParsed.hostname)) {
-          throw new GlossaeError('E_SEARCH_EXTRACT_FAILED', '重定向目标为受限内网地址，已中止抓取')
-        }
-      } catch (e) {
-        if (e instanceof GlossaeError) throw e
-      }
+      const finalUrl = response.url || currentUrl.toString()
+      const finalParsed = await this.assertSafeUrl(finalUrl)
 
       const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
       const rawText = await readLimitedText(response, MAX_HTML_BYTES)
@@ -129,14 +221,14 @@ export class SafePageFetchAdapter implements PageFetchPort {
           throw new GlossaeError('E_SEARCH_EXTRACT_FAILED', '页面正文内容为空')
         }
         return {
-          title: parsed.hostname,
+          title: finalParsed.hostname,
           url: finalUrl,
           text: cleanPlain,
-          siteName: parsed.hostname,
+          siteName: finalParsed.hostname,
         }
       }
 
-      return this.extractFromHtml(rawText, finalUrl, parsed.hostname)
+      return this.extractFromHtml(rawText, finalUrl, finalParsed.hostname)
     } catch (err) {
       if (err instanceof GlossaeError) throw err
       this.logger?.warn('pageFetch', {

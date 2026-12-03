@@ -1,17 +1,17 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import Database from 'better-sqlite3'
-import { parseDomainTags } from '@core/glossary/index'
+import { parseDomainTags, parseSiteTags } from '@core/glossary/index'
 import type { GlossaryEntry } from '@contracts/types'
 
 /**
  * SQLite + FTS5 术语检索索引适配器（PROJECT-SPEC.md 6.7.7、AC-16、AC-51）：
  * - 真相源始终为 glossary.jsonl，本索引为可全量重建的派生检索结构
- * - 通过 PRAGMA user_version 管理 FTS schema 版本升级，升级时仅重建 FTS 虚拟表与触发器
+ * - 通过 PRAGMA user_version 管理 FTS schema 版本升级，升级时补充列并重建 FTS 虚拟表与触发器
  * - FTS5 查询自动转义用户特殊符号，并在中文子串未命中 FTS 分词时平滑回退到 LIKE 精确子串匹配
  */
 
-export const SQLITE_INDEX_VERSION = 1
+export const SQLITE_INDEX_VERSION = 2
 
 const BASE_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS entries (
@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS entries (
   term TEXT NOT NULL,
   normalized_term TEXT NOT NULL,
   domain TEXT,
+  site TEXT,
   action TEXT NOT NULL,
   kind TEXT NOT NULL,
   core_meaning TEXT NOT NULL,
@@ -40,23 +41,23 @@ CREATE INDEX IF NOT EXISTS idx_entries_updated
 
 const FTS_SCHEMA_SQL = `
 CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts
-  USING fts5(term, core_meaning, domain, content='entries', content_rowid='rowid');
+  USING fts5(term, core_meaning, domain, site, content='entries', content_rowid='rowid');
 
 CREATE TRIGGER IF NOT EXISTS entries_ai AFTER INSERT ON entries BEGIN
-  INSERT INTO entries_fts(rowid, term, core_meaning, domain)
-  VALUES (new.rowid, new.term, new.core_meaning, new.domain);
+  INSERT INTO entries_fts(rowid, term, core_meaning, domain, site)
+  VALUES (new.rowid, new.term, new.core_meaning, new.domain, new.site);
 END;
 
 CREATE TRIGGER IF NOT EXISTS entries_ad AFTER DELETE ON entries BEGIN
-  INSERT INTO entries_fts(entries_fts, rowid, term, core_meaning, domain)
-  VALUES ('delete', old.rowid, old.term, old.core_meaning, old.domain);
+  INSERT INTO entries_fts(entries_fts, rowid, term, core_meaning, domain, site)
+  VALUES ('delete', old.rowid, old.term, old.core_meaning, old.domain, old.site);
 END;
 
 CREATE TRIGGER IF NOT EXISTS entries_au AFTER UPDATE ON entries BEGIN
-  INSERT INTO entries_fts(entries_fts, rowid, term, core_meaning, domain)
-  VALUES ('delete', old.rowid, old.term, old.core_meaning, old.domain);
-  INSERT INTO entries_fts(rowid, term, core_meaning, domain)
-  VALUES (new.rowid, new.term, new.core_meaning, new.domain);
+  INSERT INTO entries_fts(entries_fts, rowid, term, core_meaning, domain, site)
+  VALUES ('delete', old.rowid, old.term, old.core_meaning, old.domain, old.site);
+  INSERT INTO entries_fts(rowid, term, core_meaning, domain, site)
+  VALUES (new.rowid, new.term, new.core_meaning, new.domain, new.site);
 END;
 `
 
@@ -107,6 +108,11 @@ export class SqliteGlossaryIndex {
       const db = new Database(this.dbPath)
       db.pragma('journal_mode = WAL')
       db.exec(BASE_TABLE_SQL)
+      // 兼容旧版 v1 数据库：若 entries 尚未含 site 列则平滑补充
+      const cols = db.prepare('PRAGMA table_info(entries)').all() as Array<{ name: string }>
+      if (!cols.some((c) => c.name === 'site')) {
+        db.exec('ALTER TABLE entries ADD COLUMN site TEXT;')
+      }
 
       const currentVersion = Number(db.pragma('user_version', { simple: true }) ?? 0)
       let needsRebuild = false
@@ -161,11 +167,11 @@ export class SqliteGlossaryIndex {
 
     const stmt = this.db.prepare(`
       INSERT INTO entries (
-        id, term, normalized_term, domain, action, kind,
+        id, term, normalized_term, domain, site, action, kind,
         core_meaning, evidence_quote, source_url, captured_at,
         confidence, reviewed_at, updated_at, payload_json
       ) VALUES (
-        @id, @term, @normalized_term, @domain, @action, @kind,
+        @id, @term, @normalized_term, @domain, @site, @action, @kind,
         @core_meaning, @evidence_quote, @source_url, @captured_at,
         @confidence, @reviewed_at, @updated_at, @payload_json
       )
@@ -173,6 +179,7 @@ export class SqliteGlossaryIndex {
         term = excluded.term,
         normalized_term = excluded.normalized_term,
         domain = excluded.domain,
+        site = excluded.site,
         action = excluded.action,
         kind = excluded.kind,
         core_meaning = excluded.core_meaning,
@@ -202,11 +209,11 @@ export class SqliteGlossaryIndex {
     const db = this.db
     const insertStmt = db.prepare(`
       INSERT INTO entries (
-        id, term, normalized_term, domain, action, kind,
+        id, term, normalized_term, domain, site, action, kind,
         core_meaning, evidence_quote, source_url, captured_at,
         confidence, reviewed_at, updated_at, payload_json
       ) VALUES (
-        @id, @term, @normalized_term, @domain, @action, @kind,
+        @id, @term, @normalized_term, @domain, @site, @action, @kind,
         @core_meaning, @evidence_quote, @source_url, @captured_at,
         @confidence, @reviewed_at, @updated_at, @payload_json
       )
@@ -243,48 +250,87 @@ export class SqliteGlossaryIndex {
     const limit = params.limit ?? 200
     const offset = params.offset ?? 0
 
-    // 支持领域标签与站点标签的精确匹配及多标签匹配（例如 domain="AI", site="linux.do"）
+    // 支持领域标签、站点标签及带类型前缀（domain:xxx / site:xxx）的精确筛选，
+    // 并在 SQL 层先做预过滤以避免词库超过 500 条时被提前截断。
+    const domainPrefixMatch = /^(domain|site):(.*)$/i.exec(trimmedDomain)
+    const filterKind = domainPrefixMatch ? domainPrefixMatch[1]!.toLowerCase() : 'any'
+    const filterTag = (domainPrefixMatch ? domainPrefixMatch[2]! : trimmedDomain)
+      .trim()
+      .toLowerCase()
+
     const matchesDomainFilter = (entry: GlossaryEntry): boolean => {
-      if (!trimmedDomain) return true
+      if (!filterTag) return true
       const rawDomain = entry.domain?.trim() ?? ''
       const rawSite = entry.site?.trim() ?? ''
-      if (!rawDomain && !rawSite) return false
-      const target = trimmedDomain.toLowerCase()
-      if (rawDomain.toLowerCase() === target || rawSite.toLowerCase() === target) return true
-      return [...parseDomainTags(rawDomain), ...parseDomainTags(rawSite)]
-        .map((t) => t.toLowerCase())
-        .includes(target)
+      const matchDomain =
+        rawDomain.toLowerCase() === filterTag ||
+        parseDomainTags(rawDomain)
+          .map((t) => t.toLowerCase())
+          .includes(filterTag)
+      const matchSite =
+        rawSite.toLowerCase() === filterTag ||
+        parseSiteTags(rawSite)
+          .map((t) => t.toLowerCase())
+          .includes(filterTag)
+      if (filterKind === 'domain') return matchDomain
+      if (filterKind === 'site') return matchSite
+      return matchDomain || matchSite
     }
 
-    const fetchLimit = trimmedDomain ? Math.max(limit + offset, 500) : limit
-    const fetchOffset = trimmedDomain ? 0 : offset
     const applyDomainSlice = (items: GlossaryEntry[]): GlossaryEntry[] => {
-      if (!trimmedDomain) return items
+      if (!filterTag) return items
       return items.filter(matchesDomainFilter).slice(offset, offset + limit)
     }
 
+    const tagWhereSql = filterTag
+      ? filterKind === 'domain'
+        ? "AND LOWER(COALESCE(e.domain, '')) LIKE ?"
+        : filterKind === 'site'
+          ? "AND LOWER(COALESCE(e.site, '')) LIKE ?"
+          : "AND (LOWER(COALESCE(e.domain, '')) LIKE ? OR LOWER(COALESCE(e.site, '')) LIKE ?)"
+      : ''
+    const tagLikeArg = `%${filterTag}%`
+    const tagBindArgs = filterTag
+      ? filterKind === 'any'
+        ? [tagLikeArg, tagLikeArg]
+        : [tagLikeArg]
+      : []
+
     if (!trimmedQuery) {
-      const sql = `SELECT payload_json FROM entries ORDER BY updated_at DESC LIMIT ? OFFSET ?`
-      const rows = this.db.prepare(sql).all(fetchLimit, fetchOffset) as Array<{
-        payload_json: string
-      }>
+      if (!filterTag) {
+        const sql = `SELECT payload_json FROM entries ORDER BY updated_at DESC LIMIT ? OFFSET ?`
+        const rows = this.db.prepare(sql).all(limit, offset) as Array<{ payload_json: string }>
+        return this.parseRows(rows)
+      }
+      const sql = `SELECT e.payload_json FROM entries e WHERE 1=1 ${tagWhereSql} ORDER BY e.updated_at DESC`
+      const rows = this.db.prepare(sql).all(...tagBindArgs) as Array<{ payload_json: string }>
       return applyDomainSlice(this.parseRows(rows))
     }
 
     const ftsQuery = buildSafeFtsQuery(trimmedQuery)
     if (ftsQuery) {
       try {
-        const sql = `
-          SELECT e.payload_json
-          FROM entries_fts f
-          JOIN entries e ON e.rowid = f.rowid
-          WHERE entries_fts MATCH ?
-          ORDER BY bm25(entries_fts), e.updated_at DESC
-          LIMIT ? OFFSET ?
-        `
-        const rows = this.db.prepare(sql).all(ftsQuery, fetchLimit, fetchOffset) as Array<{
-          payload_json: string
-        }>
+        const sql = filterTag
+          ? `
+            SELECT e.payload_json
+            FROM entries_fts f
+            JOIN entries e ON e.rowid = f.rowid
+            WHERE entries_fts MATCH ? ${tagWhereSql}
+            ORDER BY bm25(entries_fts), e.updated_at DESC
+          `
+          : `
+            SELECT e.payload_json
+            FROM entries_fts f
+            JOIN entries e ON e.rowid = f.rowid
+            WHERE entries_fts MATCH ?
+            ORDER BY bm25(entries_fts), e.updated_at DESC
+            LIMIT ? OFFSET ?
+          `
+        const rows = (
+          filterTag
+            ? this.db.prepare(sql).all(ftsQuery, ...tagBindArgs)
+            : this.db.prepare(sql).all(ftsQuery, limit, offset)
+        ) as Array<{ payload_json: string }>
         const matched = applyDomainSlice(this.parseRows(rows))
         if (matched.length > 0) {
           return matched
@@ -296,17 +342,28 @@ export class SqliteGlossaryIndex {
 
     // 针对 CJK 子串或带标点片段的精确子串回退查询
     const likePattern = `%${trimmedQuery}%`
-    const likeSql = `
-      SELECT payload_json FROM entries
-      WHERE term LIKE ? OR core_meaning LIKE ? OR COALESCE(domain, '') LIKE ?
-      ORDER BY updated_at DESC
-      LIMIT ? OFFSET ?
-    `
-    const likeRows = this.db
-      .prepare(likeSql)
-      .all(likePattern, likePattern, likePattern, fetchLimit, fetchOffset) as Array<{
-      payload_json: string
-    }>
+    const likeSql = filterTag
+      ? `
+        SELECT e.payload_json FROM entries e
+        WHERE (e.term LIKE ? OR e.core_meaning LIKE ? OR COALESCE(e.domain, '') LIKE ? OR COALESCE(e.site, '') LIKE ?)
+        ${tagWhereSql}
+        ORDER BY e.updated_at DESC
+      `
+      : `
+        SELECT e.payload_json FROM entries e
+        WHERE e.term LIKE ? OR e.core_meaning LIKE ? OR COALESCE(e.domain, '') LIKE ? OR COALESCE(e.site, '') LIKE ?
+        ORDER BY e.updated_at DESC
+        LIMIT ? OFFSET ?
+      `
+    const likeRows = (
+      filterTag
+        ? this.db
+            .prepare(likeSql)
+            .all(likePattern, likePattern, likePattern, likePattern, ...tagBindArgs)
+        : this.db
+            .prepare(likeSql)
+            .all(likePattern, likePattern, likePattern, likePattern, limit, offset)
+    ) as Array<{ payload_json: string }>
     return applyDomainSlice(this.parseRows(likeRows))
   }
 
@@ -338,6 +395,7 @@ export class SqliteGlossaryIndex {
       term: entry.term,
       normalized_term: entry.normalizedTerm,
       domain: entry.domain,
+      site: entry.site ?? null,
       action: entry.action,
       kind: entry.kind,
       core_meaning: entry.coreMeaning,

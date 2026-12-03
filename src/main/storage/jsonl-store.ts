@@ -8,13 +8,34 @@ import path from 'node:path'
  * - JSONL latest-wins 读取（忽略尾部未闭合半行，跳过损坏中间行并统计损坏行数，AC-69）
  */
 
+function renameWithWinRetrySync(fromPath: string, toPath: string): void {
+  const maxAttempts = process.platform === 'win32' ? 4 : 1
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      fs.renameSync(fromPath, toPath)
+      return
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (attempt < maxAttempts && (code === 'EPERM' || code === 'EBUSY')) {
+        // Windows 杀软或同步工具短暂占用目标文件时短退避重试
+        const until = Date.now() + attempt * 25
+        while (Date.now() < until) {
+          // short synchronous spin backoff
+        }
+        continue
+      }
+      throw err
+    }
+  }
+}
+
 export function atomicWriteFileSync(
   filePath: string,
   content: string,
   options?: { backupPath?: string },
 ): void {
   const dir = path.dirname(filePath)
-  fs.mkdirSync(dir, { recursive: true })
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
 
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
   let fd: number | null = null
@@ -27,13 +48,20 @@ export function atomicWriteFileSync(
 
     if (options?.backupPath && fs.existsSync(filePath)) {
       try {
-        fs.copyFileSync(filePath, options.backupPath)
+        // 拒绝向符号链接路径写备份，防止覆盖 Vault/数据目录外部目标文件
+        const backupIsSymlink =
+          fs.existsSync(options.backupPath) && fs.lstatSync(options.backupPath).isSymbolicLink()
+        if (!backupIsSymlink) {
+          const backupTmp = `${options.backupPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`
+          fs.copyFileSync(filePath, backupTmp)
+          renameWithWinRetrySync(backupTmp, options.backupPath)
+        }
       } catch {
         // 备份失败时仍优先保证主写入或让调用方按需处理
       }
     }
 
-    fs.renameSync(tmpPath, filePath)
+    renameWithWinRetrySync(tmpPath, filePath)
   } catch (err) {
     if (fd !== null) {
       try {

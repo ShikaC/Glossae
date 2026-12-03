@@ -7,6 +7,7 @@ import {
   createEmptyModelUsageStats,
 } from '@core/routing/index'
 import type { StructuredLogger } from './logger'
+import { atomicWriteFileSync } from '../storage/jsonl-store'
 
 /**
  * 模型使用量统计持久化单一权威（<userData>/model-usage.json）：
@@ -145,15 +146,11 @@ export class ModelUsageService {
 
   private saveToDisk(): void {
     try {
-      const dir = path.dirname(this.filePath)
-      fs.mkdirSync(dir, { recursive: true })
       const payload: PersistedUsageFile = {
         version: 1,
         byProfile: this.byProfile,
       }
-      const tmpPath = `${this.filePath}.tmp`
-      fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
-      fs.renameSync(tmpPath, this.filePath)
+      atomicWriteFileSync(this.filePath, `${JSON.stringify(payload, null, 2)}\n`)
     } catch {
       this.logger?.warn('usage', { message: '写入 model-usage.json 失败' })
     }

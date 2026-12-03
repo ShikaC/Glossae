@@ -1,6 +1,7 @@
 import type { AnswerPayload } from '../answer/index'
 import {
   normalizeDomain,
+  normalizeSite,
   normalizeTerm,
   parseDomainTags,
   type GlossaryEntry,
@@ -138,7 +139,7 @@ export function buildGlossaryEntryFromDraft(params: {
   const term = draft.review.term.trim()
   const normalizedTerm = normalizeTerm(term)
   const domain = normalizeDomain(draft.review.domain)
-  const site = normalizeDomain(draft.review.site)
+  const site = normalizeSite(draft.review.site)
   const coreMeaning = draft.review.coreMeaning.trim()
   const keyPoints = draft.review.keyPoints.map((pt) => pt.trim()).filter(Boolean)
   const evidenceQuote = draft.review.evidenceQuote.trim()
