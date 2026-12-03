@@ -44,7 +44,8 @@
     "test:e2e": "playwright test",
     "package:mac": "pnpm build && electron-builder --mac dmg zip --arm64",
     "package:win": "pnpm build && electron-builder --win nsis portable --x64",
-    "check:licenses": "pnpm licenses list --json"
+    "verify:packaged": "node scripts/verify-packaged-app.mjs",
+    "check:licenses": "node scripts/check-licenses.mjs"
   },
   "dependencies": {
     "@electron-toolkit/preload": "3.0.2",

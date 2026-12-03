@@ -81,9 +81,11 @@ export function WorkspaceSurface() {
   const selectedIdRef = useRef<string | null>(null)
   const detailLoadSeqRef = useRef(0)
 
-  useEffect(() => {
-    selectedIdRef.current = selectedId
-  }, [selectedId])
+  const selectConversationId = useCallback((nextId: string | null) => {
+    // 同步更新 ref，避免同一事件循环内立即触发的 loadConversationDetail 读到旧 selectedId 而误丢弃详情
+    selectedIdRef.current = nextId
+    setSelectedId(nextId)
+  }, [])
 
   const { locale } = useMemo(
     () => getMessages(settings?.language ?? 'system'),
@@ -120,7 +122,7 @@ export function WorkspaceSurface() {
         const needsSetup = !viewData.onboardingCompleted || !viewData.activeProfileId
         setView(needsSetup ? 'settings' : 'conversations')
         if (!needsSetup && convList.length > 0 && convList[0]) {
-          setSelectedId(convList[0].id)
+          selectConversationId(convList[0].id)
           void loadConversationDetail(convList[0].id)
         }
       } catch {
@@ -140,20 +142,17 @@ export function WorkspaceSurface() {
         setSettingsSection(payload.section)
       }
       if (payload.conversationId) {
-        setSelectedId(payload.conversationId)
+        selectConversationId(payload.conversationId)
         void loadConversationDetail(payload.conversationId)
       }
     })
 
     const unsubConversations = window.glossae.on('conversations:changed', (nextSummaries) => {
       setSummaries(nextSummaries)
-      setSelectedId((prevSelected) => {
-        if (prevSelected && nextSummaries.some((item) => item.id === prevSelected)) {
-          void loadConversationDetail(prevSelected)
-          return prevSelected
-        }
-        return prevSelected
-      })
+      const currentId = selectedIdRef.current
+      if (currentId && nextSummaries.some((item) => item.id === currentId)) {
+        void loadConversationDetail(currentId)
+      }
     })
 
     const unsubWsDelta = window.glossae.on('workspace:aiDelta', (payload) => {
@@ -193,7 +192,7 @@ export function WorkspaceSurface() {
       unsubWsDone()
       unsubIndexStatus()
     }
-  }, [loadConversationDetail])
+  }, [loadConversationDetail, selectConversationId])
 
   useEffect(() => {
     document.documentElement.lang = locale
@@ -227,7 +226,7 @@ export function WorkspaceSurface() {
       const { conversation } = await window.glossae.invoke('conversations:create', {
         title: isZh ? '新会话' : 'New Conversation',
       })
-      setSelectedId(conversation.id)
+      selectConversationId(conversation.id)
       setActiveConversation(conversation)
       setStreamingState(null)
       setView('conversations')
@@ -237,7 +236,7 @@ export function WorkspaceSurface() {
   }
 
   function handleSelectConversation(conversationId: string): void {
-    setSelectedId(conversationId)
+    selectConversationId(conversationId)
     setView('conversations')
     void loadConversationDetail(conversationId)
   }
@@ -246,7 +245,7 @@ export function WorkspaceSurface() {
     await window.glossae.invoke('conversations:delete', { conversationId })
     if (selectedId === conversationId) {
       const next = summaries.find((s) => s.id !== conversationId) ?? null
-      setSelectedId(next?.id ?? null)
+      selectConversationId(next?.id ?? null)
       if (next) {
         void loadConversationDetail(next.id)
       } else {
@@ -267,8 +266,7 @@ export function WorkspaceSurface() {
           title: params.instruction.slice(0, 40),
         })
         targetId = conversation.id
-        selectedIdRef.current = conversation.id
-        setSelectedId(conversation.id)
+        selectConversationId(conversation.id)
         setActiveConversation(conversation)
       }
 

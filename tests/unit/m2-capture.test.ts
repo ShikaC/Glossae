@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
   buildFullscreenDisplayRect,
@@ -6,7 +7,7 @@ import {
   splitSelectionAcrossDisplays,
   type DisplayGeometry,
 } from '@core/capture/index'
-import { resolveUnpackedAsarPath } from '@main/platform/ocr'
+import { resolveGutenOcrModelPaths, resolveUnpackedAsarPath } from '@main/platform/ocr'
 
 describe('M2 core/capture 多显示器物理坐标与画布拼接布局', () => {
   const displays: DisplayGeometry[] = [
@@ -179,5 +180,13 @@ describe('M2 core/capture 多显示器物理坐标与画布拼接布局', () => 
     ).toBe(
       'C:\\Program Files\\Glossae\\resources\\app.asar.unpacked\\node_modules\\@gutenye\\ocr-models\\assets\\ppocr_keys_v1.txt',
     )
+  })
+
+  it('resolveGutenOcrModelPaths 通过 @gutenye/ocr-models/node 解析真实存在的 ONNX 模型与字典文件', () => {
+    const paths = resolveGutenOcrModelPaths()
+    expect(paths).not.toBeNull()
+    expect(fs.existsSync(paths!.detectionPath)).toBe(true)
+    expect(fs.existsSync(paths!.recognitionPath)).toBe(true)
+    expect(fs.existsSync(paths!.dictionaryPath)).toBe(true)
   })
 })

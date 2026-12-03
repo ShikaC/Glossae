@@ -22,5 +22,12 @@
 
 ### Changed
 
+- **M5 发布打包门禁与文档收口**：新增跨平台打包产物真实二进制冒烟脚本（`scripts/verify-packaged-app.mjs` / `pnpm verify:packaged`），直接通过打包后的 Electron 可执行文件校验 `better-sqlite3`（含 FTS5）、`selection-hook`、`sharp`、`onnxruntime-node` 与 `@gutenye/ocr-models/node` + `@gutenye/ocr-node` ONNX 推理及跨平台二进制裁剪与 macOS `Info.plist` 声明；新增生产依赖许可证门禁脚本（`scripts/check-licenses.mjs` / `pnpm check:licenses`）并登记 `@img/sharp-libvips-*`（`LGPL-3.0-or-later`）动态链接合规说明；在 `.github/workflows/ci.yml` 接入许可证检查、macOS `dmg + zip` 打包与双端 `verify:packaged` 校验；补齐 `docs/verification/macos/README.md` 并同步中英文 README 与 Windows 未签名 SmartScreen 已知约束说明。
 - Windows 真机验收改为固定目录与 Actions artifact 流程，降低重复拉取仓库带来的操作成本。
 - 仓库从初始提交起按公开开源项目维护，所有提交遵循 Conventional Commits 与脱敏规范。
+
+### Fixed
+
+- **打包与双端平台硬阻断加固**：解包 `@gutenye/ocr-models` / `sharp` / `@img` 并通过 `@gutenye/ocr-models/node` 显式映射 `app.asar.unpacked` 模型路径，裁剪跨平台 `onnxruntime-node` 冗余二进制；补齐 macOS `hardenedRuntime` AppleEvents entitlements、`Info.plist` 权限说明与 `build/icon.{icns,ico,png}` 图标资产；Windows 全部 `powershell.exe` 子进程统一启用 `windowsHide: true`；为 `defaultSession` 注入统一生产 CSP 并将剪贴板恢复迁移至 Electron 异步多格式 API；修复混合 DPI 多屏拼接错位、L2 跨屏锚点误取主屏与托盘深浅色自适应。
+- **安全、隐私与持久化一致性加固**：升级网页抓取与混合联网搜索 SSRF 守卫（手动处理重定向跳转、拦截 IPv4 映射 IPv6 与 DNS 解析回环/私网地址、修正 `fdroid.org` 误判）；将本地会话留档默认收紧为仅纯文本留档（`saveCaptureImages: false`、剔除 `ocrText`、落盘文件权限 `0o600`）；加固 Obsidian 写入防符号链接逃逸、托管块标记转义、支持清空 `site` 与 YAML 键值转义；为 `persist:search` 与 `defaultSession` 添加默认拒绝权限处理器并拦截自动下载外部唤起；API Key 变更目标域名或协议时强制解绑且禁用重定向；修复 L2 跨选区隐私泄露；升级 SQLite FTS5 至 v2（新增 `site` 索引列与 SQL 层精确 `domain:`/`site:` 筛选，消除 500 条截断）；为 JSONL 追加写入补齐崩溃半行自愈，`sink-retry.json` 补齐终态 `.bak` 过滤与 superseded `partial` 草稿收敛，并强化日志脱敏与 IPC 主帧来源校验。
+- **状态机、并发竞态与交互细节加固**：修复 OpenAI/Anthropic 流式总超时错误码映射、追问中断态广播、结果面板取消握手回放、分段总结错误静默吞没、`historyTurns` 无界增长、删除/清空会话时取消在途工作台请求、截图覆盖层与 OCR 异步竞态、`did-start-loading` 窗口重载状态重置及用户关闭结果窗资源清理；全面优化暗黑模式按钮对比度（新增 `--accent-solid`）、所有模态窗与输入框 IME 组合态 `Escape`/`Enter` 防误触、知识库 `#领域`/`@站点` 精确筛选与手动词条失败原地复用草稿、审核窗口保存串行化与预览归一化对齐，以及工作台并发加载顺序保护。

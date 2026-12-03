@@ -29,6 +29,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm format:check
+      - run: pnpm check:licenses
 
   typecheck:
     name: Typecheck
@@ -75,7 +76,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - run: pnpm exec electron-builder --mac zip --arm64 --publish never
+      - run: pnpm exec electron-builder --mac dmg zip --arm64 --publish never
+      - run: pnpm verify:packaged
 
   build-win:
     name: Build (Windows)
@@ -93,6 +95,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm exec electron-builder --win nsis portable --x64 --publish never
+      - run: pnpm verify:packaged
       - name: Prepare Windows acceptance artifact
         id: meta
         shell: pwsh

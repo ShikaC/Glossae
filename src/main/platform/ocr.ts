@@ -21,18 +21,39 @@ export function resolveUnpackedAsarPath(filePath: string): string {
   return filePath.replace(/([/\\]app\.asar)(?=[/\\])/i, '$1.unpacked')
 }
 
-function resolveGutenOcrModelPaths(): {
+export function resolveGutenOcrModelPaths(): {
   detectionPath: string
   recognitionPath: string
   dictionaryPath: string
 } | null {
+  const candidates: string[] = []
   try {
     const req = createRequire(import.meta.url)
     const ocrNodeEntry = req.resolve('@gutenye/ocr-node')
-    const ocrModelsEntry = req.resolve('@gutenye/ocr-models', {
+    // @gutenye/ocr-models 仅通过 exports["./node"] 暴露入口，不能直接 resolve 包根路径
+    const ocrModelsEntry = req.resolve('@gutenye/ocr-models/node', {
       paths: [path.dirname(ocrNodeEntry), process.cwd()],
     })
-    const assetsDir = resolveUnpackedAsarPath(path.join(path.dirname(ocrModelsEntry), 'assets'))
+    candidates.push(resolveUnpackedAsarPath(path.join(path.dirname(ocrModelsEntry), 'assets')))
+  } catch {
+    // 继续尝试 resourcesPath 兜底路径
+  }
+
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
+  if (resourcesPath) {
+    candidates.push(
+      path.join(
+        resourcesPath,
+        'app.asar.unpacked',
+        'node_modules',
+        '@gutenye',
+        'ocr-models',
+        'assets',
+      ),
+    )
+  }
+
+  for (const assetsDir of candidates) {
     const detectionPath = path.join(assetsDir, 'ch_PP-OCRv4_det_infer.onnx')
     const recognitionPath = path.join(assetsDir, 'ch_PP-OCRv4_rec_infer.onnx')
     const dictionaryPath = path.join(assetsDir, 'ppocr_keys_v1.txt')
@@ -43,8 +64,6 @@ function resolveGutenOcrModelPaths(): {
     ) {
       return { detectionPath, recognitionPath, dictionaryPath }
     }
-  } catch {
-    // 回退到默认模型定位
   }
   return null
 }
