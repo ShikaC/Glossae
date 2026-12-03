@@ -138,8 +138,8 @@ test('M1a 划词 -> 工具栏 -> 流式结果面板 -> 追问真机端到端验�
     const toolbarPage = await toolbarWindowPromise
     await toolbarPage.waitForLoadState('domcontentloaded')
 
-    // 验证工具栏按钮状态（总结在 M3 启用，解释/翻译/润色/搜索/复制可用，语境卡片 L0/L1 可展开）
-    await expect(toolbarPage.getByRole('button', { name: /总结|Summarize/ })).toBeDisabled()
+    // 验证工具栏按钮状态（总结、解释、翻译、润色、搜索、复制均可用，语境卡片 L0/L1 可展开）
+    await expect(toolbarPage.getByRole('button', { name: /总结|Summarize/ })).toBeEnabled()
     await expect(toolbarPage.getByRole('button', { name: /^搜索$|^Search$/ })).toBeEnabled()
     await toolbarPage.getByRole('button', { name: /语境|Context/ }).click()
     await expect(toolbarPage.getByLabel('L0')).toHaveValue('最近大家都在讨论用 muse 写代码')
