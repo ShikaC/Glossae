@@ -135,6 +135,59 @@ describe('M3 适配器：SafePageFetchAdapter SSRF 守卫、HTML 正文提取与
     expect(extracted.text).not.toContain('Login')
   })
 
+  it('使用 Mozilla Readability 自动剔除订阅表单、相关推荐卡片与侧边栏噪点，仅保留文章正文', () => {
+    const adapter = new SafePageFetchAdapter()
+    const noisyBlogHtml = `<!doctype html>
+      <html>
+        <head>
+          <title>Safety Nudges in the Workplace | ecoPortal</title>
+          <meta property="og:site_name" content="ecoPortal" />
+        </head>
+        <body>
+          <header role="banner"><a href="/">ecoPortal</a><a href="/pricing">Pricing</a></header>
+          <div class="page-layout">
+            <div class="sidebar-widget">
+              <h3>Table of contents</h3>
+              <ul><li><a href="#intro">Intro</a></li></ul>
+            </div>
+            <div class="article-body">
+              <h1>Safety Nudges in the Workplace</h1>
+              <p>Nudge Theory focuses on using subtle cues and environmental design to influence safer workplace behaviours. By appealing to subconscious decision-making, organisations can foster safety compliance naturally, without enforcing strict rules or micromanagement.</p>
+              <h2>Why Visual Cues Work Better Than Manuals</h2>
+              <p>Workers make hundreds of micro-decisions every shift. Placing clear floor markings, checklists at the point of action, and timely prompts reduces cognitive friction and measurably lowers incident rates across industrial sites.</p>
+              <p>Research across manufacturing and healthcare teams confirms that low-friction behavioral nudges outperform periodic compliance memos when sustained over twelve months.</p>
+              <div class="newsletter-cta">
+                <h3>Get fresh H&amp;S insights weekly</h3>
+                <form><label>Company email*</label><input type="email" /><button>Subscribe</button></form>
+              </div>
+              <section class="related-posts">
+                <h2>YOU MIGHT ALSO LIKE:</h2>
+                <div><span>blog</span><h3><a href="/retail">A Guide for Retail Managers</a></h3><a href="/retail">Read more</a></div>
+                <div><span>webinars</span><h3><a href="/controls">Will Your Critical Controls Work When It Matters?</a></h3><a href="/controls">Read more</a></div>
+              </section>
+            </div>
+          </div>
+          <footer>All rights reserved</footer>
+        </body>
+      </html>`
+
+    const extracted = adapter.extractFromHtml(
+      noisyBlogHtml,
+      'https://ecoportal.com/blog/safety-nudges',
+    )
+    expect(extracted.siteName).toBe('ecoPortal')
+    expect(extracted.text).toContain('Nudge Theory focuses on using subtle cues')
+    expect(extracted.text).toContain('Why Visual Cues Work Better Than Manuals')
+    expect(extracted.text).toContain('Workers make hundreds of micro-decisions every shift.')
+    // 确认订阅表单、相关推荐与页眉页脚噪点已被 Readability 与预剪枝彻底剔除
+    expect(extracted.text).not.toContain('YOU MIGHT ALSO LIKE')
+    expect(extracted.text).not.toContain('A Guide for Retail Managers')
+    expect(extracted.text).not.toContain('Will Your Critical Controls Work')
+    expect(extracted.text).not.toContain('Get fresh H&S insights weekly')
+    expect(extracted.text).not.toContain('All rights reserved')
+    expect(extracted.text).not.toContain('Pricing')
+  })
+
   it('正确解析 DuckDuckGo HTML 结果、解包 uddg 重定向并去重', () => {
     const ddgHtml = `
       <div class="result">

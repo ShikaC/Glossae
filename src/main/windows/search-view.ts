@@ -379,7 +379,7 @@ export class SearchViewController {
   }
 
   /**
-   * M3：只读获取当前搜索页 DOM HTML、URL 与标题，供“抓取正文”与“解释当前页面”使用（绝不修改页面）。
+   * M3：只读获取当前搜索页清洗后的渲染 DOM HTML、URL 与标题（克隆节点并在副本上剔除隐藏元素与脚本，绝不修改原页面）。
    */
   async extractCurrentHtml(): Promise<{ html: string; url: string; title: string }> {
     const wc = this.view?.webContents
@@ -387,11 +387,47 @@ export class SearchViewController {
       throw new Error('搜索页面视图尚未就绪')
     }
     const payload = (await wc.executeJavaScript(
-      `(() => ({
-        html: document.documentElement ? document.documentElement.outerHTML : '',
-        url: location.href || '',
-        title: document.title || '',
-      }))()`,
+      `(() => {
+        const root = document.documentElement;
+        if (!root) return { html: '', url: location.href || '', title: document.title || '' };
+        const clone = root.cloneNode(true);
+        const liveEls = root.querySelectorAll('*');
+        const cloneEls = clone.querySelectorAll('*');
+        const toRemove = [];
+        const len = Math.min(liveEls.length, cloneEls.length);
+        for (let i = 0; i < len; i++) {
+          const live = liveEls[i];
+          const c = cloneEls[i];
+          const tag = live.tagName;
+          if (
+            tag === 'SCRIPT' ||
+            tag === 'STYLE' ||
+            tag === 'NOSCRIPT' ||
+            tag === 'TEMPLATE' ||
+            tag === 'SVG' ||
+            tag === 'IFRAME'
+          ) {
+            toRemove.push(c);
+            continue;
+          }
+          if (live.hasAttribute('hidden') || live.getAttribute('aria-hidden') === 'true') {
+            toRemove.push(c);
+            continue;
+          }
+          try {
+            const st = window.getComputedStyle(live);
+            if (st && (st.display === 'none' || st.visibility === 'hidden')) {
+              toRemove.push(c);
+            }
+          } catch {}
+        }
+        for (const node of toRemove) node.remove();
+        return {
+          html: clone.outerHTML,
+          url: location.href || '',
+          title: document.title || '',
+        };
+      })()`,
       true,
     )) as { html: string; url: string; title: string }
     return payload

@@ -1,3 +1,5 @@
+import { Readability } from '@mozilla/readability'
+import { parseHTML } from 'linkedom'
 import { GlossaeError } from '@contracts/errors'
 import type { PageFetchPort, WebPageExtractResult } from '@core/ports/index'
 import type { StructuredLogger } from '../services/logger'
@@ -6,7 +8,8 @@ import type { StructuredLogger } from '../services/logger'
  * M3 安全网页抓取与只读正文提取适配器：
  * - 仅允许 http/https；默认拦截环回、内网与链路本地地址，防止 SSRF
  * - 限制单次超时（默认 8s）与最大读取字节数（2MB）
- * - 纯内存 HTML 清洗提取：保留标题层级（转为 Markdown `#`）与段落边界，供长文分片与联网简介复用
+ * - 使用 linkedom + @mozilla/readability（Firefox 阅读模式同源算法）自动提纯文章正文并过滤导航、订阅表单与相关推荐噪点
+ * - 保留 Markdown 标题层级（`#`/`##`/`###`）与段落边界；非文章页（如首页或搜索结果页）平滑回退至精简正文抽取
  */
 
 const DEFAULT_FETCH_TIMEOUT_MS = 8_000
@@ -158,12 +161,30 @@ export class SafePageFetchAdapter implements PageFetchPort {
       // 保留 fallbackTitle
     }
 
-    const title = extractHtmlTitle(html) || fallbackTitle || safeUrl
-    const siteName = extractMetaContent(html, 'og:site_name') || hostname || undefined
+    const rawTitle = extractHtmlTitle(html) || fallbackTitle || safeUrl
+    const rawSiteName = extractMetaContent(html, 'og:site_name') || hostname || undefined
     const metaDesc =
       extractMetaContent(html, 'description') || extractMetaContent(html, 'og:description') || ''
 
-    // 优先截取 <article> 或 <main> 主体区域，回退至 <body>
+    // 1. 优先使用 linkedom + @mozilla/readability 按文本密度提纯正文，过滤推荐卡片/订阅框/侧栏噪点
+    const readabilityResult = extractWithReadability(html, safeUrl)
+    if (readabilityResult && readabilityResult.text.length >= 60) {
+      const resolvedTitle =
+        decodeHtmlEntities(readabilityResult.title || rawTitle)
+          .replace(/\s+/g, ' ')
+          .trim() || safeUrl
+      const resolvedSiteName = decodeHtmlEntities(
+        readabilityResult.siteName || rawSiteName || '',
+      ).trim()
+      return {
+        title: resolvedTitle,
+        url: safeUrl,
+        text: readabilityResult.text,
+        ...(resolvedSiteName ? { siteName: resolvedSiteName } : {}),
+      }
+    }
+
+    // 2. 非文章页（如极简官网首页、搜索结果页）平滑回退至结构标签提取与 meta description
     const articleMatch = /<article\b[^>]*>([\s\S]*?)<\/article>/i.exec(html)
     const mainMatch = /<main\b[^>]*>([\s\S]*?)<\/main>/i.exec(html)
     const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(html)
@@ -172,6 +193,9 @@ export class SafePageFetchAdapter implements PageFetchPort {
     let text = htmlToCleanMarkdownText(candidateHtml)
     if (text.length < 60 && candidateHtml !== (bodyMatch?.[1] ?? html)) {
       text = htmlToCleanMarkdownText(bodyMatch?.[1] ?? html)
+    }
+    if (readabilityResult && readabilityResult.text.length > text.length) {
+      text = readabilityResult.text
     }
     if (text.length < 40 && metaDesc) {
       text = [metaDesc, text].filter(Boolean).join('\n\n')
@@ -183,11 +207,131 @@ export class SafePageFetchAdapter implements PageFetchPort {
     }
 
     return {
-      title: decodeHtmlEntities(title).replace(/\s+/g, ' ').trim() || safeUrl,
+      title: decodeHtmlEntities(rawTitle).replace(/\s+/g, ' ').trim() || safeUrl,
       url: safeUrl,
       text: normalized,
-      ...(siteName ? { siteName: decodeHtmlEntities(siteName).trim() } : {}),
+      ...(rawSiteName ? { siteName: decodeHtmlEntities(rawSiteName).trim() } : {}),
     }
+  }
+}
+
+const BOILERPLATE_ATTR_RE =
+  /(?:^|[-_\s])(related[-_]?posts?|you[-_]?might[-_]?also[-_]?like|recommended|newsletter|subscribe|signup|cookie[-_]?(?:banner|consent|notice)|share[-_]?(?:bar|buttons?|links?)|social[-_]?share|comments?[-_]?(?:section|list|wrap)|breadcrumb|sidebar|widget|promo|cta[-_]?box|advertisement|ad[-_]?slot)(?:$|[-_\s])/i
+
+const NOISE_SECTION_HEADING_RE =
+  /^(?:you\s+might\s+also\s+like|related\s+(?:posts?|articles?|reading|stories|content)|recommended\s+(?:for\s+you|reading|posts?)|more\s+from|read\s+next|popular\s+posts?|相关推荐|相关阅读|延伸阅读|猜你喜欢|热门推荐|订阅我们|加入社区)[：:!\s]*$/i
+
+interface DomElementLike {
+  parentNode: unknown
+  tagName?: string
+  textContent: string | null
+  remove(): void
+  getAttribute(name: string): string | null
+  querySelector(selector: string): DomElementLike | null
+  querySelectorAll(selector: string): Iterable<DomElementLike>
+}
+
+interface DomDocumentLike {
+  querySelectorAll(selector: string): Iterable<DomElementLike>
+}
+
+function pruneBoilerplateDom(doc: DomDocumentLike): void {
+  const staticNoise = doc.querySelectorAll(
+    'script, style, noscript, template, svg, iframe, canvas, nav, footer, aside, form, [hidden], [aria-hidden="true"], [role="navigation"], [role="banner"], [role="contentinfo"], [role="complementary"]',
+  )
+  for (const el of Array.from(staticNoise)) {
+    el.remove()
+  }
+
+  // 清除常见的订阅框、相关推荐卡片、分享栏、评论区容器（绝不误删包含 <article>/<main> 的祖先或大段正文容器）
+  const candidates = doc.querySelectorAll('div, section, ul')
+  for (const el of Array.from(candidates)) {
+    if (!el.parentNode) continue
+    const tag = el.tagName?.toUpperCase()
+    if (tag === 'HTML' || tag === 'BODY' || tag === 'MAIN' || tag === 'ARTICLE') continue
+    if (el.querySelector('article, main')) continue
+
+    const attrSignal = `${el.getAttribute('class') ?? ''} ${el.getAttribute('id') ?? ''}`
+    if (attrSignal.trim() && BOILERPLATE_ATTR_RE.test(attrSignal)) {
+      const textLen = (el.textContent ?? '').replace(/\s+/g, ' ').trim().length
+      if (textLen < 1800) {
+        el.remove()
+        continue
+      }
+    }
+
+    // 识别“You might also like / 相关推荐”标题包裹的推荐卡片区块
+    const firstHeading = el.querySelector('h2, h3, h4')
+    if (firstHeading) {
+      const headingText = (firstHeading.textContent ?? '').replace(/\s+/g, ' ').trim()
+      if (NOISE_SECTION_HEADING_RE.test(headingText)) {
+        const totalText = (el.textContent ?? '').replace(/\s+/g, ' ').trim().length
+        const linkText = Array.from(el.querySelectorAll('a')).reduce<number>(
+          (sum, a) => sum + (a.textContent ?? '').trim().length,
+          0,
+        )
+        // 仅当该区块位于非正文大容器且链接密度较高或体积较小时移除
+        if (totalText < 1500 || (totalText > 0 && linkText / totalText > 0.35)) {
+          el.remove()
+        }
+      }
+    }
+  }
+}
+
+function extractWithReadability(
+  html: string,
+  url: string,
+): { title?: string; siteName?: string; text: string } | null {
+  try {
+    const wrappedHtml = /<html\b/i.test(html)
+      ? html
+      : `<!doctype html><html><head><meta charset="utf-8"></head><body>${html}</body></html>`
+    const { document: doc } = parseHTML(wrappedHtml)
+
+    // 注入 <base href> 供 Readability 补全相对链接
+    if (url && /^https?:\/\//i.test(url) && doc.head && !doc.head.querySelector('base')) {
+      const base = doc.createElement('base')
+      base.setAttribute('href', url)
+      doc.head.appendChild(base)
+    }
+
+    pruneBoilerplateDom(doc as unknown as DomDocumentLike)
+
+    const reader = new Readability(doc as unknown as ConstructorParameters<typeof Readability>[0], {
+      charThreshold: 120,
+      keepClasses: false,
+    })
+    const article = reader.parse()
+    if (!article) return null
+
+    const rawBody = article.content
+      ? htmlToCleanMarkdownText(article.content)
+      : (article.textContent ?? '').replace(/\r\n/g, '\n').trim()
+    const cleaned = rawBody.trim()
+    if (!cleaned) return null
+
+    const cleanTitle = (article.title ?? '').replace(/\s+/g, ' ').trim()
+    const firstLine =
+      cleaned
+        .split('\n')[0]
+        ?.replace(/^#+\s*/, '')
+        .trim() ?? ''
+    const withHeading =
+      cleanTitle &&
+      firstLine &&
+      !firstLine.toLowerCase().includes(cleanTitle.toLowerCase()) &&
+      !cleanTitle.toLowerCase().includes(firstLine.toLowerCase())
+        ? `# ${cleanTitle}\n\n${cleaned}`
+        : cleaned
+
+    return {
+      title: cleanTitle || undefined,
+      siteName: (article.siteName ?? '').trim() || undefined,
+      text: withHeading,
+    }
+  } catch {
+    return null
   }
 }
 
