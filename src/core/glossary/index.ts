@@ -34,6 +34,7 @@ export interface GlossaryEntry {
   term: string
   normalizedTerm: string
   domain: string | null
+  site?: string | null
   action: ModelActionId
   kind: AnswerKind
   coreMeaning: string
@@ -130,15 +131,53 @@ export function normalizeTerm(raw: string): string {
 }
 
 /**
- * 归一化领域：去除首尾空白，空字符串与保留字 general 统一映射为 null。
+ * 将领域/站点字符串按常见分隔符（逗号、斜杠、顿号、竖线、分号）拆分为去重后的独立标签列表。
+ * 例如 "AI 编程 / 社区论坛" -> ["AI 编程", "社区论坛"]，同时完整保留 "linux.do" 等域名。
+ */
+export function parseDomainTags(raw: string | null | undefined): string[] {
+  if (!raw) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of raw.split(/[,，/／、|;；]+/)) {
+    const cleaned = part.trim()
+    if (!cleaned || cleaned.toLowerCase() === 'general') continue
+    const key = cleaned.toLowerCase()
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(cleaned)
+    }
+  }
+  return out
+}
+
+/**
+ * 从来源 URL 中提取简洁的站点标签（例如 https://www.linux.do/t/123 -> linux.do）。
+ */
+export function extractSiteTagFromUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null
+  try {
+    const parsed = new URL(rawUrl.trim())
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    const host = parsed.hostname
+      .replace(/^www\./i, '')
+      .trim()
+      .toLowerCase()
+    return host || null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 归一化领域/站点标签：拆分合并分隔符并统一以 ", " 连接，空值与保留字 general 映射为 null。
  */
 export function normalizeDomain(raw: string | null | undefined): string | null {
   if (raw === null || raw === undefined) return null
-  const trimmed = raw.trim()
-  if (!trimmed || trimmed.toLowerCase() === 'general') {
+  const tags = parseDomainTags(raw)
+  if (tags.length === 0) {
     return null
   }
-  return trimmed
+  return tags.join(', ')
 }
 
 /**

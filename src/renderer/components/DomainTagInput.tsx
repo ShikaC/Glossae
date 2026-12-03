@@ -1,11 +1,14 @@
 import { useRef, useState } from 'react'
+import { parseDomainTags } from '@contracts/facade'
 import styles from './DomainTagInput.module.css'
 
 /**
  * 可选且可自由输入的标签式领域/站点选择器：
- * - 输入后按 Enter 或逗号自动转为标签胶囊；Backspace 可删除末尾标签
+ * - 输入后按 Enter 或逗号/斜杠自动转为独立标签胶囊；Backspace 可删除末尾标签
  * - 支持点选知识库已有标签或内置推荐领域标签，统一序列化为逗号分隔字符串（兼容 domain: string | null 与 80 字符上限）
  */
+
+export { parseDomainTags }
 
 export const DEFAULT_DOMAIN_SUGGESTIONS_ZH = [
   'AI',
@@ -27,21 +30,13 @@ export const DEFAULT_DOMAIN_SUGGESTIONS_EN = [
   'Research',
 ] as const
 
-export function parseDomainTags(raw: string | null | undefined): string[] {
-  if (!raw) return []
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const part of raw.split(/[,，]/)) {
-    const cleaned = part.trim()
-    if (!cleaned || cleaned.toLowerCase() === 'general') continue
-    const key = cleaned.toLowerCase()
-    if (!seen.has(key)) {
-      seen.add(key)
-      out.push(cleaned)
-    }
-  }
-  return out
-}
+export const DEFAULT_SITE_SUGGESTIONS = [
+  'github.com',
+  'linux.do',
+  'arxiv.org',
+  'zhihu.com',
+  'wikipedia.org',
+] as const
 
 export function serializeDomainTags(tags: readonly string[]): string {
   return tags.join(', ')
@@ -52,6 +47,7 @@ export interface DomainTagInputProps {
   disabled?: boolean
   hasError?: boolean
   ariaLabel: string
+  kind?: 'domain' | 'site'
   suggestions: readonly string[]
   isZh: boolean
   onChange: (nextDomain: string) => void
@@ -63,6 +59,7 @@ export function DomainTagInput({
   disabled,
   hasError,
   ariaLabel,
+  kind = 'domain',
   suggestions,
   isZh,
   onChange,
@@ -128,7 +125,12 @@ export function DomainTagInput({
 
   const mergedSuggestions: string[] = []
   const seenSug = new Set<string>()
-  const defaults = isZh ? DEFAULT_DOMAIN_SUGGESTIONS_ZH : DEFAULT_DOMAIN_SUGGESTIONS_EN
+  const defaults =
+    kind === 'site'
+      ? DEFAULT_SITE_SUGGESTIONS
+      : isZh
+        ? DEFAULT_DOMAIN_SUGGESTIONS_ZH
+        : DEFAULT_DOMAIN_SUGGESTIONS_EN
   for (const item of [...suggestions, ...defaults]) {
     const cleaned = item.trim()
     if (!cleaned) continue
@@ -173,9 +175,13 @@ export function DomainTagInput({
           disabled={disabled}
           placeholder={
             tags.length === 0
-              ? isZh
-                ? '输入领域或站点后按回车生成标签…'
-                : 'Type domain/site and press Enter…'
+              ? kind === 'site'
+                ? isZh
+                  ? '输入站点标签后按回车（如 linux.do、github.com）…'
+                  : 'Type site tag and press Enter (e.g. github.com)…'
+                : isZh
+                  ? '输入领域标签后按回车（如 AI、后端）…'
+                  : 'Type domain tag and press Enter (e.g. AI, Backend)…'
               : isZh
                 ? '继续添加标签…'
                 : 'Add tag…'
@@ -184,7 +190,13 @@ export function DomainTagInput({
           onChange={(e) => setInputText(e.target.value)}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return
-            if (e.key === 'Enter' || e.key === ',' || e.key === '，') {
+            if (
+              e.key === 'Enter' ||
+              e.key === ',' ||
+              e.key === '，' ||
+              e.key === '/' ||
+              e.key === '、'
+            ) {
               e.preventDefault()
               addRawText(inputText, true)
             } else if (e.key === 'Backspace' && !inputText && tags.length > 0) {
@@ -203,7 +215,15 @@ export function DomainTagInput({
       {!disabled && mergedSuggestions.length > 0 && (
         <div
           className={styles.suggestions}
-          aria-label={isZh ? '可选领域标签' : 'Domain tag options'}
+          aria-label={
+            kind === 'site'
+              ? isZh
+                ? '可选站点标签'
+                : 'Site tag options'
+              : isZh
+                ? '可选领域标签'
+                : 'Domain tag options'
+          }
         >
           <span className={styles.suggestionsLabel}>{isZh ? '快速选择：' : 'Quick tags:'}</span>
           {mergedSuggestions.map((tag) => {

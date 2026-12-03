@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { validateModelProfileInput } from '@contracts/facade'
 import type { ModelProfileInput, ModelProfileView, ResolvedUiLanguage } from '@contracts/types'
+import { DropdownSelect } from '@renderer/components/DropdownSelect'
 import type { Messages } from '@renderer/i18n/index'
 import { CONTEXT_WINDOW_PRESETS, MAX_OUTPUT_PRESETS, PROVIDER_PRESETS } from './presets'
 import styles from './SettingsSurface.module.css'
@@ -150,23 +151,20 @@ export function ModelEditorModal({
 
         <div className={styles.modalBody}>
           {mode === 'create' && (
-            <label className={styles.field}>
+            <div className={styles.field}>
               <span className={styles.label}>
                 {isZh ? '快速选择常见服务商' : 'Quick Provider Preset'}
               </span>
-              <select
-                className={styles.select}
-                aria-label={isZh ? '快速选择常见服务商' : 'Quick Provider Preset'}
+              <DropdownSelect
+                ariaLabel={isZh ? '快速选择常见服务商' : 'Quick Provider Preset'}
                 value={selectedPreset}
-                onChange={(e) => handleApplyProviderPreset(e.target.value)}
-              >
-                {PROVIDER_PRESETS.map((preset) => (
-                  <option key={preset.id} value={preset.id}>
-                    {isZh ? preset.labelZh : preset.labelEn}
-                  </option>
-                ))}
-              </select>
-            </label>
+                options={PROVIDER_PRESETS.map((preset) => ({
+                  value: preset.id,
+                  label: isZh ? preset.labelZh : preset.labelEn,
+                }))}
+                onChange={(val) => handleApplyProviderPreset(val)}
+              />
+            </div>
           )}
 
           <div className={styles.fieldRow}>
@@ -179,23 +177,23 @@ export function ModelEditorModal({
                 onChange={(e) => setDraft({ ...draft, name: e.target.value })}
               />
             </label>
-            <label className={styles.field}>
+            <div className={styles.field}>
               <span className={styles.label}>{t.model.protocol}</span>
-              <select
-                className={styles.select}
-                aria-label={t.model.protocol}
+              <DropdownSelect
+                ariaLabel={t.model.protocol}
                 value={draft.protocol}
-                onChange={(e) =>
+                options={[
+                  { value: 'openai', label: 'OpenAI Compatible' },
+                  { value: 'anthropic', label: 'Anthropic Messages' },
+                ]}
+                onChange={(val) =>
                   setDraft({
                     ...draft,
-                    protocol: e.target.value as ModelProfileView['protocol'],
+                    protocol: val as ModelProfileView['protocol'],
                   })
                 }
-              >
-                <option value="openai">OpenAI Compatible</option>
-                <option value="anthropic">Anthropic Messages</option>
-              </select>
-            </label>
+              />
+            </div>
           </div>
 
           <div className={styles.fieldRow}>
@@ -214,7 +212,7 @@ export function ModelEditorModal({
               </span>
             </label>
 
-            <label className={styles.field}>
+            <div className={styles.field}>
               <span className={styles.label}>{t.model.modelName}</span>
               <input
                 className={styles.input}
@@ -223,29 +221,26 @@ export function ModelEditorModal({
                 onChange={(e) => setDraft({ ...draft, model: e.target.value })}
               />
               {fetchedModels.length > 0 && (
-                <select
-                  className={styles.select}
-                  aria-label={isZh ? '选择可用模型 ID' : 'Select available model ID'}
+                <DropdownSelect
+                  ariaLabel={isZh ? '选择可用模型 ID' : 'Select available model ID'}
                   value={fetchedModels.includes(draft.model.trim()) ? draft.model.trim() : ''}
-                  onChange={(e) => {
-                    if (e.target.value) {
-                      setDraft({ ...draft, model: e.target.value })
+                  options={[
+                    {
+                      value: '',
+                      label: isZh
+                        ? `从已获取的 ${fetchedModels.length} 个模型 ID 中选择…`
+                        : `Choose from ${fetchedModels.length} fetched models…`,
+                    },
+                    ...fetchedModels.map((modelId) => ({ value: modelId, label: modelId })),
+                  ]}
+                  onChange={(val) => {
+                    if (val) {
+                      setDraft({ ...draft, model: val })
                     }
                   }}
-                >
-                  <option value="">
-                    {isZh
-                      ? `从已获取的 ${fetchedModels.length} 个模型 ID 中选择…`
-                      : `Choose from ${fetchedModels.length} fetched models…`}
-                  </option>
-                  {fetchedModels.map((modelId) => (
-                    <option key={modelId} value={modelId}>
-                      {modelId}
-                    </option>
-                  ))}
-                </select>
+                />
               )}
-            </label>
+            </div>
           </div>
 
           <div className={styles.field}>
@@ -287,26 +282,25 @@ export function ModelEditorModal({
           <div className={styles.fieldRow}>
             <div className={styles.field}>
               <span className={styles.label}>{t.model.contextWindow}</span>
-              <select
-                className={styles.select}
-                aria-label={t.model.contextWindow}
+              <DropdownSelect
+                ariaLabel={t.model.contextWindow}
                 value={customContextWindow ? 'custom' : String(draft.contextWindow)}
-                onChange={(e) => {
-                  if (e.target.value === 'custom') {
+                options={[
+                  ...CONTEXT_WINDOW_PRESETS.map((opt) => ({
+                    value: String(opt.value),
+                    label: isZh ? opt.labelZh : opt.labelEn,
+                  })),
+                  { value: 'custom', label: isZh ? '自定义数值…' : 'Custom value…' },
+                ]}
+                onChange={(val) => {
+                  if (val === 'custom') {
                     setCustomContextWindow(true)
                   } else {
                     setCustomContextWindow(false)
-                    setDraft({ ...draft, contextWindow: Number(e.target.value) })
+                    setDraft({ ...draft, contextWindow: Number(val) })
                   }
                 }}
-              >
-                {CONTEXT_WINDOW_PRESETS.map((opt) => (
-                  <option key={opt.value} value={String(opt.value)}>
-                    {isZh ? opt.labelZh : opt.labelEn}
-                  </option>
-                ))}
-                <option value="custom">{isZh ? '自定义数值…' : 'Custom value…'}</option>
-              </select>
+              />
               {customContextWindow && (
                 <input
                   type="number"
@@ -320,26 +314,25 @@ export function ModelEditorModal({
 
             <div className={styles.field}>
               <span className={styles.label}>{t.model.maxOutputTokens}</span>
-              <select
-                className={styles.select}
-                aria-label={t.model.maxOutputTokens}
+              <DropdownSelect
+                ariaLabel={t.model.maxOutputTokens}
                 value={customMaxOutput ? 'custom' : String(draft.maxOutputTokens)}
-                onChange={(e) => {
-                  if (e.target.value === 'custom') {
+                options={[
+                  ...MAX_OUTPUT_PRESETS.map((opt) => ({
+                    value: String(opt.value),
+                    label: isZh ? opt.labelZh : opt.labelEn,
+                  })),
+                  { value: 'custom', label: isZh ? '自定义数值…' : 'Custom value…' },
+                ]}
+                onChange={(val) => {
+                  if (val === 'custom') {
                     setCustomMaxOutput(true)
                   } else {
                     setCustomMaxOutput(false)
-                    setDraft({ ...draft, maxOutputTokens: Number(e.target.value) })
+                    setDraft({ ...draft, maxOutputTokens: Number(val) })
                   }
                 }}
-              >
-                {MAX_OUTPUT_PRESETS.map((opt) => (
-                  <option key={opt.value} value={String(opt.value)}>
-                    {isZh ? opt.labelZh : opt.labelEn}
-                  </option>
-                ))}
-                <option value="custom">{isZh ? '自定义数值…' : 'Custom value…'}</option>
-              </select>
+              />
               {customMaxOutput && (
                 <input
                   type="number"

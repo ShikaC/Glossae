@@ -28,8 +28,10 @@ export {
 } from '../core/context/index'
 export {
   buildDedupeKey,
+  extractSiteTagFromUrl,
   normalizeDomain,
   normalizeTerm,
+  parseDomainTags,
   sanitizeFileNameSegment,
 } from '../core/glossary/index'
 export {

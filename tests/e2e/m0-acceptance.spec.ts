@@ -71,8 +71,9 @@ test('M0 完整端到端真机验收', async () => {
     await expect(page.getByRole('status')).toBeVisible()
 
     // 2. 验证深色模式切换：内容区 + Electron 原生标题栏（nativeTheme）同步切换
-    const themeSelect = page.locator('select').nth(1)
-    await themeSelect.selectOption('dark')
+    const themeSelect = page.getByRole('combobox', { name: /主题|Theme/ })
+    await themeSelect.click()
+    await page.getByRole('option', { name: /深色|Dark/ }).click()
 
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
 
@@ -84,11 +85,13 @@ test('M0 完整端到端真机验收', async () => {
     expect(nativeThemeState.shouldUseDarkColors).toBe(true)
 
     // 3. AC-35：语言切换为 English 再切回 system（下拉选中即自动保存）
-    const langSelect = page.locator('select').nth(0)
-    await langSelect.selectOption('en-US')
+    const langSelect = page.getByRole('combobox', { name: /界面语言|Interface Language/ })
+    await langSelect.click()
+    await page.getByRole('option', { name: /English/ }).click()
     await expect(page.getByRole('button', { name: 'Models' })).toBeVisible()
 
-    await langSelect.selectOption('system')
+    await langSelect.click()
+    await page.getByRole('option', { name: /Follow System|跟随系统/ }).click()
     await expect
       .poll(() => {
         const current = JSON.parse(
@@ -106,13 +109,15 @@ test('M0 完整端到端真机验收', async () => {
     await expect(dialog).toBeVisible()
 
     // 切换上下文窗口为自定义并故意填入非法值 2048（与默认 maxOutputTokens 2048 相等），验证拦截
-    await dialog.getByLabel(/上下文窗口|Context Window/).selectOption('custom')
+    await dialog.getByRole('combobox', { name: /上下文窗口|Context Window/ }).click()
+    await page.getByRole('option', { name: /自定义数值|Custom value/ }).click()
     await dialog.getByLabel(/自定义上下文窗口|Custom Context Window/).fill('2048')
     await dialog.getByRole('button', { name: /保存更改|Save Changes/ }).click()
     await expect(page.getByRole('status')).toContainText('E_MODEL_PROFILE_INVALID')
 
     // 修正窗口为 8K 并写入测试密钥
-    await dialog.getByLabel(/^上下文窗口$|^Context Window$/).selectOption('8192')
+    await dialog.getByRole('combobox', { name: /^上下文窗口$|^Context Window$/ }).click()
+    await page.getByRole('option', { name: /^8K/ }).click()
     const testSecret = 'sk-e2e-demo-9876'
     await dialog.locator('input[type="password"]').fill(testSecret)
     await dialog.getByRole('button', { name: /保存更改|Save Changes/ }).click()

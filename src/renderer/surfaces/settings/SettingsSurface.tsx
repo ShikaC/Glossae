@@ -16,6 +16,7 @@ import type {
   SettingsPatch,
   SettingsSection,
 } from '@contracts/types'
+import { DropdownSelect } from '@renderer/components/DropdownSelect'
 import { getMessages } from '@renderer/i18n/index'
 import { ModelEditorModal } from './ModelEditorModal'
 import {
@@ -711,70 +712,70 @@ export function SettingsSurface({
               <h2 className={styles.sectionTitle}>{t.nav.general}</h2>
 
               <div className={styles.fieldRow}>
-                <label className={styles.field}>
+                <div className={styles.field}>
                   <span className={styles.label}>{t.general.language}</span>
-                  <select
-                    className={styles.select}
-                    aria-label={t.general.language}
+                  <DropdownSelect
+                    ariaLabel={t.general.language}
                     value={settings.language}
-                    onChange={(e) => {
-                      const nextLang = e.target.value as AppSettingsView['language']
+                    options={[
+                      { value: 'system', label: t.general.languageSystem },
+                      { value: 'zh-CN', label: t.general.languageZh },
+                      { value: 'en-US', label: t.general.languageEn },
+                    ]}
+                    onChange={(val) => {
+                      const nextLang = val as AppSettingsView['language']
                       setSettings({ ...settings, language: nextLang })
                       void savePatch({ language: nextLang })
                     }}
-                  >
-                    <option value="system">{t.general.languageSystem}</option>
-                    <option value="zh-CN">{t.general.languageZh}</option>
-                    <option value="en-US">{t.general.languageEn}</option>
-                  </select>
-                </label>
+                  />
+                </div>
 
-                <label className={styles.field}>
+                <div className={styles.field}>
                   <span className={styles.label}>{t.general.theme}</span>
-                  <select
-                    className={styles.select}
-                    aria-label={t.general.theme}
+                  <DropdownSelect
+                    ariaLabel={t.general.theme}
                     value={settings.theme}
-                    onChange={(e) => {
-                      const nextTheme = e.target.value as AppSettingsView['theme']
+                    options={[
+                      { value: 'system', label: t.general.themeSystem },
+                      { value: 'light', label: t.general.themeLight },
+                      { value: 'dark', label: t.general.themeDark },
+                    ]}
+                    onChange={(val) => {
+                      const nextTheme = val as AppSettingsView['theme']
                       setSettings({ ...settings, theme: nextTheme })
                       applyDocumentTheme(nextTheme)
                       void savePatch({ theme: nextTheme })
                     }}
-                  >
-                    <option value="system">{t.general.themeSystem}</option>
-                    <option value="light">{t.general.themeLight}</option>
-                    <option value="dark">{t.general.themeDark}</option>
-                  </select>
-                </label>
+                  />
+                </div>
               </div>
 
               <div className={styles.fieldRow}>
                 <div className={styles.field}>
                   <span className={styles.label}>{t.general.translationTarget}</span>
-                  <select
-                    className={styles.select}
-                    aria-label={t.general.translationTarget}
+                  <DropdownSelect
+                    ariaLabel={t.general.translationTarget}
                     value={customTargetLangMode ? 'custom' : settings.translationTargetLanguage}
-                    onChange={(e) => {
-                      if (e.target.value === 'custom') {
+                    options={[
+                      ...TRANSLATION_LANGUAGE_PRESETS.map((opt) => ({
+                        value: opt.value,
+                        label: isZh ? opt.labelZh : opt.labelEn,
+                      })),
+                      {
+                        value: 'custom',
+                        label: isZh ? '其他语言代码…' : 'Custom language code…',
+                      },
+                    ]}
+                    onChange={(val) => {
+                      if (val === 'custom') {
                         setCustomTargetLangMode(true)
                       } else {
                         setCustomTargetLangMode(false)
-                        setSettings({ ...settings, translationTargetLanguage: e.target.value })
-                        void savePatch({ translationTargetLanguage: e.target.value })
+                        setSettings({ ...settings, translationTargetLanguage: val })
+                        void savePatch({ translationTargetLanguage: val })
                       }
                     }}
-                  >
-                    {TRANSLATION_LANGUAGE_PRESETS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {isZh ? opt.labelZh : opt.labelEn}
-                      </option>
-                    ))}
-                    <option value="custom">
-                      {isZh ? '其他语言代码…' : 'Custom language code…'}
-                    </option>
-                  </select>
+                  />
                   {customTargetLangMode && (
                     <div className={styles.inlineRow}>
                       <input
@@ -844,27 +845,27 @@ export function SettingsSurface({
                 )}
 
                 <div className={styles.fieldRow}>
-                  <select
-                    className={styles.select}
-                    aria-label={isZh ? '快捷添加常见排除应用' : 'Quick add excluded app'}
+                  <DropdownSelect
+                    ariaLabel={isZh ? '快捷添加常见排除应用' : 'Quick add excluded app'}
                     value=""
-                    onChange={(e) => {
-                      if (e.target.value) {
-                        void handleAddExcludedApp(e.target.value)
+                    options={[
+                      {
+                        value: '',
+                        label: isZh ? '从常见应用中快捷添加…' : 'Quick add a common app…',
+                      },
+                      ...COMMON_EXCLUDED_APPS.filter(
+                        (item) => !settings.excludedApps.includes(item.value),
+                      ).map((item) => ({
+                        value: item.value,
+                        label: isZh ? item.labelZh : item.labelEn,
+                      })),
+                    ]}
+                    onChange={(val) => {
+                      if (val) {
+                        void handleAddExcludedApp(val)
                       }
                     }}
-                  >
-                    <option value="">
-                      {isZh ? '从常见应用中快捷添加…' : 'Quick add a common app…'}
-                    </option>
-                    {COMMON_EXCLUDED_APPS.filter(
-                      (item) => !settings.excludedApps.includes(item.value),
-                    ).map((item) => (
-                      <option key={item.value} value={item.value}>
-                        {isZh ? item.labelZh : item.labelEn}
-                      </option>
-                    ))}
-                  </select>
+                  />
 
                   <div className={styles.inlineRow}>
                     <input
@@ -979,26 +980,25 @@ export function SettingsSurface({
               </button>
             </div>
 
-            <label className={styles.field}>
+            <div className={styles.field}>
               <span className={styles.label}>{t.model.activeProfile}</span>
-              <select
-                className={styles.select}
-                aria-label={t.model.activeProfile}
+              <DropdownSelect
+                ariaLabel={t.model.activeProfile}
                 value={settings.activeProfileId ?? ''}
-                onChange={(e) => {
-                  const nextId = e.target.value ? e.target.value : null
+                options={[
+                  { value: '', label: t.model.noActiveProfile },
+                  ...settings.profiles.map((p) => ({
+                    value: p.id,
+                    label: `${p.name} (${p.model})`,
+                  })),
+                ]}
+                onChange={(val) => {
+                  const nextId = val ? val : null
                   setSettings({ ...settings, activeProfileId: nextId })
                   void savePatch({ activeProfileId: nextId })
                 }}
-              >
-                <option value="">{t.model.noActiveProfile}</option>
-                {settings.profiles.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} ({p.model})
-                  </option>
-                ))}
-              </select>
-            </label>
+              />
+            </div>
 
             <label className={styles.checkboxRow}>
               <input
@@ -1230,29 +1230,28 @@ export function SettingsSurface({
 
             <div className={styles.field}>
               <span className={styles.label}>{t.context.budgetTokens}</span>
-              <select
-                className={styles.select}
-                aria-label={t.context.budgetTokens}
+              <DropdownSelect
+                ariaLabel={t.context.budgetTokens}
                 value={customBudgetMode ? 'custom' : String(settings.context.budgetTokens)}
-                onChange={(e) => {
-                  if (e.target.value === 'custom') {
+                options={[
+                  ...CONTEXT_BUDGET_PRESETS.map((opt) => ({
+                    value: String(opt.value),
+                    label: isZh ? opt.labelZh : opt.labelEn,
+                  })),
+                  { value: 'custom', label: isZh ? '自定义数值…' : 'Custom value…' },
+                ]}
+                onChange={(val) => {
+                  if (val === 'custom') {
                     setCustomBudgetMode(true)
                   } else {
                     setCustomBudgetMode(false)
-                    const nextBudget = Number(e.target.value)
+                    const nextBudget = Number(val)
                     const nextContext = { ...settings.context, budgetTokens: nextBudget }
                     setSettings({ ...settings, context: nextContext })
                     void savePatch({ context: nextContext })
                   }
                 }}
-              >
-                {CONTEXT_BUDGET_PRESETS.map((opt) => (
-                  <option key={opt.value} value={String(opt.value)}>
-                    {isZh ? opt.labelZh : opt.labelEn}
-                  </option>
-                ))}
-                <option value="custom">{isZh ? '自定义数值…' : 'Custom value…'}</option>
-              </select>
+              />
               {customBudgetMode && (
                 <div className={styles.inlineRow}>
                   <input
@@ -1409,14 +1408,31 @@ export function SettingsSurface({
               </span>
 
               <div className={styles.fieldRow}>
-                <label className={styles.field}>
+                <div className={styles.field}>
                   <span className={styles.label}>{isZh ? '联网方式' : 'Web Search Mode'}</span>
-                  <select
-                    className={styles.select}
-                    aria-label={isZh ? '联网方式' : 'Web Search Mode'}
+                  <DropdownSelect
+                    ariaLabel={isZh ? '联网方式' : 'Web Search Mode'}
                     value={settings.search.webSearch.mode}
-                    onChange={(e) => {
-                      const mode = e.target.value as 'off' | 'builtin' | 'native'
+                    options={[
+                      {
+                        value: 'off',
+                        label: isZh ? '关闭（纯本地语境）' : 'Off (Local Context Only)',
+                      },
+                      {
+                        value: 'builtin',
+                        label: isZh
+                          ? '内置搜索服务（全模型通用，推荐）'
+                          : 'Built-in Search (All Models, Recommended)',
+                      },
+                      {
+                        value: 'native',
+                        label: isZh
+                          ? '模型原生联网（Provider Native）'
+                          : 'Provider Native Web Search',
+                      },
+                    ]}
+                    onChange={(val) => {
+                      const mode = val as 'off' | 'builtin' | 'native'
                       const { apiKeyLastFour: _last, ...restWs } = settings.search.webSearch
                       void _last
                       void savePatch({
@@ -1427,30 +1443,29 @@ export function SettingsSurface({
                         },
                       })
                     }}
-                  >
-                    <option value="off">
-                      {isZh ? '关闭（纯本地语境）' : 'Off (Local Context Only)'}
-                    </option>
-                    <option value="builtin">
-                      {isZh
-                        ? '内置搜索服务（全模型通用，推荐）'
-                        : 'Built-in Search (All Models, Recommended)'}
-                    </option>
-                    <option value="native">
-                      {isZh ? '模型原生联网（Provider Native）' : 'Provider Native Web Search'}
-                    </option>
-                  </select>
-                </label>
+                  />
+                </div>
 
-                <label className={styles.field}>
+                <div className={styles.field}>
                   <span className={styles.label}>{isZh ? '触发时机' : 'Trigger Policy'}</span>
-                  <select
-                    className={styles.select}
-                    aria-label={isZh ? '触发时机' : 'Trigger Policy'}
+                  <DropdownSelect
+                    ariaLabel={isZh ? '触发时机' : 'Trigger Policy'}
                     disabled={settings.search.webSearch.mode === 'off'}
                     value={settings.search.webSearch.trigger}
-                    onChange={(e) => {
-                      const trigger = e.target.value as 'manual' | 'auto'
+                    options={[
+                      {
+                        value: 'manual',
+                        label: isZh
+                          ? '手动按需（联网开关 / 联网查证）'
+                          : 'Manual (Toggle / Verify Button)',
+                      },
+                      {
+                        value: 'auto',
+                        label: isZh ? '自动联网（每次解释与提问）' : 'Automatic on Every Request',
+                      },
+                    ]}
+                    onChange={(val) => {
+                      const trigger = val as 'manual' | 'auto'
                       const { apiKeyLastFour: _last, ...restWs } = settings.search.webSearch
                       void _last
                       void savePatch({
@@ -1461,15 +1476,8 @@ export function SettingsSurface({
                         },
                       })
                     }}
-                  >
-                    <option value="manual">
-                      {isZh ? '手动按需（联网开关 / 联网查证）' : 'Manual (Toggle / Verify Button)'}
-                    </option>
-                    <option value="auto">
-                      {isZh ? '自动联网（每次解释与提问）' : 'Automatic on Every Request'}
-                    </option>
-                  </select>
-                </label>
+                  />
+                </div>
               </div>
 
               {settings.search.webSearch.mode === 'native' && (
@@ -1502,17 +1510,39 @@ export function SettingsSurface({
                   settings.search.webSearch.fallbackToBuiltin)) && (
                 <>
                   <div className={styles.fieldRow}>
-                    <label className={styles.field}>
+                    <div className={styles.field}>
                       <span className={styles.label}>
                         {isZh ? '内置搜索源' : 'Search Provider'}
                       </span>
-                      <select
-                        className={styles.select}
-                        aria-label={isZh ? '内置搜索源' : 'Search Provider'}
+                      <DropdownSelect
+                        ariaLabel={isZh ? '内置搜索源' : 'Search Provider'}
                         value={settings.search.webSearch.provider}
-                        onChange={(e) => {
-                          const provider = e.target.value as
-                            'duckduckgo' | 'searxng' | 'tavily' | 'brave'
+                        options={[
+                          {
+                            value: 'duckduckgo',
+                            label: isZh
+                              ? 'DuckDuckGo（免 API Key，开箱即用）'
+                              : 'DuckDuckGo (No API Key)',
+                          },
+                          {
+                            value: 'searxng',
+                            label: isZh ? 'SearXNG（自建实例）' : 'SearXNG (Self-hosted)',
+                          },
+                          {
+                            value: 'tavily',
+                            label: isZh
+                              ? 'Tavily Search API（自带密钥，高稳定）'
+                              : 'Tavily Search API (BYOK)',
+                          },
+                          {
+                            value: 'brave',
+                            label: isZh
+                              ? 'Brave Search API（自带密钥）'
+                              : 'Brave Search API (BYOK)',
+                          },
+                        ]}
+                        onChange={(val) => {
+                          const provider = val as 'duckduckgo' | 'searxng' | 'tavily' | 'brave'
                           const { apiKeyLastFour: _last, ...restWs } = settings.search.webSearch
                           void _last
                           void savePatch({
@@ -1523,32 +1553,21 @@ export function SettingsSurface({
                             },
                           })
                         }}
-                      >
-                        <option value="duckduckgo">
-                          {isZh ? 'DuckDuckGo（免 API Key，开箱即用）' : 'DuckDuckGo (No API Key)'}
-                        </option>
-                        <option value="searxng">
-                          {isZh ? 'SearXNG（自建实例）' : 'SearXNG (Self-hosted)'}
-                        </option>
-                        <option value="tavily">
-                          {isZh
-                            ? 'Tavily Search API（自带密钥，高稳定）'
-                            : 'Tavily Search API (BYOK)'}
-                        </option>
-                        <option value="brave">
-                          {isZh ? 'Brave Search API（自带密钥）' : 'Brave Search API (BYOK)'}
-                        </option>
-                      </select>
-                    </label>
+                      />
+                    </div>
 
-                    <label className={styles.field}>
+                    <div className={styles.field}>
                       <span className={styles.label}>{isZh ? '参考来源条数' : 'Max Results'}</span>
-                      <select
-                        className={styles.select}
-                        aria-label={isZh ? '参考来源条数' : 'Max Results'}
+                      <DropdownSelect
+                        ariaLabel={isZh ? '参考来源条数' : 'Max Results'}
                         value={String(settings.search.webSearch.maxResults)}
-                        onChange={(e) => {
-                          const maxResults = Number(e.target.value)
+                        options={[
+                          { value: '3', label: '3' },
+                          { value: '5', label: '5' },
+                          { value: '8', label: '8' },
+                        ]}
+                        onChange={(val) => {
+                          const maxResults = Number(val)
                           const { apiKeyLastFour: _last, ...restWs } = settings.search.webSearch
                           void _last
                           void savePatch({
@@ -1559,12 +1578,8 @@ export function SettingsSurface({
                             },
                           })
                         }}
-                      >
-                        <option value="3">3</option>
-                        <option value="5">5</option>
-                        <option value="8">8</option>
-                      </select>
-                    </label>
+                      />
+                    </div>
                   </div>
 
                   {settings.search.webSearch.provider === 'searxng' && (
@@ -1672,29 +1687,28 @@ export function SettingsSurface({
                 </button>
               </div>
 
-              <label className={styles.field}>
+              <div className={styles.field}>
                 <span className={styles.label}>{t.search.defaultEngine}</span>
-                <select
-                  className={styles.select}
-                  aria-label={t.search.defaultEngine}
+                <DropdownSelect
+                  ariaLabel={t.search.defaultEngine}
                   value={settings.search.activeEngineId ?? ''}
-                  onChange={(e) =>
+                  options={[
+                    { value: '', label: t.search.unsetDefault },
+                    ...settings.search.engines.map((engine) => ({
+                      value: engine.id,
+                      label: engine.name,
+                    })),
+                  ]}
+                  onChange={(val) =>
                     void savePatch({
                       search: {
                         engines: settings.search.engines,
-                        activeEngineId: e.target.value ? e.target.value : null,
+                        activeEngineId: val ? val : null,
                       },
                     })
                   }
-                >
-                  <option value="">{t.search.unsetDefault}</option>
-                  {settings.search.engines.map((engine) => (
-                    <option key={engine.id} value={engine.id}>
-                      {engine.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                />
+              </div>
 
               {showAddEngineForm && (
                 <div className={styles.subCard}>
@@ -1840,30 +1854,27 @@ export function SettingsSurface({
                 </div>
               </div>
 
-              <label className={styles.field}>
+              <div className={styles.field}>
                 <span className={styles.label}>
                   {isZh ? '待审核词条保留时长' : t.knowledge.draftRetentionDays}
                 </span>
-                <select
-                  className={styles.select}
-                  aria-label={isZh ? '待审核词条保留时长' : t.knowledge.draftRetentionDays}
+                <DropdownSelect
+                  ariaLabel={isZh ? '待审核词条保留时长' : t.knowledge.draftRetentionDays}
                   value={String(settings.knowledge.draftRetentionDays)}
-                  onChange={(e) => {
+                  options={DRAFT_RETENTION_PRESETS.map((opt) => ({
+                    value: String(opt.value),
+                    label: isZh ? opt.labelZh : opt.labelEn,
+                  }))}
+                  onChange={(val) => {
                     const nextKnowledge = {
                       ...settings.knowledge,
-                      draftRetentionDays: Number(e.target.value),
+                      draftRetentionDays: Number(val),
                     }
                     setSettings({ ...settings, knowledge: nextKnowledge })
                     void savePatch({ knowledge: nextKnowledge })
                   }}
-                >
-                  {DRAFT_RETENTION_PRESETS.map((opt) => (
-                    <option key={opt.value} value={String(opt.value)}>
-                      {isZh ? opt.labelZh : opt.labelEn}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                />
+              </div>
             </section>
 
             <section className={styles.card}>
@@ -1946,14 +1957,20 @@ export function SettingsSurface({
                 <span className={styles.label}>
                   {isZh ? '导出笔记命名方式' : 'Export Note Naming'}
                 </span>
-                <select
-                  className={styles.select}
-                  aria-label={isZh ? '导出笔记命名方式' : 'Export Note Naming'}
+                <DropdownSelect
+                  ariaLabel={isZh ? '导出笔记命名方式' : 'Export Note Naming'}
                   value={
                     customFilenameMode ? 'custom' : settings.knowledge.obsidian.fileNameTemplate
                   }
-                  onChange={(e) => {
-                    if (e.target.value === 'custom') {
+                  options={[
+                    ...OBSIDIAN_FILENAME_PRESETS.map((opt) => ({
+                      value: opt.value,
+                      label: isZh ? opt.labelZh : opt.labelEn,
+                    })),
+                    { value: 'custom', label: isZh ? '自定义命名规则…' : 'Custom naming rule…' },
+                  ]}
+                  onChange={(val) => {
+                    if (val === 'custom') {
                       setCustomFilenameMode(true)
                     } else {
                       setCustomFilenameMode(false)
@@ -1961,21 +1978,14 @@ export function SettingsSurface({
                         ...settings.knowledge,
                         obsidian: {
                           ...settings.knowledge.obsidian,
-                          fileNameTemplate: e.target.value,
+                          fileNameTemplate: val,
                         },
                       }
                       setSettings({ ...settings, knowledge: nextKnowledge })
                       void savePatch({ knowledge: nextKnowledge })
                     }
                   }}
-                >
-                  {OBSIDIAN_FILENAME_PRESETS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {isZh ? opt.labelZh : opt.labelEn}
-                    </option>
-                  ))}
-                  <option value="custom">{isZh ? '自定义命名规则…' : 'Custom naming rule…'}</option>
-                </select>
+                />
               </div>
 
               <details className={styles.detailsBox}>
@@ -2089,36 +2099,41 @@ export function SettingsSurface({
               </button>
             </div>
 
-            <label className={styles.field}>
+            <div className={styles.field}>
               <span className={styles.label}>
                 {isZh ? '悬浮工具栏触发方式' : 'Toolbar Trigger Mode'}
               </span>
-              <select
-                className={styles.select}
-                aria-label={isZh ? '悬浮工具栏触发方式' : 'Toolbar Trigger Mode'}
+              <DropdownSelect
+                ariaLabel={isZh ? '悬浮工具栏触发方式' : 'Toolbar Trigger Mode'}
                 value={settings.selectionTriggerMode}
-                onChange={(e) => {
-                  const nextMode = e.target.value as AppSettingsView['selectionTriggerMode']
+                options={[
+                  {
+                    value: 'both',
+                    label: isZh
+                      ? '自动划词 + 快捷键同时启用（推荐）'
+                      : 'Auto on selection + Global shortcut (Recommended)',
+                  },
+                  {
+                    value: 'hotkey',
+                    label: isZh ? '仅快捷键呼出（不自动弹出）' : 'Global shortcut only',
+                  },
+                  {
+                    value: 'auto',
+                    label: isZh ? '仅自动划词弹出' : 'Auto on selection only',
+                  },
+                ]}
+                onChange={(val) => {
+                  const nextMode = val as AppSettingsView['selectionTriggerMode']
                   setSettings({ ...settings, selectionTriggerMode: nextMode })
                   void savePatch({ selectionTriggerMode: nextMode })
                 }}
-              >
-                <option value="both">
-                  {isZh
-                    ? '自动划词 + 快捷键同时启用（推荐）'
-                    : 'Auto on selection + Global shortcut (Recommended)'}
-                </option>
-                <option value="hotkey">
-                  {isZh ? '仅快捷键呼出（不自动弹出）' : 'Global shortcut only'}
-                </option>
-                <option value="auto">{isZh ? '仅自动划词弹出' : 'Auto on selection only'}</option>
-              </select>
+              />
               <span className={styles.hint}>
                 {isZh
                   ? '选中文字后按快捷键即可弹出悬浮工具栏；点击下方快捷键框直接按下键盘组合键即可录制。'
                   : 'Click any shortcut field below and press a key combination to record it.'}
               </span>
-            </label>
+            </div>
 
             {(
               [

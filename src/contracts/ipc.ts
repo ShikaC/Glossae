@@ -24,6 +24,7 @@ import type {
   GlossaryEntry,
   KnowledgeOpenState,
   KnowledgeStatus,
+  MergeMode,
   ModelActionId,
   ModelUsageStats,
   PermissionStatus,
@@ -353,6 +354,7 @@ export const aiErrorPayloadSchema: z.ZodType<AiErrorPayload> = z.object({
 export const draftReviewSchema = z.object({
   term: z.string(),
   domain: z.string().nullable(),
+  site: z.string().nullable().optional(),
   coreMeaning: z.string(),
   keyPoints: z.array(z.string()),
   evidenceQuote: z.string(),
@@ -362,6 +364,7 @@ export const draftPatchSchema: z.ZodType<DraftPatch> = z
   .object({
     term: z.string().optional(),
     domain: z.string().nullable().optional(),
+    site: z.string().nullable().optional(),
     coreMeaning: z.string().optional(),
     keyPoints: z.array(z.string()).optional(),
     evidenceQuote: z.string().optional(),
@@ -524,6 +527,17 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
   'draft:reject': z.object({ draftId: nonEmptyString }).strict(),
   'draft:createFromEntry': z.object({ entryId: nonEmptyString }).strict(),
   'draft:createRevision': z.object({ requestId: nonEmptyString }).strict(),
+  'draft:createManual': z
+    .object({
+      term: z.string().max(80),
+      domain: z.string().max(80).nullable().optional(),
+      site: z.string().max(80).nullable().optional(),
+      coreMeaning: z.string().max(4000),
+      keyPoints: z.array(z.string().max(500)).max(12).optional(),
+      evidenceQuote: z.string().max(2000).optional(),
+      mergeMode: z.enum(['merge', 'create']).optional(),
+    })
+    .strict(),
   'draft:purge': z.object({ draftIds: draftIdsSchema }).strict(),
   'draft:open': z.object({ draftId: nonEmptyString }).strict(),
   'knowledge:approve': z.object({ draftIds: draftIdsSchema }).strict(),
@@ -767,6 +781,18 @@ export interface IpcInvokeMap {
   'draft:reject': { req: { draftId: string }; res: DraftEntryView }
   'draft:createFromEntry': { req: { entryId: string }; res: { draftId: string } }
   'draft:createRevision': { req: { requestId: string }; res: { draftId: string } }
+  'draft:createManual': {
+    req: {
+      term: string
+      domain?: string | null
+      site?: string | null
+      coreMeaning: string
+      keyPoints?: string[]
+      evidenceQuote?: string
+      mergeMode?: MergeMode
+    }
+    res: { draftId: string; draft: DraftEntryView }
+  }
   'draft:purge': {
     req: { draftIds: string[] }
     res: { purged: number; skipped: number; skips: DraftSkipReason[] }

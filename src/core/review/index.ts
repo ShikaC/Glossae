@@ -32,6 +32,7 @@ export type SinkErrorCode = SinkTargetErrorCode | 'E_SINK_STORE_CORRUPT'
 export interface DraftReview {
   term: string
   domain: string | null
+  site?: string | null
   coreMeaning: string
   keyPoints: string[]
   evidenceQuote: string
@@ -50,7 +51,7 @@ export interface DraftSkipReason {
 }
 
 export type ReviewErrorField =
-  'term' | 'domain' | 'coreMeaning' | 'keyPoints' | 'evidenceQuote' | 'mergeMode'
+  'term' | 'domain' | 'site' | 'coreMeaning' | 'keyPoints' | 'evidenceQuote' | 'mergeMode'
 
 export interface ReviewFieldError {
   draftId: string
@@ -149,7 +150,17 @@ export function validateDraftReview(params: {
       draftId,
       code: 'E_REVIEW_INVALID',
       field: 'domain',
-      message: '领域不能超过 80 个字符',
+      message: '领域标签不能超过 80 个字符',
+    }
+  }
+
+  const normalizedSite = normalizeDomain(review.site)
+  if (normalizedSite !== null && normalizedSite.length > 80) {
+    return {
+      draftId,
+      code: 'E_REVIEW_INVALID',
+      field: 'site',
+      message: '站点标签不能超过 80 个字符',
     }
   }
 

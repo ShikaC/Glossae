@@ -206,6 +206,7 @@ export function buildManagedFrontmatter(
     glossae_id: entry.id,
     term: entry.term,
     domain: entry.domain,
+    ...(entry.site ? { site: entry.site } : {}),
     kind: entry.kind,
     confidence: entry.confidence,
     source_url: entry.sourceUrl,

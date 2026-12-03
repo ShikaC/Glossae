@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import Database from 'better-sqlite3'
+import { parseDomainTags } from '@core/glossary/index'
 import type { GlossaryEntry } from '@contracts/types'
 
 /**
@@ -242,16 +243,16 @@ export class SqliteGlossaryIndex {
     const limit = params.limit ?? 200
     const offset = params.offset ?? 0
 
-    // 支持单领域精确匹配与逗号分隔多标签精确匹配（例如 domain = "linux.do, AI" 命中筛选 "AI"）
+    // 支持领域标签与站点标签的精确匹配及多标签匹配（例如 domain="AI", site="linux.do"）
     const matchesDomainFilter = (entry: GlossaryEntry): boolean => {
       if (!trimmedDomain) return true
-      const raw = entry.domain?.trim() ?? ''
-      if (!raw) return false
+      const rawDomain = entry.domain?.trim() ?? ''
+      const rawSite = entry.site?.trim() ?? ''
+      if (!rawDomain && !rawSite) return false
       const target = trimmedDomain.toLowerCase()
-      if (raw.toLowerCase() === target) return true
-      return raw
-        .split(/[,，]/)
-        .map((t) => t.trim().toLowerCase())
+      if (rawDomain.toLowerCase() === target || rawSite.toLowerCase() === target) return true
+      return [...parseDomainTags(rawDomain), ...parseDomainTags(rawSite)]
+        .map((t) => t.toLowerCase())
         .includes(target)
     }
 

@@ -24,10 +24,11 @@ const JSON_CONTRACT_INSTRUCTION = [
   '  "kind": "term" | "phrase" | "sentence" | "passage" | "document",',
   '  "confidence": "high" | "medium" | "low",',
   '  "alternatives": ["备选含义或替代译法（可为空数组）"],',
-  '  "domain": "推断的领域或站点名（无法判断时为 null）"',
+  '  "domain": "1-3 个简洁的领域或站点标签，多个标签用英文逗号分隔（如 \\"AI, Agent\\" 或 \\"linux.do, 编程\\"），禁止用斜杠合并；无法判断时为 null"',
   '}',
   '严格要求：evidenceSpan 必须逐字取自提供的语境文本，不得自行改写或编造。',
   '可读性要求：当 coreMeaning 中包含 1、2、3 或 ①、②、③ 等分点列举时，务必在每个分点前使用换行符 \\n 独立成行，便于阅读。',
+  '知识库自包含要求：coreMeaning 与 keyPoints 必须脱离阅读现场也可独立理解，禁止使用“当前语境”“该语境”“此语境”“此处”“本页”“文中”“上述内容”等依赖现场的模糊指代词；请直接写明具体领域、技术方向或产品名称（例如直接写“在 Agent 推理与 ReAct 讨论中……”）。',
 ].join('\n')
 
 function getActionInstruction(
@@ -41,7 +42,7 @@ function getActionInstruction(
       if (isCaptureOrigin && instruction?.trim()) {
         return '任务：结合所给截图与语境，直接、准确、简洁地回答用户基于图片提出的具体问题。'
       }
-      return '任务：结合所给语境，清晰准确地解释选中文本在当前语境下的含义，优先排除跨领域歧义。'
+      return '任务：结合所给背景信息，准确、客观地解释选中文本在该具体领域中的含义，并直接写明所属领域或主题，避免出现“当前语境”“此处”等脱离上下文后无法理解的指代词。'
     case 'translate': {
       const target = instruction?.trim() || translationTargetLanguage
       return `任务：将选中文本准确自然地翻译为 ${target}，保留原文语气与专业术语准确性。`

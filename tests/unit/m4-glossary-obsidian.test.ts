@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { AnswerPayload, DraftEntry, GlossaryEntry } from '@contracts/types'
 import { formatReadableAnswerText } from '@core/answer/index'
+import { extractSiteTagFromUrl, normalizeDomain, parseDomainTags } from '@core/glossary/index'
 import {
   buildObsidianCandidateFileNames,
   mergeObsidianManagedNote,
@@ -11,6 +12,7 @@ import {
 import {
   buildGlossaryEntryFromDraft,
   formatGlossaryFeedbackBlock,
+  sanitizeTermTextForGlossary,
   stripOcrTextFromAnswer,
   toDraftEntryView,
 } from '@core/review/transitions'
@@ -304,5 +306,25 @@ describe('M4 草稿净化、合并修订与术语回灌纯逻辑', () => {
 
     const versionAndDecimal = 'Electron v1.2.3 的圆周率近似值为 3.14，性能提升 2.5 倍。'
     expect(formatReadableAnswerText(versionAndDecimal)).toBe(versionAndDecimal)
+  })
+
+  it('领域多分隔符自动拆分为独立标签、站点 URL 精准提取并清理“当前语境”等现场模糊指代词', () => {
+    expect(parseDomainTags('AI 编程 / 社区论坛')).toEqual(['AI 编程', '社区论坛'])
+    expect(parseDomainTags('LLM、Agent | linux.do, ai')).toEqual(['LLM', 'Agent', 'linux.do', 'ai'])
+    expect(normalizeDomain('AI / 编程')).toBe('AI, 编程')
+    expect(extractSiteTagFromUrl('https://www.linux.do/t/topic/3292656')).toBe('linux.do')
+    expect(extractSiteTagFromUrl('https://github.com/org/repo')).toBe('github.com')
+    expect(extractSiteTagFromUrl('not-a-url')).toBeNull()
+
+    const cleaned1 = sanitizeTermTextForGlossary(
+      '在当前语境（Agent 推理模式、ReAct 相关章节）中，CoT 通常作为与 ReAct 对比的基线推理方式出现。',
+      'AI',
+    )
+    expect(cleaned1).not.toContain('当前语境')
+    expect(cleaned1).toContain('Agent 推理模式、ReAct 相关章节')
+
+    const cleaned2 = sanitizeTermTextForGlossary('当前语境下，muse 指代某款编程模型。', 'linux.do')
+    expect(cleaned2).not.toContain('当前语境')
+    expect(cleaned2).toContain('linux.do')
   })
 })

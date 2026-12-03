@@ -8,7 +8,9 @@ import type {
   ReviewFieldError,
   SinkReport,
 } from '@contracts/types'
-import { parseDomainTags } from '@renderer/components/DomainTagInput'
+import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
+import { DomainTagInput, parseDomainTags } from '@renderer/components/DomainTagInput'
+import { DropdownSelect } from '@renderer/components/DropdownSelect'
 import styles from './KnowledgeBrowser.module.css'
 
 /**
@@ -59,6 +61,7 @@ export function KnowledgeBrowser({
   const [domainFilter, setDomainFilter] = useState(initialDomain)
   const [entries, setEntries] = useState<GlossaryEntry[]>([])
   const [allKnownDomains, setAllKnownDomains] = useState<string[]>([])
+  const [allKnownSites, setAllKnownSites] = useState<string[]>([])
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null)
   const [activeDrafts, setActiveDrafts] = useState<DraftEntryView[]>([])
   const [historyDrafts, setHistoryDrafts] = useState<DraftEntryView[]>([])
@@ -70,6 +73,14 @@ export function KnowledgeBrowser({
   const [batchInvalids, setBatchInvalids] = useState<ReviewFieldError[]>([])
   const [busy, setBusy] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
+  const [manualModalOpen, setManualModalOpen] = useState(false)
+  const [manualTerm, setManualTerm] = useState('')
+  const [manualDomain, setManualDomain] = useState('')
+  const [manualSite, setManualSite] = useState('')
+  const [manualMeaning, setManualMeaning] = useState('')
+  const [manualKeyPoints, setManualKeyPoints] = useState('')
+  const [manualEvidence, setManualEvidence] = useState('')
+  const [manualError, setManualError] = useState<string | null>(null)
 
   const showToast = useCallback((msg: string) => {
     setToast(msg)
@@ -157,13 +168,18 @@ export function KnowledgeBrowser({
         if (!active) return
         setEntries(list)
         if (!query.trim() && !domainFilter.trim()) {
-          const tags = new Set<string>()
+          const domainTags = new Set<string>()
+          const siteTags = new Set<string>()
           for (const item of list) {
             for (const tag of parseDomainTags(item.domain)) {
-              tags.add(tag)
+              domainTags.add(tag)
+            }
+            for (const tag of parseDomainTags(item.site)) {
+              siteTags.add(tag)
             }
           }
-          setAllKnownDomains(Array.from(tags).sort())
+          setAllKnownDomains(Array.from(domainTags).sort())
+          setAllKnownSites(Array.from(siteTags).sort())
         }
         setSelectedEntryId((prev) =>
           prev && list.some((e) => e.id === prev) ? prev : (list[0]?.id ?? null),
@@ -257,10 +273,88 @@ export function KnowledgeBrowser({
     return Array.from(set).sort()
   }, [allKnownDomains, entries])
 
+  const availableSites = useMemo(() => {
+    const set = new Set<string>(allKnownSites)
+    for (const item of entries) {
+      for (const tag of parseDomainTags(item.site)) {
+        set.add(tag)
+      }
+    }
+    return Array.from(set).sort()
+  }, [allKnownSites, entries])
+
   const selectedEntry = useMemo(
     () => entries.find((item) => item.id === selectedEntryId) ?? null,
     [entries, selectedEntryId],
   )
+
+  function openManualModal(): void {
+    setManualTerm('')
+    setManualDomain(availableDomains.includes(domainFilter) ? domainFilter : '')
+    setManualSite(availableSites.includes(domainFilter) ? domainFilter : '')
+    setManualMeaning('')
+    setManualKeyPoints('')
+    setManualEvidence('')
+    setManualError(null)
+    setManualModalOpen(true)
+  }
+
+  async function handleSubmitManualEntry(approveImmediately: boolean): Promise<void> {
+    const trimmedTerm = manualTerm.trim()
+    const trimmedMeaning = manualMeaning.trim()
+    if (!trimmedTerm) {
+      setManualError(isZh ? '请输入术语或标题' : 'Term is required')
+      return
+    }
+    if (!trimmedMeaning) {
+      setManualError(isZh ? '请输入核心含义' : 'Core meaning is required')
+      return
+    }
+
+    setBusy(true)
+    setManualError(null)
+    try {
+      const keyPoints = manualKeyPoints
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .slice(0, 12)
+      const { draftId } = await window.glossae.invoke('draft:createManual', {
+        term: trimmedTerm,
+        domain: manualDomain.trim() ? manualDomain.trim() : null,
+        site: manualSite.trim() ? manualSite.trim() : null,
+        coreMeaning: trimmedMeaning,
+        keyPoints,
+        evidenceQuote: manualEvidence.trim(),
+      })
+
+      if (approveImmediately) {
+        const res = await window.glossae.invoke('knowledge:approve', { draftIds: [draftId] })
+        if (res.invalid.length > 0) {
+          setManualError(res.invalid[0]!.message)
+          await refreshAll()
+          return
+        }
+        setManualModalOpen(false)
+        setTab('entries')
+        await refreshAll()
+        if (res.reports[0]?.entryId) {
+          setSelectedEntryId(res.reports[0].entryId)
+        }
+        showToast(isZh ? `已手动收录词条「${trimmedTerm}」` : `Added "${trimmedTerm}" to glossary`)
+      } else {
+        setManualModalOpen(false)
+        setTab('drafts')
+        await refreshAll()
+        showToast(isZh ? `已加入待审核队列：「${trimmedTerm}」` : `Saved "${trimmedTerm}" as draft`)
+      }
+    } catch (err) {
+      const appErr = err as AppError
+      setManualError(appErr.message || (isZh ? '添加词条失败' : 'Failed to add entry'))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   async function handleRebuildIndex(): Promise<void> {
     setBusy(true)
@@ -456,6 +550,14 @@ export function KnowledgeBrowser({
           )}
           <button
             type="button"
+            className={`${styles.btn} ${styles.btnPrimary}`}
+            disabled={busy}
+            onClick={openManualModal}
+          >
+            {isZh ? '+ 添加词条' : '+ Add Entry'}
+          </button>
+          <button
+            type="button"
             className={styles.btn}
             disabled={busy}
             onClick={() => void handleRebuildIndex()}
@@ -488,19 +590,17 @@ export function KnowledgeBrowser({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
-              <select
-                className={styles.select}
-                aria-label={isZh ? '按领域筛选' : 'Filter by domain'}
+              <DropdownSelect
+                compact
+                ariaLabel={isZh ? '按领域筛选' : 'Filter by domain'}
                 value={domainFilter}
-                onChange={(e) => setDomainFilter(e.target.value)}
-              >
-                <option value="">{isZh ? '全部领域' : 'All domains'}</option>
-                {availableDomains.map((dom) => (
-                  <option key={dom} value={dom}>
-                    {dom}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  { value: '', label: isZh ? '全部标签' : 'All tags' },
+                  ...availableDomains.map((dom) => ({ value: dom, label: `#${dom}` })),
+                  ...availableSites.map((siteTag) => ({ value: siteTag, label: `@${siteTag}` })),
+                ]}
+                onChange={(val) => setDomainFilter(val)}
+              />
             </div>
             <div className={styles.toolbarGroup}>
               <span className={styles.badge}>
@@ -509,10 +609,10 @@ export function KnowledgeBrowser({
             </div>
           </div>
 
-          {availableDomains.length > 0 && (
+          {(availableDomains.length > 0 || availableSites.length > 0) && (
             <div
               className={styles.tagFilterBar}
-              aria-label={isZh ? '领域标签快速筛选' : 'Domain tag filters'}
+              aria-label={isZh ? '领域与站点标签快速筛选' : 'Domain and site tag filters'}
             >
               <button
                 type="button"
@@ -523,12 +623,22 @@ export function KnowledgeBrowser({
               </button>
               {availableDomains.map((tag) => (
                 <button
-                  key={tag}
+                  key={`dom-${tag}`}
                   type="button"
                   className={`${styles.tagChip} ${domainFilter === tag ? styles.tagChipActive : ''}`}
                   onClick={() => setDomainFilter((prev) => (prev === tag ? '' : tag))}
                 >
                   #{tag}
+                </button>
+              ))}
+              {availableSites.map((tag) => (
+                <button
+                  key={`site-${tag}`}
+                  type="button"
+                  className={`${styles.tagChip} ${domainFilter === tag ? styles.tagChipActive : ''}`}
+                  onClick={() => setDomainFilter((prev) => (prev === tag ? '' : tag))}
+                >
+                  @{tag}
                 </button>
               ))}
             </div>
@@ -565,8 +675,13 @@ export function KnowledgeBrowser({
                       <span className={styles.entryTerm}>{entry.term}</span>
                       <div className={styles.toolbarGroup}>
                         {parseDomainTags(entry.domain).map((tag) => (
-                          <span key={tag} className={styles.badge}>
-                            {tag}
+                          <span key={`d-${tag}`} className={styles.badge}>
+                            #{tag}
+                          </span>
+                        ))}
+                        {parseDomainTags(entry.site).map((tag) => (
+                          <span key={`s-${tag}`} className={styles.badge}>
+                            @{tag}
                           </span>
                         ))}
                       </div>
@@ -604,13 +719,18 @@ export function KnowledgeBrowser({
                         <div className={styles.entryMeta} style={{ marginTop: 6 }}>
                           {parseDomainTags(selectedEntry.domain).length > 0 ? (
                             parseDomainTags(selectedEntry.domain).map((tag) => (
-                              <span key={tag} className={styles.badge}>
+                              <span key={`d-${tag}`} className={styles.badge}>
                                 #{tag}
                               </span>
                             ))
                           ) : (
                             <span className={styles.badge}>{isZh ? '通用领域' : 'General'}</span>
                           )}
+                          {parseDomainTags(selectedEntry.site).map((tag) => (
+                            <span key={`s-${tag}`} className={styles.badge}>
+                              @{tag}
+                            </span>
+                          ))}
                           <span className={styles.badge}>{selectedEntry.kind}</span>
                           <span className={styles.badge}>
                             {isZh ? '置信度' : 'Confidence'}: {selectedEntry.confidence}
@@ -948,6 +1068,157 @@ export function KnowledgeBrowser({
             )}
           </div>
         </>
+      )}
+
+      {manualModalOpen && (
+        <div
+          className={styles.modalBackdrop}
+          role="presentation"
+          onClick={() => {
+            if (!busy) setManualModalOpen(false)
+          }}
+        >
+          <div
+            className={styles.modalCard}
+            role="dialog"
+            aria-modal="true"
+            aria-label={isZh ? '手动添加词条' : 'Add Glossary Entry'}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className={styles.modalHeader}>
+              <h2 className={styles.modalTitle}>
+                {isZh ? '手动添加词条到知识库' : 'Add Glossary Entry Manually'}
+              </h2>
+              <button
+                type="button"
+                className={styles.btn}
+                disabled={busy}
+                onClick={() => setManualModalOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+
+            <div className={styles.modalBody}>
+              {manualError && (
+                <div className={styles.modalError} role="alert">
+                  {manualError}
+                </div>
+              )}
+
+              <label className={styles.modalField}>
+                <span className={styles.modalLabel}>{isZh ? '术语 / 标题 *' : 'Term *'}</span>
+                <input
+                  className={styles.modalInput}
+                  aria-label={isZh ? '手动术语' : 'Manual Term'}
+                  placeholder={isZh ? '例如：CoT、RAG、MCP…' : 'e.g. CoT, RAG, MCP…'}
+                  value={manualTerm}
+                  onChange={(e) => setManualTerm(e.target.value)}
+                />
+              </label>
+
+              <div className={styles.modalField}>
+                <span className={styles.modalLabel}>
+                  {isZh ? '领域标签（可选，回车生成标签）' : 'Domain Tags (optional, Enter to add)'}
+                </span>
+                <DomainTagInput
+                  kind="domain"
+                  ariaLabel={isZh ? '手动领域标签' : 'Manual Domain Tags'}
+                  value={manualDomain}
+                  suggestions={availableDomains}
+                  isZh={isZh}
+                  onChange={setManualDomain}
+                  onCommit={setManualDomain}
+                />
+              </div>
+
+              <div className={styles.modalField}>
+                <span className={styles.modalLabel}>
+                  {isZh ? '站点标签（可选，回车生成标签）' : 'Site Tags (optional, Enter to add)'}
+                </span>
+                <DomainTagInput
+                  kind="site"
+                  ariaLabel={isZh ? '手动站点标签' : 'Manual Site Tags'}
+                  value={manualSite}
+                  suggestions={availableSites}
+                  isZh={isZh}
+                  onChange={setManualSite}
+                  onCommit={setManualSite}
+                />
+              </div>
+
+              <label className={styles.modalField}>
+                <span className={styles.modalLabel}>{isZh ? '核心含义 *' : 'Core Meaning *'}</span>
+                <AutoGrowTextarea
+                  className={styles.modalInput}
+                  aria-label={isZh ? '手动核心含义' : 'Manual Core Meaning'}
+                  placeholder={
+                    isZh
+                      ? '输入清晰、独立可读的释义说明…'
+                      : 'Write a clear, self-contained explanation…'
+                  }
+                  value={manualMeaning}
+                  onChange={(e) => setManualMeaning(e.target.value)}
+                />
+              </label>
+
+              <label className={styles.modalField}>
+                <span className={styles.modalLabel}>
+                  {isZh ? '补充要点（可选，每行一条）' : 'Key Points (optional, one per line)'}
+                </span>
+                <AutoGrowTextarea
+                  className={styles.modalInput}
+                  aria-label={isZh ? '手动补充要点' : 'Manual Key Points'}
+                  placeholder={
+                    isZh ? '按 Enter 换行输入多条要点…' : 'Press Enter for multiple key points…'
+                  }
+                  value={manualKeyPoints}
+                  onChange={(e) => setManualKeyPoints(e.target.value)}
+                />
+              </label>
+
+              <label className={styles.modalField}>
+                <span className={styles.modalLabel}>
+                  {isZh ? '例句 / 来源备注（可选）' : 'Quote / Source Note (optional)'}
+                </span>
+                <AutoGrowTextarea
+                  className={styles.modalInput}
+                  aria-label={isZh ? '手动来源备注' : 'Manual Source Note'}
+                  placeholder={isZh ? '可选填写出处或示例片段…' : 'Optional quote or reference…'}
+                  value={manualEvidence}
+                  onChange={(e) => setManualEvidence(e.target.value)}
+                />
+              </label>
+            </div>
+
+            <div className={styles.modalFooter}>
+              <button
+                type="button"
+                className={styles.btn}
+                disabled={busy}
+                onClick={() => setManualModalOpen(false)}
+              >
+                {isZh ? '取消' : 'Cancel'}
+              </button>
+              <button
+                type="button"
+                className={styles.btn}
+                disabled={busy}
+                onClick={() => void handleSubmitManualEntry(false)}
+              >
+                {isZh ? '存为待审核' : 'Save as Draft'}
+              </button>
+              <button
+                type="button"
+                className={`${styles.btn} ${styles.btnPrimary}`}
+                disabled={busy}
+                onClick={() => void handleSubmitManualEntry(true)}
+              >
+                {isZh ? '确认并收录' : 'Approve & Save'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {toast && (

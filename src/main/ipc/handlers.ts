@@ -521,6 +521,10 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
     return { draftId }
   })
 
+  router.register('draft:createManual', (payload) => {
+    return requireKnowledge().createManualDraft(payload)
+  })
+
   router.register('draft:purge', ({ draftIds }) => {
     return requireKnowledge().purgeDrafts(draftIds)
   })

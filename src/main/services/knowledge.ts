@@ -23,7 +23,12 @@ import type {
   SinkTarget,
   SinkTargetErrorCode,
 } from '@contracts/types'
-import { buildDedupeKey, normalizeDomain, normalizeTerm } from '@core/glossary/index'
+import {
+  buildDedupeKey,
+  normalizeDomain,
+  normalizeTerm,
+  parseDomainTags,
+} from '@core/glossary/index'
 import {
   canPurgeDraft,
   DRAFT_BATCH_LIMIT,
@@ -408,6 +413,7 @@ export class KnowledgeService {
       review: {
         term: entry.term,
         domain: entry.domain,
+        ...(entry.site ? { site: entry.site } : {}),
         coreMeaning: entry.coreMeaning,
         keyPoints: [...entry.keyPoints],
         evidenceQuote: entry.evidenceQuote,
@@ -422,6 +428,79 @@ export class KnowledgeService {
       model: entry.model,
       duplicateOf: entry.id,
       mergeMode: 'merge',
+      reviewedAt: null,
+    }
+
+    this.persistDraftAppend(draft)
+    this.notifyIndexStatus()
+    return { draftId: draft.id, draft: toDraftEntryView(draft) }
+  }
+
+  /**
+   * 知识库手动添加词条入口：构造用户自主编写的草稿（走统一校验、去重与多目标写入管线）。
+   */
+  createManualDraft(input: {
+    term: string
+    domain?: string | null
+    site?: string | null
+    coreMeaning: string
+    keyPoints?: string[]
+    evidenceQuote?: string
+    mergeMode?: MergeMode
+  }): { draftId: string; draft: DraftEntryView } {
+    this.ensureInitialized()
+    this.ensureDraftCapacityForNew()
+
+    const nowIso = this.now().toISOString()
+    const term = input.term.trim()
+    const domain = normalizeDomain(input.domain)
+    const site = normalizeDomain(input.site)
+    const coreMeaning = input.coreMeaning.trim()
+    const keyPoints = (input.keyPoints ?? []).map((item) => item.trim()).filter(Boolean)
+    const evidenceQuote = (input.evidenceQuote ?? '').trim()
+
+    const duplicate = normalizeTerm(term)
+      ? this.findEntryByDedupeKey(buildDedupeKey(term, domain))
+      : null
+    const mergeMode: MergeMode = input.mergeMode ?? (duplicate ? 'merge' : 'create')
+
+    const displayAnswer: Omit<AnswerPayload, 'ocrText'> = {
+      title: term || '未命名术语',
+      kind: 'term',
+      coreMeaning,
+      keyPoints: [...keyPoints],
+      evidenceSpan: evidenceQuote,
+      confidence: 'high',
+      alternatives: [],
+      domain,
+    }
+
+    const draft: DraftEntry = {
+      id: randomUUID(),
+      status: 'draft',
+      draftKind: 'revision',
+      baseRequestId: null,
+      sourceRequestId: null,
+      action: 'explain',
+      answer: displayAnswer,
+      review: {
+        term,
+        domain,
+        ...(site !== null ? { site } : {}),
+        coreMeaning,
+        keyPoints,
+        evidenceQuote,
+      },
+      sinkTargets: [],
+      sourceApp: 'Glossae',
+      sourceTitle: '手动添加',
+      sourceUrl: null,
+      capturedAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      model: 'manual',
+      duplicateOf: duplicate ? duplicate.id : null,
+      mergeMode,
       reviewedAt: null,
     }
 
@@ -471,9 +550,11 @@ export class KnowledgeService {
       throw new GlossaeError('E_DRAFT_STATE', `当前草稿状态为 ${existing.status}，不允许编辑`)
     }
 
+    const nextSite = patch.site !== undefined ? normalizeDomain(patch.site) : existing.review.site
     const nextReview = {
       term: patch.term !== undefined ? patch.term : existing.review.term,
       domain: patch.domain !== undefined ? normalizeDomain(patch.domain) : existing.review.domain,
+      ...(nextSite !== undefined ? { site: nextSite } : {}),
       coreMeaning:
         patch.coreMeaning !== undefined ? patch.coreMeaning : existing.review.coreMeaning,
       keyPoints:
@@ -1482,10 +1563,10 @@ export class KnowledgeService {
     for (const entry of this.entries.values()) {
       if (d) {
         const rawDomain = (entry.domain ?? '').trim()
-        const exactMatch = rawDomain.toLowerCase() === d
-        const tagMatch = rawDomain
-          .split(/[,，]/)
-          .map((t) => t.trim().toLowerCase())
+        const rawSite = (entry.site ?? '').trim()
+        const exactMatch = rawDomain.toLowerCase() === d || rawSite.toLowerCase() === d
+        const tagMatch = [...parseDomainTags(rawDomain), ...parseDomainTags(rawSite)]
+          .map((t) => t.toLowerCase())
           .includes(d)
         if (!exactMatch && !tagMatch) {
           continue
@@ -1493,7 +1574,7 @@ export class KnowledgeService {
       }
       if (q) {
         const hay =
-          `${entry.term}\n${entry.normalizedTerm}\n${entry.coreMeaning}\n${entry.domain ?? ''}`.toLowerCase()
+          `${entry.term}\n${entry.normalizedTerm}\n${entry.coreMeaning}\n${entry.domain ?? ''}\n${entry.site ?? ''}`.toLowerCase()
         if (!hay.includes(q)) continue
       }
       filtered.push(entry)

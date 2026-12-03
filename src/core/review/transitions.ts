@@ -2,11 +2,44 @@ import type { AnswerPayload } from '../answer/index'
 import {
   normalizeDomain,
   normalizeTerm,
+  parseDomainTags,
   type GlossaryEntry,
   type Occurrence,
   type Revision,
 } from '../glossary/index'
 import type { DraftEntry, DraftEntryView, DraftReview } from './index'
+
+/**
+ * 清理模型输出中依赖阅读现场的模糊指代词（如“在当前语境（XXX）中”“当前语境下”“此处指”），
+ * 使收录进知识库的术语释义与要点脱离原页面后依然清晰自包含。
+ */
+export function sanitizeTermTextForGlossary(raw: string, domain: string | null): string {
+  let text = raw.trim()
+  if (!text) return ''
+
+  // 1. “在当前语境（Agent 推理模式、ReAct 相关章节）中，” -> “在 Agent 推理模式、ReAct 相关章节 中，”
+  text = text.replace(
+    /在?\s*(?:当前|该|此|本)\s*(?:语境|上下文)\s*[（(]\s*([^）)]+?)\s*[）)]\s*(?:中|下|里)?/g,
+    (_m, inner: string) => `在 ${inner.trim()} 中`,
+  )
+
+  const domainTags = parseDomainTags(domain)
+  const domainPrefix = domainTags.length > 0 ? `在 ${domainTags.join(' / ')} 领域中，` : ''
+
+  // 2. 句首或逗号后的“在当前语境下，” / “当前语境下，” / “在此语境中，”
+  text = text.replace(
+    /(^|[。；;\n])\s*在?\s*(?:当前|该|此|本)\s*(?:语境|上下文|场景)\s*(?:下|中|里)\s*[，,]?\s*/g,
+    (_m, boundary: string) => `${boundary}${domainPrefix}`,
+  )
+
+  // 3. 句首“此处指 / 这里指 / 本文中指” -> “指”
+  text = text.replace(
+    /(^|[。；;\n])\s*(?:此处|这里|文中|本文中)\s*(?=指|表示|用于|通常|主要)/g,
+    '$1',
+  )
+
+  return text.replace(/\s{2,}/g, ' ').trim()
+}
 
 /**
  * 草稿视图净化（剔除 OCR 全文，AC-72）、初始审核字段构造、
@@ -58,6 +91,7 @@ export function buildInitialDraftReview(params: {
     return {
       term: existingDuplicate.term,
       domain: existingDuplicate.domain,
+      ...(existingDuplicate.site ? { site: existingDuplicate.site } : {}),
       coreMeaning: existingDuplicate.coreMeaning,
       keyPoints: [...existingDuplicate.keyPoints],
       evidenceQuote,
@@ -67,9 +101,10 @@ export function buildInitialDraftReview(params: {
   return {
     term,
     domain,
-    coreMeaning: (answer.coreMeaning || '').trim().slice(0, 4000),
+    ...(existingDuplicate?.site ? { site: existingDuplicate.site } : {}),
+    coreMeaning: sanitizeTermTextForGlossary(answer.coreMeaning || '', domain).slice(0, 4000),
     keyPoints: answer.keyPoints
-      .map((item) => item.trim())
+      .map((item) => sanitizeTermTextForGlossary(item, domain))
       .filter(Boolean)
       .slice(0, 12)
       .map((item) => item.slice(0, 500)),
@@ -103,6 +138,7 @@ export function buildGlossaryEntryFromDraft(params: {
   const term = draft.review.term.trim()
   const normalizedTerm = normalizeTerm(term)
   const domain = normalizeDomain(draft.review.domain)
+  const site = normalizeDomain(draft.review.site)
   const coreMeaning = draft.review.coreMeaning.trim()
   const keyPoints = draft.review.keyPoints.map((pt) => pt.trim()).filter(Boolean)
   const evidenceQuote = draft.review.evidenceQuote.trim()
@@ -148,6 +184,13 @@ export function buildGlossaryEntryFromDraft(params: {
       term,
       normalizedTerm,
       domain,
+      ...(site !== null
+        ? { site }
+        : draft.review.site === null
+          ? { site: null }
+          : existingEntry.site
+            ? { site: existingEntry.site }
+            : {}),
       coreMeaning,
       keyPoints,
       evidenceQuote,
@@ -171,6 +214,7 @@ export function buildGlossaryEntryFromDraft(params: {
     term,
     normalizedTerm,
     domain,
+    ...(site !== null ? { site } : {}),
     action: draft.action,
     kind: draft.answer.kind,
     coreMeaning,

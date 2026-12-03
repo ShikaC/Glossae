@@ -236,6 +236,27 @@ test('M4 审核入库、Obsidian 保护、修订历史、术语库检索与术�
       kbPage.getByText(/暂无已收录或已放弃的历史草稿记录|No terminal draft history/),
     ).toBeVisible()
 
+    // 手动添加词条：斜杠输入拆分多标签并直接收录
+    await kbPage.getByRole('button', { name: /\+ 添加词条|\+ Add Entry/ }).click()
+    const manualDialog = kbPage.getByRole('dialog', { name: /手动添加词条|Add Glossary Entry/ })
+    await expect(manualDialog).toBeVisible()
+    await manualDialog.getByLabel(/手动术语|Manual Term/).fill('MCP')
+    const domainTagBox = manualDialog.getByLabel(/手动领域标签|Manual Domain Tags/)
+    await domainTagBox.fill('AI / 协议')
+    await domainTagBox.press('Enter')
+    const siteTagBox = manualDialog.getByLabel(/手动站点标签|Manual Site Tags/)
+    await siteTagBox.fill('github.com')
+    await siteTagBox.press('Enter')
+    await manualDialog
+      .getByLabel(/手动核心含义|Manual Core Meaning/)
+      .fill('Model Context Protocol，用于标准化大模型与外部工具及数据源连接。')
+    await manualDialog.getByRole('button', { name: /确认并收录|Approve & Save/ }).click()
+    await expect(manualDialog).toHaveCount(0)
+    await kbPage.getByLabel(/检索术语库|Search glossary/).fill('MCP')
+    await expect(kbPage.getByText(/Model Context Protocol/).first()).toBeVisible()
+    await expect(kbPage.getByText('#协议').first()).toBeVisible()
+    await expect(kbPage.getByText('@github.com').first()).toBeVisible()
+
     // 6. AC-02：再次划词 muse 并发起解释，验证主进程已将 [用户术语表] 注入模型提示词
     await electronApp.evaluate(() => {
       const hooks = (

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   buildObsidianCandidateFileNames,
+  extractSiteTagFromUrl,
   renderNewObsidianNote,
   renderObsidianSubfolder,
 } from '@contracts/facade'
@@ -79,10 +80,12 @@ export function ReviewSurface() {
   const [fieldError, setFieldError] = useState<ReviewFieldError | null>(null)
   const [toast, setToast] = useState<string | null>(null)
   const [existingDomainTags, setExistingDomainTags] = useState<string[]>([])
+  const [existingSiteTags, setExistingSiteTags] = useState<string[]>([])
 
   // 可编辑表单本地状态（切换 draftId 时由 loadDraft 重置）
   const [term, setTerm] = useState('')
   const [domain, setDomain] = useState('')
+  const [site, setSite] = useState('')
   const [coreMeaning, setCoreMeaning] = useState('')
   const [keyPointsText, setKeyPointsText] = useState('')
   const [evidenceQuote, setEvidenceQuote] = useState('')
@@ -105,6 +108,7 @@ export function ReviewSurface() {
     setDraft(next)
     setTerm(next.review.term)
     setDomain(next.review.domain ?? '')
+    setSite(next.review.site ?? '')
     setCoreMeaning(next.review.coreMeaning)
     setKeyPointsText(next.review.keyPoints.join('\n'))
     setEvidenceQuote(next.review.evidenceQuote)
@@ -166,13 +170,18 @@ export function ReviewSurface() {
       .invoke('knowledge:list', { limit: 200, offset: 0 })
       .then((entries) => {
         if (!alive) return
-        const tagSet = new Set<string>()
+        const domainSet = new Set<string>()
+        const siteSet = new Set<string>()
         for (const entry of entries) {
           for (const tag of parseDomainTags(entry.domain)) {
-            tagSet.add(tag)
+            domainSet.add(tag)
+          }
+          for (const tag of parseDomainTags(entry.site)) {
+            siteSet.add(tag)
           }
         }
-        setExistingDomainTags(Array.from(tagSet))
+        setExistingDomainTags(Array.from(domainSet))
+        setExistingSiteTags(Array.from(siteSet))
       })
       .catch(() => undefined)
 
@@ -231,15 +240,18 @@ export function ReviewSurface() {
     async (override?: {
       mergeMode?: MergeMode
       domain?: string
+      site?: string
     }): Promise<DraftEntryView | null> => {
       if (!draft || draft.status !== 'draft') return draft
       const effectiveDomain = override?.domain !== undefined ? override.domain : domain
+      const effectiveSite = override?.site !== undefined ? override.site : site
       try {
         const updated = await window.glossae.invoke('draft:update', {
           draftId: draft.id,
           patch: {
             term,
             domain: effectiveDomain.trim() ? effectiveDomain.trim() : null,
+            site: effectiveSite.trim() ? effectiveSite.trim() : null,
             coreMeaning,
             keyPoints: parsedKeyPoints,
             evidenceQuote,
@@ -248,6 +260,7 @@ export function ReviewSurface() {
         })
         setDraft(updated)
         setDomain(updated.review.domain ?? '')
+        setSite(updated.review.site ?? '')
         setMergeMode(updated.mergeMode)
         setDirty(false)
         await loadDuplicateEntry(updated.duplicateOf)
@@ -268,6 +281,7 @@ export function ReviewSurface() {
       mergeMode,
       parsedKeyPoints,
       showToast,
+      site,
       term,
     ],
   )
@@ -372,6 +386,7 @@ export function ReviewSurface() {
       term: term.trim() || draft.review.term || 'term',
       normalizedTerm: (term.trim() || draft.review.term || 'term').toLowerCase(),
       domain: domain.trim() ? domain.trim() : null,
+      ...(site.trim() ? { site: site.trim() } : {}),
       action: draft.action,
       kind: draft.answer.kind,
       coreMeaning: coreMeaning.trim() || draft.review.coreMeaning,
@@ -428,8 +443,14 @@ export function ReviewSurface() {
     evidenceQuote,
     mergeMode,
     parsedKeyPoints,
+    site,
     term,
   ])
+
+  const siteSuggestions = useMemo(() => {
+    const detected = extractSiteTagFromUrl(draft?.sourceUrl)
+    return detected ? [detected, ...existingSiteTags] : existingSiteTags
+  }, [draft?.sourceUrl, existingSiteTags])
 
   const isEditable = draft?.status === 'draft'
   const canRetrySink = Boolean(
@@ -587,11 +608,10 @@ export function ReviewSurface() {
 
               <div className={styles.field}>
                 <span className={styles.label}>
-                  {isZh
-                    ? '领域 / 站点标签（可选，回车添加）'
-                    : 'Domain / Site Tags (optional, Enter to add)'}
+                  {isZh ? '领域标签（可选，回车生成标签）' : 'Domain Tags (optional, Enter to add)'}
                 </span>
                 <DomainTagInput
+                  kind="domain"
                   ariaLabel={isZh ? '领域' : 'Domain'}
                   value={domain}
                   disabled={!isEditable}
@@ -608,6 +628,32 @@ export function ReviewSurface() {
                   }}
                 />
                 {fieldError?.field === 'domain' && (
+                  <span className={styles.fieldError}>{fieldError.message}</span>
+                )}
+              </div>
+
+              <div className={styles.field}>
+                <span className={styles.label}>
+                  {isZh ? '站点标签（可选，回车生成标签）' : 'Site Tags (optional, Enter to add)'}
+                </span>
+                <DomainTagInput
+                  kind="site"
+                  ariaLabel={isZh ? '站点' : 'Site'}
+                  value={site}
+                  disabled={!isEditable}
+                  hasError={fieldError?.field === 'site'}
+                  suggestions={siteSuggestions}
+                  isZh={isZh}
+                  onChange={(nextSite) => {
+                    setSite(nextSite)
+                    setDirty(true)
+                  }}
+                  onCommit={(nextSite) => {
+                    setSite(nextSite)
+                    void persistDraftEdits({ site: nextSite })
+                  }}
+                />
+                {fieldError?.field === 'site' && (
                   <span className={styles.fieldError}>{fieldError.message}</span>
                 )}
               </div>
