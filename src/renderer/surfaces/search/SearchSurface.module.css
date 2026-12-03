@@ -114,7 +114,7 @@
 .progressBar {
   height: 100%;
   width: 45%;
-  background: var(--accent);
+  background: var(--accent-solid);
   animation: slide 1.1s ease-in-out infinite;
 }
 
@@ -186,13 +186,13 @@
 }
 
 .btnPrimary {
-  background: var(--accent);
+  background: var(--accent-solid);
   border-color: var(--accent);
   color: #ffffff;
 }
 
 .btnPrimary:hover {
-  background: var(--accent-hover);
+  background: var(--accent-solid-hover);
 }
 
 .toast {

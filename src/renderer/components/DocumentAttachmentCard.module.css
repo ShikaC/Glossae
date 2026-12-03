@@ -26,7 +26,7 @@
   width: 34px;
   height: 34px;
   border-radius: 8px;
-  background: var(--accent);
+  background: var(--accent-solid);
   color: #ffffff;
   display: inline-flex;
   align-items: center;

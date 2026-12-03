@@ -286,6 +286,9 @@ export function CaptureSurface() {
       })
     } catch (err) {
       setBusyAction(null)
+      if (!isVision) {
+        setOcrPanelMode((prev) => (prev === 'confirmExplain' ? null : prev))
+      }
       const appErr = err as AppError
       showTempStatus(appErr.message || (isZh ? '发起解释失败' : 'Failed to explain'))
     }
@@ -365,6 +368,20 @@ export function CaptureSurface() {
     }
   }, [ocrText, questionText, ocrPanelMode, webSearchOn, isZh, showTempStatus])
 
+  const handleRetryOcr = useCallback(async () => {
+    const curSession = sessionRef.current
+    if (!curSession) return
+    setOcrError(null)
+    setBusyAction('ocr')
+    try {
+      await window.glossae.invoke('capture:ocr', { sessionId: curSession.sessionId })
+    } catch (err) {
+      setBusyAction(null)
+      const appErr = err as AppError
+      setOcrError(appErr)
+    }
+  }, [])
+
   const handleExtractText = useCallback(async () => {
     const curSession = sessionRef.current
     if (!curSession) return
@@ -420,6 +437,7 @@ export function CaptureSurface() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return
       if (event.key === 'Escape') {
         event.preventDefault()
         handleCancel()
@@ -428,6 +446,7 @@ export function CaptureSurface() {
       const target = event.target as HTMLElement | null
       const inEditable = target?.tagName === 'TEXTAREA' || target?.tagName === 'INPUT'
       if (event.key === 'Enter' && inEditable && (event.metaKey || event.ctrlKey)) {
+        if (busyAction !== null) return
         event.preventDefault()
         if (ocrPanelMode) {
           void handleConfirmExplainWithOcr()
@@ -467,6 +486,11 @@ export function CaptureSurface() {
     if (event.target !== event.currentTarget) return
 
     const point = { x: event.clientX, y: event.clientY }
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId)
+    } catch {
+      // ignore unsupported pointer capture
+    }
     setCompletion(null)
     setAskBoxOpen(false)
     setQuestionText('')
@@ -837,7 +861,7 @@ export function CaptureSurface() {
                 type="button"
                 className={`${styles.cardBtn} ${styles.cardBtnPrimary}`}
                 disabled={busyAction !== null}
-                onClick={() => void handleExtractText()}
+                onClick={() => void handleRetryOcr()}
               >
                 {isZh ? '重试识别' : 'Retry OCR'}
               </button>

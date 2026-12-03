@@ -48,6 +48,7 @@ export function DocumentAttachmentCard({
   useEffect(() => {
     if (!previewOpen) return
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
@@ -78,6 +79,7 @@ export function DocumentAttachmentCard({
         aria-label={isZh ? `长文文档：${displayTitle}，点击预览全文` : `Document: ${displayTitle}`}
         onClick={() => setPreviewOpen(true)}
         onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
             setPreviewOpen(true)

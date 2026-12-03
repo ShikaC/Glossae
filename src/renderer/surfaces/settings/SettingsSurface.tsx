@@ -288,10 +288,13 @@ export function SettingsSurface({
     [onSettingsChanged, showToast, t.app.saved],
   )
 
+  // 仅在快捷键页签激活时生效快捷键录制，避免切页后捕获监听继续劫持全页按键
+  const activeRecordingShortcut = section === 'shortcuts' ? recordingShortcut : null
+
   // 快捷键按键录制监听
   useEffect(() => {
-    if (!recordingShortcut || !settings) return
-    const field = recordingShortcut
+    if (!activeRecordingShortcut || !settings) return
+    const field = activeRecordingShortcut
 
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault()
@@ -315,7 +318,7 @@ export function SettingsSurface({
 
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [recordingShortcut, settings, savePatch])
+  }, [activeRecordingShortcut, settings, savePatch])
 
   function handleOpenCreateModel(): void {
     const fresh: ModelProfileView = {
@@ -1650,10 +1653,12 @@ export function SettingsSurface({
                           className={`${styles.btn} ${styles.btnSm} ${styles.btnPrimary}`}
                           disabled={saving || !webSearchApiKeyInput.trim()}
                           onClick={async () => {
-                            await savePatch({
+                            const ok = await savePatch({
                               webSearchApiKeyWrite: { apiKey: webSearchApiKeyInput.trim() },
                             })
-                            setWebSearchApiKeyInput('')
+                            if (ok) {
+                              setWebSearchApiKeyInput('')
+                            }
                           }}
                         >
                           {t.app.save}

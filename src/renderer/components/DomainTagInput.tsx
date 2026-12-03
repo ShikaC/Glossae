@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { parseDomainTags } from '@contracts/facade'
+import { parseDomainTags, parseSiteTags } from '@contracts/facade'
 import styles from './DomainTagInput.module.css'
 
 /**
@@ -66,27 +66,40 @@ export function DomainTagInput({
   onCommit,
 }: DomainTagInputProps) {
   const [inputText, setInputText] = useState('')
+  const [limitHint, setLimitHint] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
-  const tags = parseDomainTags(value)
+  const parseTags = kind === 'site' ? parseSiteTags : parseDomainTags
+  const tags = parseTags(value)
 
-  function updateTags(nextTags: string[], shouldCommit: boolean): void {
-    // 严格遵守 domain 80 字符规则，超出时保留可容纳的标签
+  function updateTags(nextTags: string[], shouldCommit: boolean): boolean {
+    // 严格遵守 80 字符上限，超出时保留已容纳标签并提示用户而非静默丢弃
     const bounded: string[] = []
+    let truncated = false
     for (const tag of nextTags) {
       const candidate = serializeDomainTags([...bounded, tag])
       if (candidate.length <= 80) {
         bounded.push(tag)
+      } else {
+        truncated = true
       }
     }
+    setLimitHint(
+      truncated
+        ? isZh
+          ? '标签总长度最多 80 个字符，超出部分未添加'
+          : 'Tags cannot exceed 80 characters total'
+        : null,
+    )
     const serialized = serializeDomainTags(bounded)
     onChange(serialized)
     if (shouldCommit) {
       onCommit(serialized)
     }
+    return !truncated
   }
 
   function addRawText(raw: string, shouldCommit: boolean): void {
-    const incoming = parseDomainTags(raw)
+    const incoming = parseTags(raw)
     if (incoming.length === 0) {
       setInputText('')
       if (shouldCommit) {
@@ -103,8 +116,10 @@ export function DomainTagInput({
         next.push(item)
       }
     }
-    setInputText('')
-    updateTags(next, shouldCommit)
+    const allFit = updateTags(next, shouldCommit)
+    if (allFit) {
+      setInputText('')
+    }
   }
 
   function removeTag(target: string): void {
@@ -187,16 +202,19 @@ export function DomainTagInput({
                 : 'Add tag…'
           }
           value={inputText}
-          onChange={(e) => setInputText(e.target.value)}
+          onChange={(e) => {
+            setInputText(e.target.value)
+            if (limitHint) setLimitHint(null)
+          }}
           onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return
-            if (
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return
+            const isSeparator =
               e.key === 'Enter' ||
               e.key === ',' ||
               e.key === '，' ||
-              e.key === '/' ||
-              e.key === '、'
-            ) {
+              e.key === '、' ||
+              (kind === 'domain' && e.key === '/')
+            if (isSeparator) {
               e.preventDefault()
               addRawText(inputText, true)
             } else if (e.key === 'Backspace' && !inputText && tags.length > 0) {
@@ -211,6 +229,12 @@ export function DomainTagInput({
           }}
         />
       </div>
+
+      {limitHint && (
+        <div role="status" className={styles.limitWarning}>
+          {limitHint}
+        </div>
+      )}
 
       {!disabled && mergedSuggestions.length > 0 && (
         <div
@@ -234,6 +258,7 @@ export function DomainTagInput({
                 type="button"
                 className={`${styles.suggestionChip} ${active ? styles.suggestionChipActive : ''}`}
                 aria-pressed={active}
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => toggleSuggestion(tag)}
               >
                 {active ? `✓ ${tag}` : `+ ${tag}`}

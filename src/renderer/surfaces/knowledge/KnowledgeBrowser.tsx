@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { formatReadableAnswerText } from '@contracts/facade'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { formatReadableAnswerText, parseSiteTags } from '@contracts/facade'
 import type {
   AppError,
   DraftEntryView,
@@ -81,6 +81,9 @@ export function KnowledgeBrowser({
   const [manualKeyPoints, setManualKeyPoints] = useState('')
   const [manualEvidence, setManualEvidence] = useState('')
   const [manualError, setManualError] = useState<string | null>(null)
+  const manualDraftIdRef = useRef<string | null>(null)
+  const entriesSeqRef = useRef(0)
+  const draftsSeqRef = useRef(0)
 
   const showToast = useCallback((msg: string) => {
     setToast(msg)
@@ -89,24 +92,59 @@ export function KnowledgeBrowser({
     }, 3200)
   }, [])
 
-  const loadEntries = useCallback(async (q: string, dom: string) => {
-    try {
-      const list = await window.glossae.invoke('knowledge:list', {
-        ...(q.trim() ? { query: q.trim() } : {}),
-        ...(dom.trim() ? { domain: dom.trim() } : {}),
-        limit: 200,
-        offset: 0,
-      })
-      setEntries(list)
-      setSelectedEntryId((prev) =>
-        prev && list.some((e) => e.id === prev) ? prev : (list[0]?.id ?? null),
-      )
-    } catch {
-      setEntries([])
+  const syncTagPools = useCallback((list: readonly GlossaryEntry[]) => {
+    const domainTags = new Set<string>()
+    const siteTags = new Set<string>()
+    for (const item of list) {
+      for (const tag of parseDomainTags(item.domain)) {
+        domainTags.add(tag)
+      }
+      for (const tag of parseSiteTags(item.site)) {
+        siteTags.add(tag)
+      }
     }
+    setAllKnownDomains(Array.from(domainTags).sort())
+    setAllKnownSites(Array.from(siteTags).sort())
   }, [])
 
+  const loadTagPools = useCallback(async () => {
+    try {
+      const all = await window.glossae.invoke('knowledge:list', { limit: 200, offset: 0 })
+      syncTagPools(all)
+    } catch {
+      // ignore tag pool refresh errors
+    }
+  }, [syncTagPools])
+
+  const loadEntries = useCallback(
+    async (q: string, dom: string) => {
+      const seq = ++entriesSeqRef.current
+      try {
+        const list = await window.glossae.invoke('knowledge:list', {
+          ...(q.trim() ? { query: q.trim() } : {}),
+          ...(dom.trim() ? { domain: dom.trim() } : {}),
+          limit: 200,
+          offset: 0,
+        })
+        if (entriesSeqRef.current !== seq) return
+        setEntries(list)
+        if (!q.trim() && !dom.trim()) {
+          syncTagPools(list)
+        }
+        setSelectedEntryId((prev) =>
+          prev && list.some((e) => e.id === prev) ? prev : (list[0]?.id ?? null),
+        )
+      } catch {
+        if (entriesSeqRef.current === seq) {
+          setEntries([])
+        }
+      }
+    },
+    [syncTagPools],
+  )
+
   const loadDrafts = useCallback(async () => {
+    const seq = ++draftsSeqRef.current
     try {
       const [drafts, approved, partial, failed, written, rejected] = await Promise.all([
         window.glossae.invoke('draft:list', { status: 'draft' }),
@@ -116,6 +154,7 @@ export function KnowledgeBrowser({
         window.glossae.invoke('draft:list', { status: 'written' }),
         window.glossae.invoke('draft:list', { status: 'rejected' }),
       ])
+      if (draftsSeqRef.current !== seq) return
       const active = [...partial, ...failed, ...approved, ...drafts].sort(
         (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt),
       )
@@ -138,6 +177,7 @@ export function KnowledgeBrowser({
             return r ? ([d.id, r] as const) : null
           }),
         )
+        if (draftsSeqRef.current !== seq) return
         const nextMap: Record<string, SinkReport> = {}
         for (const pair of fetched) {
           if (pair) nextMap[pair[0]] = pair[1]
@@ -152,97 +192,43 @@ export function KnowledgeBrowser({
   }, [])
 
   const refreshAll = useCallback(async () => {
-    await Promise.all([loadEntries(query, domainFilter), loadDrafts()])
-  }, [domainFilter, loadDrafts, loadEntries, query])
+    await Promise.all([
+      loadEntries(query, domainFilter),
+      loadDrafts(),
+      query.trim() || domainFilter.trim() ? loadTagPools() : Promise.resolve(),
+    ])
+  }, [domainFilter, loadDrafts, loadEntries, loadTagPools, query])
 
   useEffect(() => {
-    let active = true
-    const run = async () => {
-      try {
-        const list = await window.glossae.invoke('knowledge:list', {
-          ...(query.trim() ? { query: query.trim() } : {}),
-          ...(domainFilter.trim() ? { domain: domainFilter.trim() } : {}),
-          limit: 200,
-          offset: 0,
-        })
-        if (!active) return
-        setEntries(list)
-        if (!query.trim() && !domainFilter.trim()) {
-          const domainTags = new Set<string>()
-          const siteTags = new Set<string>()
-          for (const item of list) {
-            for (const tag of parseDomainTags(item.domain)) {
-              domainTags.add(tag)
-            }
-            for (const tag of parseDomainTags(item.site)) {
-              siteTags.add(tag)
-            }
-          }
-          setAllKnownDomains(Array.from(domainTags).sort())
-          setAllKnownSites(Array.from(siteTags).sort())
-        }
-        setSelectedEntryId((prev) =>
-          prev && list.some((e) => e.id === prev) ? prev : (list[0]?.id ?? null),
-        )
-      } catch {
-        if (active) setEntries([])
-      }
-    }
-    void run()
-    return () => {
-      active = false
-    }
-  }, [domainFilter, query])
+    const timer = window.setTimeout(() => {
+      void loadEntries(query, domainFilter)
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [domainFilter, loadEntries, query])
 
   useEffect(() => {
-    let active = true
-    const run = async () => {
-      try {
-        const [drafts, approved, partial, failed, written, rejected] = await Promise.all([
-          window.glossae.invoke('draft:list', { status: 'draft' }),
-          window.glossae.invoke('draft:list', { status: 'approved' }),
-          window.glossae.invoke('draft:list', { status: 'partial' }),
-          window.glossae.invoke('draft:list', { status: 'failed' }),
-          window.glossae.invoke('draft:list', { status: 'written' }),
-          window.glossae.invoke('draft:list', { status: 'rejected' }),
-        ])
-        if (!active) return
-        const activeList = [...partial, ...failed, ...approved, ...drafts].sort(
-          (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt),
-        )
-        const hist = [...written, ...rejected].sort(
-          (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt),
-        )
-        setActiveDrafts(activeList)
-        setHistoryDrafts(hist)
-        const needSink = [...partial, ...failed, ...approved]
-        if (needSink.length > 0) {
-          const fetched = await Promise.all(
-            needSink.map(async (d) => {
-              const r = await window.glossae
-                .invoke('knowledge:getSinkStatus', { draftId: d.id })
-                .catch(() => null)
-              return r ? ([d.id, r] as const) : null
-            }),
-          )
-          if (!active) return
-          const nextMap: Record<string, SinkReport> = {}
-          for (const pair of fetched) {
-            if (pair) nextMap[pair[0]] = pair[1]
-          }
-          setSinkReportsByDraftId(nextMap)
-        } else {
-          setSinkReportsByDraftId({})
-        }
-      } catch {
-        // ignore initial load error
+    const timer = window.setTimeout(() => {
+      void loadDrafts()
+      if (initialQuery.trim() || initialDomain.trim()) {
+        void loadTagPools()
+      }
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [initialDomain, initialQuery, loadDrafts, loadTagPools])
+
+  useEffect(() => {
+    if (!manualModalOpen) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
+      if (e.key === 'Escape' && !busy) {
+        e.preventDefault()
+        manualDraftIdRef.current = null
+        setManualModalOpen(false)
       }
     }
-    void run()
-    return () => {
-      active = false
-    }
-  }, [])
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [busy, manualModalOpen])
 
   useEffect(() => {
     const unsubSink = window.glossae.on('knowledge:sinkStatus', (report) => {
@@ -276,7 +262,7 @@ export function KnowledgeBrowser({
   const availableSites = useMemo(() => {
     const set = new Set<string>(allKnownSites)
     for (const item of entries) {
-      for (const tag of parseDomainTags(item.site)) {
+      for (const tag of parseSiteTags(item.site)) {
         set.add(tag)
       }
     }
@@ -289,14 +275,29 @@ export function KnowledgeBrowser({
   )
 
   function openManualModal(): void {
+    manualDraftIdRef.current = null
     setManualTerm('')
-    setManualDomain(availableDomains.includes(domainFilter) ? domainFilter : '')
-    setManualSite(availableSites.includes(domainFilter) ? domainFilter : '')
+    if (domainFilter.startsWith('domain:')) {
+      setManualDomain(domainFilter.slice('domain:'.length))
+      setManualSite('')
+    } else if (domainFilter.startsWith('site:')) {
+      setManualDomain('')
+      setManualSite(domainFilter.slice('site:'.length))
+    } else {
+      setManualDomain(availableDomains.includes(domainFilter) ? domainFilter : '')
+      setManualSite(availableSites.includes(domainFilter) ? domainFilter : '')
+    }
     setManualMeaning('')
     setManualKeyPoints('')
     setManualEvidence('')
     setManualError(null)
     setManualModalOpen(true)
+  }
+
+  function closeManualModal(): void {
+    if (busy) return
+    manualDraftIdRef.current = null
+    setManualModalOpen(false)
   }
 
   async function handleSubmitManualEntry(approveImmediately: boolean): Promise<void> {
@@ -319,14 +320,34 @@ export function KnowledgeBrowser({
         .map((line) => line.trim())
         .filter(Boolean)
         .slice(0, 12)
-      const { draftId } = await window.glossae.invoke('draft:createManual', {
-        term: trimmedTerm,
-        domain: manualDomain.trim() ? manualDomain.trim() : null,
-        site: manualSite.trim() ? manualSite.trim() : null,
-        coreMeaning: trimmedMeaning,
-        keyPoints,
-        evidenceQuote: manualEvidence.trim(),
-      })
+      const normalizedDomain = manualDomain.trim() ? manualDomain.trim() : null
+      const normalizedSite = manualSite.trim() ? manualSite.trim() : null
+      // 若前一次尝试因校验失败已生成草稿，原地复用该草稿避免产生孤儿重复草稿
+      let draftId = manualDraftIdRef.current
+      if (draftId) {
+        await window.glossae.invoke('draft:update', {
+          draftId,
+          patch: {
+            term: trimmedTerm,
+            domain: normalizedDomain,
+            site: normalizedSite,
+            coreMeaning: trimmedMeaning,
+            keyPoints,
+            evidenceQuote: manualEvidence.trim(),
+          },
+        })
+      } else {
+        const created = await window.glossae.invoke('draft:createManual', {
+          term: trimmedTerm,
+          domain: normalizedDomain,
+          site: normalizedSite,
+          coreMeaning: trimmedMeaning,
+          keyPoints,
+          evidenceQuote: manualEvidence.trim(),
+        })
+        draftId = created.draftId
+        manualDraftIdRef.current = draftId
+      }
 
       if (approveImmediately) {
         const res = await window.glossae.invoke('knowledge:approve', { draftIds: [draftId] })
@@ -335,6 +356,7 @@ export function KnowledgeBrowser({
           await refreshAll()
           return
         }
+        manualDraftIdRef.current = null
         setManualModalOpen(false)
         setTab('entries')
         await refreshAll()
@@ -343,6 +365,7 @@ export function KnowledgeBrowser({
         }
         showToast(isZh ? `已手动收录词条「${trimmedTerm}」` : `Added "${trimmedTerm}" to glossary`)
       } else {
+        manualDraftIdRef.current = null
         setManualModalOpen(false)
         setTab('drafts')
         await refreshAll()
@@ -596,8 +619,11 @@ export function KnowledgeBrowser({
                 value={domainFilter}
                 options={[
                   { value: '', label: isZh ? '全部标签' : 'All tags' },
-                  ...availableDomains.map((dom) => ({ value: dom, label: `#${dom}` })),
-                  ...availableSites.map((siteTag) => ({ value: siteTag, label: `@${siteTag}` })),
+                  ...availableDomains.map((dom) => ({ value: `domain:${dom}`, label: `#${dom}` })),
+                  ...availableSites.map((siteTag) => ({
+                    value: `site:${siteTag}`,
+                    label: `@${siteTag}`,
+                  })),
                 ]}
                 onChange={(val) => setDomainFilter(val)}
               />
@@ -621,26 +647,32 @@ export function KnowledgeBrowser({
               >
                 {isZh ? '全部' : 'All'}
               </button>
-              {availableDomains.map((tag) => (
-                <button
-                  key={`dom-${tag}`}
-                  type="button"
-                  className={`${styles.tagChip} ${domainFilter === tag ? styles.tagChipActive : ''}`}
-                  onClick={() => setDomainFilter((prev) => (prev === tag ? '' : tag))}
-                >
-                  #{tag}
-                </button>
-              ))}
-              {availableSites.map((tag) => (
-                <button
-                  key={`site-${tag}`}
-                  type="button"
-                  className={`${styles.tagChip} ${domainFilter === tag ? styles.tagChipActive : ''}`}
-                  onClick={() => setDomainFilter((prev) => (prev === tag ? '' : tag))}
-                >
-                  @{tag}
-                </button>
-              ))}
+              {availableDomains.map((tag) => {
+                const token = `domain:${tag}`
+                return (
+                  <button
+                    key={`dom-${tag}`}
+                    type="button"
+                    className={`${styles.tagChip} ${domainFilter === token ? styles.tagChipActive : ''}`}
+                    onClick={() => setDomainFilter((prev) => (prev === token ? '' : token))}
+                  >
+                    #{tag}
+                  </button>
+                )
+              })}
+              {availableSites.map((tag) => {
+                const token = `site:${tag}`
+                return (
+                  <button
+                    key={`site-${tag}`}
+                    type="button"
+                    className={`${styles.tagChip} ${domainFilter === token ? styles.tagChipActive : ''}`}
+                    onClick={() => setDomainFilter((prev) => (prev === token ? '' : token))}
+                  >
+                    @{tag}
+                  </button>
+                )
+              })}
             </div>
           )}
 
@@ -679,7 +711,7 @@ export function KnowledgeBrowser({
                             #{tag}
                           </span>
                         ))}
-                        {parseDomainTags(entry.site).map((tag) => (
+                        {parseSiteTags(entry.site).map((tag) => (
                           <span key={`s-${tag}`} className={styles.badge}>
                             @{tag}
                           </span>
@@ -726,7 +758,7 @@ export function KnowledgeBrowser({
                           ) : (
                             <span className={styles.badge}>{isZh ? '通用领域' : 'General'}</span>
                           )}
-                          {parseDomainTags(selectedEntry.site).map((tag) => (
+                          {parseSiteTags(selectedEntry.site).map((tag) => (
                             <span key={`s-${tag}`} className={styles.badge}>
                               @{tag}
                             </span>
@@ -921,9 +953,16 @@ export function KnowledgeBrowser({
                           >
                             {statusBadgeText(draft.status, isZh)}
                           </span>
-                          {draft.review.domain && (
-                            <span className={styles.badge}>{draft.review.domain}</span>
-                          )}
+                          {parseDomainTags(draft.review.domain).map((tag) => (
+                            <span key={`dd-${tag}`} className={styles.badge}>
+                              #{tag}
+                            </span>
+                          ))}
+                          {parseSiteTags(draft.review.site).map((tag) => (
+                            <span key={`ds-${tag}`} className={styles.badge}>
+                              @{tag}
+                            </span>
+                          ))}
                           {draft.duplicateOf && (
                             <span className={`${styles.badge} ${styles.badgeWarn}`}>
                               {draft.mergeMode === 'merge'
@@ -1049,7 +1088,16 @@ export function KnowledgeBrowser({
                     <div className={styles.entrySnippet}>{draft.review.coreMeaning}</div>
                     <div className={styles.entryMeta}>
                       <span>{draft.updatedAt.slice(0, 19).replace('T', ' ')}</span>
-                      {draft.review.domain && <span>· {draft.review.domain}</span>}
+                      {parseDomainTags(draft.review.domain).map((tag) => (
+                        <span key={`hd-${tag}`} className={styles.badge}>
+                          #{tag}
+                        </span>
+                      ))}
+                      {parseSiteTags(draft.review.site).map((tag) => (
+                        <span key={`hs-${tag}`} className={styles.badge}>
+                          @{tag}
+                        </span>
+                      ))}
                     </div>
                   </div>
                   <div className={styles.draftActions}>
@@ -1074,9 +1122,7 @@ export function KnowledgeBrowser({
         <div
           className={styles.modalBackdrop}
           role="presentation"
-          onClick={() => {
-            if (!busy) setManualModalOpen(false)
-          }}
+          onClick={() => closeManualModal()}
         >
           <div
             className={styles.modalCard}
@@ -1093,7 +1139,7 @@ export function KnowledgeBrowser({
                 type="button"
                 className={styles.btn}
                 disabled={busy}
-                onClick={() => setManualModalOpen(false)}
+                onClick={() => closeManualModal()}
               >
                 ×
               </button>
@@ -1196,7 +1242,7 @@ export function KnowledgeBrowser({
                 type="button"
                 className={styles.btn}
                 disabled={busy}
-                onClick={() => setManualModalOpen(false)}
+                onClick={() => closeManualModal()}
               >
                 {isZh ? '取消' : 'Cancel'}
               </button>

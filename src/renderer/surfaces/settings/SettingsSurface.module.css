@@ -281,13 +281,13 @@
 }
 
 .btnPrimary {
-  background: var(--accent);
+  background: var(--accent-solid);
   border-color: var(--accent);
   color: #ffffff;
 }
 
 .btnPrimary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: var(--accent-solid-hover);
 }
 
 .btnDanger {
@@ -375,7 +375,7 @@
 }
 
 .badgeActive {
-  background: var(--accent);
+  background: var(--accent-solid);
   border-color: var(--accent);
   color: #ffffff;
   font-weight: 500;

@@ -2,6 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   buildObsidianCandidateFileNames,
   extractSiteTagFromUrl,
+  normalizeDomain,
+  normalizeSite,
+  normalizeTerm,
+  parseSiteTags,
   renderNewObsidianNote,
   renderObsidianSubfolder,
 } from '@contracts/facade'
@@ -93,6 +97,10 @@ export function ReviewSurface() {
   const [dirty, setDirty] = useState(false)
 
   const activeDraftIdRef = useRef<string | null>(null)
+  const saveSeqRef = useRef(0)
+  const pendingSaveRef = useRef<Promise<DraftEntryView | null> | null>(null)
+  const dirtyRef = useRef(false)
+  const persistDraftEditsRef = useRef<(() => Promise<DraftEntryView | null>) | null>(null)
 
   const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
   const isZh = locale === 'zh-CN'
@@ -114,6 +122,7 @@ export function ReviewSurface() {
     setEvidenceQuote(next.review.evidenceQuote)
     setMergeMode(next.mergeMode)
     setDirty(false)
+    dirtyRef.current = false
     setFieldError(null)
   }, [])
 
@@ -132,7 +141,17 @@ export function ReviewSurface() {
 
   const loadDraft = useCallback(
     async (draftId: string) => {
+      // 切换至另一草稿前先刷盘当前未保存改动，避免丢失编辑
+      if (activeDraftIdRef.current && activeDraftIdRef.current !== draftId) {
+        if (pendingSaveRef.current) {
+          await pendingSaveRef.current.catch(() => null)
+        }
+        if (dirtyRef.current && persistDraftEditsRef.current) {
+          await persistDraftEditsRef.current().catch(() => null)
+        }
+      }
       activeDraftIdRef.current = draftId
+      saveSeqRef.current += 1
       setLoading(true)
       setLoadError(null)
       try {
@@ -176,7 +195,7 @@ export function ReviewSurface() {
           for (const tag of parseDomainTags(entry.domain)) {
             domainSet.add(tag)
           }
-          for (const tag of parseDomainTags(entry.site)) {
+          for (const tag of parseSiteTags(entry.site)) {
             siteSet.add(tag)
           }
         }
@@ -243,32 +262,60 @@ export function ReviewSurface() {
       site?: string
     }): Promise<DraftEntryView | null> => {
       if (!draft || draft.status !== 'draft') return draft
+      const targetDraftId = draft.id
       const effectiveDomain = override?.domain !== undefined ? override.domain : domain
       const effectiveSite = override?.site !== undefined ? override.site : site
+      const mySeq = ++saveSeqRef.current
+      const previous = pendingSaveRef.current
+
+      const task = (async (): Promise<DraftEntryView | null> => {
+        // 串行排队，保证失焦保存与随后点击“确认写入”按顺序落盘
+        if (previous) {
+          await previous.catch(() => null)
+        }
+        if (activeDraftIdRef.current !== targetDraftId) return null
+        try {
+          const updated = await window.glossae.invoke('draft:update', {
+            draftId: targetDraftId,
+            patch: {
+              term,
+              domain: effectiveDomain.trim() ? effectiveDomain.trim() : null,
+              site: effectiveSite.trim() ? effectiveSite.trim() : null,
+              coreMeaning,
+              keyPoints: parsedKeyPoints,
+              evidenceQuote,
+              mergeMode: override?.mergeMode ?? mergeMode,
+            },
+          })
+          if (activeDraftIdRef.current !== targetDraftId || saveSeqRef.current !== mySeq) {
+            return updated
+          }
+          setDraft(updated)
+          setDomain(updated.review.domain ?? '')
+          setSite(updated.review.site ?? '')
+          setMergeMode(updated.mergeMode)
+          setDirty(false)
+          dirtyRef.current = false
+          await loadDuplicateEntry(updated.duplicateOf)
+          return updated
+        } catch (err) {
+          if (activeDraftIdRef.current === targetDraftId) {
+            const appErr = err as AppError
+            showToast(
+              appErr.message || (isZh ? '保存草稿修改失败' : 'Failed to save draft changes'),
+            )
+          }
+          return null
+        }
+      })()
+
+      pendingSaveRef.current = task
       try {
-        const updated = await window.glossae.invoke('draft:update', {
-          draftId: draft.id,
-          patch: {
-            term,
-            domain: effectiveDomain.trim() ? effectiveDomain.trim() : null,
-            site: effectiveSite.trim() ? effectiveSite.trim() : null,
-            coreMeaning,
-            keyPoints: parsedKeyPoints,
-            evidenceQuote,
-            mergeMode: override?.mergeMode ?? mergeMode,
-          },
-        })
-        setDraft(updated)
-        setDomain(updated.review.domain ?? '')
-        setSite(updated.review.site ?? '')
-        setMergeMode(updated.mergeMode)
-        setDirty(false)
-        await loadDuplicateEntry(updated.duplicateOf)
-        return updated
-      } catch (err) {
-        const appErr = err as AppError
-        showToast(appErr.message || (isZh ? '保存草稿修改失败' : 'Failed to save draft changes'))
-        return null
+        return await task
+      } finally {
+        if (pendingSaveRef.current === task) {
+          pendingSaveRef.current = null
+        }
       }
     },
     [
@@ -286,12 +333,28 @@ export function ReviewSurface() {
     ],
   )
 
+  useEffect(() => {
+    persistDraftEditsRef.current = () => persistDraftEdits()
+  }, [persistDraftEdits])
+
+  useEffect(() => {
+    dirtyRef.current = dirty
+  }, [dirty])
+
   async function handleApprove(): Promise<void> {
     if (!draft || draft.status !== 'draft') return
     setBusy(true)
     setFieldError(null)
     try {
-      const latest = dirty ? await persistDraftEdits() : draft
+      // 等待在途失焦保存完成，若仍有未落盘修改则先强制提交
+      let latest: DraftEntryView | null = draft
+      if (pendingSaveRef.current) {
+        const awaited = await pendingSaveRef.current
+        if (awaited) latest = awaited
+      }
+      if (dirtyRef.current) {
+        latest = await persistDraftEdits()
+      }
       if (!latest) return
       const res = await window.glossae.invoke('knowledge:approve', { draftIds: [latest.id] })
       if (res.invalid.length > 0) {
@@ -381,12 +444,15 @@ export function ReviewSurface() {
   const previewInfo = useMemo(() => {
     if (!draft) return null
     const nowIso = draft.updatedAt
+    const rawTerm = term.trim() || draft.review.term || 'term'
+    const normalizedDomainValue = normalizeDomain(domain)
+    const normalizedSiteValue = normalizeSite(site)
     const previewEntry: GlossaryEntry = {
       id: draft.duplicateOf ?? draft.id,
-      term: term.trim() || draft.review.term || 'term',
-      normalizedTerm: (term.trim() || draft.review.term || 'term').toLowerCase(),
-      domain: domain.trim() ? domain.trim() : null,
-      ...(site.trim() ? { site: site.trim() } : {}),
+      term: rawTerm,
+      normalizedTerm: normalizeTerm(rawTerm),
+      domain: normalizedDomainValue,
+      ...(normalizedSiteValue ? { site: normalizedSiteValue } : {}),
       action: draft.action,
       kind: draft.answer.kind,
       coreMeaning: coreMeaning.trim() || draft.review.coreMeaning,
@@ -611,6 +677,7 @@ export function ReviewSurface() {
                   {isZh ? '领域标签（可选，回车生成标签）' : 'Domain Tags (optional, Enter to add)'}
                 </span>
                 <DomainTagInput
+                  key={`${draft.id}-domain`}
                   kind="domain"
                   ariaLabel={isZh ? '领域' : 'Domain'}
                   value={domain}
@@ -637,6 +704,7 @@ export function ReviewSurface() {
                   {isZh ? '站点标签（可选，回车生成标签）' : 'Site Tags (optional, Enter to add)'}
                 </span>
                 <DomainTagInput
+                  key={`${draft.id}-site`}
                   kind="site"
                   ariaLabel={isZh ? '站点' : 'Site'}
                   value={site}

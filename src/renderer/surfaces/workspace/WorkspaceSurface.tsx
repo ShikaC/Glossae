@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AppError,
   AppSettingsView,
@@ -78,6 +78,12 @@ export function WorkspaceSurface() {
   )
   const [filterText, setFilterText] = useState('')
   const [streamingState, setStreamingState] = useState<WorkspaceStreamingState | null>(null)
+  const selectedIdRef = useRef<string | null>(null)
+  const detailLoadSeqRef = useRef(0)
+
+  useEffect(() => {
+    selectedIdRef.current = selectedId
+  }, [selectedId])
 
   const { locale } = useMemo(
     () => getMessages(settings?.language ?? 'system'),
@@ -86,10 +92,13 @@ export function WorkspaceSurface() {
   const isZh = locale === 'zh-CN'
 
   const loadConversationDetail = useCallback(async (conversationId: string) => {
+    const seq = ++detailLoadSeqRef.current
     try {
       const res = await window.glossae.invoke('conversations:get', { conversationId })
+      if (seq !== detailLoadSeqRef.current || selectedIdRef.current !== conversationId) return
       setActiveConversation(res.conversation)
     } catch {
+      if (seq !== detailLoadSeqRef.current || selectedIdRef.current !== conversationId) return
       setActiveConversation(null)
     }
   }, [])
@@ -160,7 +169,7 @@ export function WorkspaceSurface() {
     const unsubWsDone = window.glossae.on('workspace:aiDone', (payload) => {
       setStreamingState((prev) => (prev?.requestId === payload.requestId ? null : prev))
       setActiveConversation((prev) =>
-        prev?.id === payload.conversationId || !prev ? payload.conversation : prev,
+        selectedIdRef.current === payload.conversationId ? payload.conversation : prev,
       )
     })
 
@@ -250,18 +259,19 @@ export function WorkspaceSurface() {
     conversationId?: string
     instruction: string
     enableWebSearch: boolean
-  }): Promise<void> {
+  }): Promise<boolean> {
     let targetId = params.conversationId
-    if (!targetId) {
-      const { conversation } = await window.glossae.invoke('conversations:create', {
-        title: params.instruction.slice(0, 40),
-      })
-      targetId = conversation.id
-      setSelectedId(conversation.id)
-      setActiveConversation(conversation)
-    }
-
     try {
+      if (!targetId) {
+        const { conversation } = await window.glossae.invoke('conversations:create', {
+          title: params.instruction.slice(0, 40),
+        })
+        targetId = conversation.id
+        selectedIdRef.current = conversation.id
+        setSelectedId(conversation.id)
+        setActiveConversation(conversation)
+      }
+
       const res = await window.glossae.invoke('conversations:sendMessage', {
         conversationId: targetId,
         instruction: params.instruction,
@@ -275,16 +285,18 @@ export function WorkspaceSurface() {
         reasoningBuffer: '',
         error: null,
       })
+      return true
     } catch (err) {
       const appErr = err as AppError
       setStreamingState({
-        conversationId: targetId,
+        conversationId: targetId ?? 'error',
         requestId: `err-${Date.now()}`,
         promptText: params.instruction,
         rawTextBuffer: '',
         reasoningBuffer: '',
         error: appErr,
       })
+      return false
     }
   }
 
@@ -303,6 +315,7 @@ export function WorkspaceSurface() {
         className={`${styles.convRow} ${isActive ? styles.convRowActive : ''}`}
         onClick={() => handleSelectConversation(item.id)}
         onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
             handleSelectConversation(item.id)

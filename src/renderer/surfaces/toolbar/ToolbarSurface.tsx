@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { extractUrlFromSelection, pickEffectiveSearchEngine } from '@contracts/facade'
 import type {
   AppError,
@@ -28,6 +28,7 @@ export function ToolbarSurface() {
   const [searchMenuMode, setSearchMenuMode] = useState<SearchMenuMode>(null)
   const [copiedNotice, setCopiedNotice] = useState(false)
   const [errorText, setErrorText] = useState<string | null>(null)
+  const selectionIdRef = useRef<string | null>(null)
 
   useEffect(() => {
     document.documentElement.dataset.transparent = 'true'
@@ -45,6 +46,7 @@ export function ToolbarSurface() {
     })
 
     const unsubSelection = window.glossae.on('selection:changed', (snap) => {
+      selectionIdRef.current = snap.id
       setSelection(snap)
       setContextExpanded(false)
       setSearchMenuMode(null)
@@ -57,6 +59,10 @@ export function ToolbarSurface() {
     })
 
     const unsubHide = window.glossae.on('toolbar:hide', ({ selectionId }) => {
+      if (selectionIdRef.current && selectionId !== selectionIdRef.current) {
+        return
+      }
+      selectionIdRef.current = null
       setSelection((prev) => (prev?.id === selectionId ? null : prev))
       setContext(null)
       setContextExpanded(false)
@@ -91,6 +97,7 @@ export function ToolbarSurface() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape' && selection) {
         void window.glossae.invoke('toolbar:dismiss', { selectionId: selection.id })
       }
@@ -197,8 +204,8 @@ export function ToolbarSurface() {
   }
 
   async function handleUpdateL0(nextText: string): Promise<void> {
-    if (!selection || !context) return
-    setContext({ ...context, selection: nextText })
+    if (!selection) return
+    setContext((prev) => (prev ? { ...prev, selection: nextText } : prev))
     try {
       await window.glossae.invoke('context:update', {
         selectionId: selection.id,
@@ -212,15 +219,19 @@ export function ToolbarSurface() {
   }
 
   async function handleUpdateL1(patch: { enabled?: boolean; windowTitle?: string }): Promise<void> {
-    if (!selection || !context) return
-    setContext({
-      ...context,
-      ...(patch.windowTitle !== undefined ? { windowTitle: patch.windowTitle } : {}),
-      layers: {
-        ...context.layers,
-        ...(patch.enabled !== undefined ? { l1: patch.enabled } : {}),
-      },
-    })
+    if (!selection) return
+    setContext((prev) =>
+      prev
+        ? {
+            ...prev,
+            ...(patch.windowTitle !== undefined ? { windowTitle: patch.windowTitle } : {}),
+            layers: {
+              ...prev.layers,
+              ...(patch.enabled !== undefined ? { l1: patch.enabled } : {}),
+            },
+          }
+        : prev,
+    )
     try {
       await window.glossae.invoke('context:update', {
         selectionId: selection.id,
@@ -234,15 +245,19 @@ export function ToolbarSurface() {
   }
 
   async function handleUpdateL2(patch: { enabled?: boolean; surrounding?: string }): Promise<void> {
-    if (!selection || !context) return
-    setContext({
-      ...context,
-      ...(patch.surrounding !== undefined ? { surrounding: patch.surrounding } : {}),
-      layers: {
-        ...context.layers,
-        ...(patch.enabled !== undefined ? { l2: patch.enabled } : {}),
-      },
-    })
+    if (!selection) return
+    setContext((prev) =>
+      prev
+        ? {
+            ...prev,
+            ...(patch.surrounding !== undefined ? { surrounding: patch.surrounding } : {}),
+            layers: {
+              ...prev.layers,
+              ...(patch.enabled !== undefined ? { l2: patch.enabled } : {}),
+            },
+          }
+        : prev,
+    )
     try {
       await window.glossae.invoke('context:update', {
         selectionId: selection.id,
@@ -256,15 +271,19 @@ export function ToolbarSurface() {
   }
 
   async function handleUpdateL3(patch: { enabled?: boolean; pageUrl?: string }): Promise<void> {
-    if (!selection || !context) return
-    setContext({
-      ...context,
-      ...(patch.pageUrl !== undefined ? { pageUrl: patch.pageUrl } : {}),
-      layers: {
-        ...context.layers,
-        ...(patch.enabled !== undefined ? { l3: patch.enabled } : {}),
-      },
-    })
+    if (!selection) return
+    setContext((prev) =>
+      prev
+        ? {
+            ...prev,
+            ...(patch.pageUrl !== undefined ? { pageUrl: patch.pageUrl } : {}),
+            layers: {
+              ...prev.layers,
+              ...(patch.enabled !== undefined ? { l3: patch.enabled } : {}),
+            },
+          }
+        : prev,
+    )
     try {
       await window.glossae.invoke('context:update', {
         selectionId: selection.id,
@@ -281,20 +300,25 @@ export function ToolbarSurface() {
     enabled?: boolean
     documentText?: string
   }): Promise<void> {
-    if (!selection || !context) return
+    if (!selection) return
+    // 立即函数式更新本地状态，避免受控文本框等待 IPC 往返导致吞字或打断中文 IME 组词
+    setContext((prev) =>
+      prev
+        ? {
+            ...prev,
+            ...(patch.documentText !== undefined ? { documentText: patch.documentText } : {}),
+            layers: {
+              ...prev.layers,
+              ...(patch.enabled !== undefined ? { l4: patch.enabled } : {}),
+            },
+          }
+        : prev,
+    )
     try {
       await window.glossae.invoke('context:update', {
         selectionId: selection.id,
         layer: 'l4',
         ...patch,
-      })
-      setContext({
-        ...context,
-        ...(patch.documentText !== undefined ? { documentText: patch.documentText } : {}),
-        layers: {
-          ...context.layers,
-          ...(patch.enabled !== undefined ? { l4: patch.enabled } : {}),
-        },
       })
     } catch (err) {
       const appErr = err as AppError

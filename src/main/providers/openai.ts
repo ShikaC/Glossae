@@ -140,19 +140,20 @@ export class OpenAiCompatibleProvider implements ProviderPort {
         body.web_search_options = { search_context_size: 'medium' }
       }
 
-      const { response, clearTotalTimeout, controller } = await fetchWithRetryAndTimeout({
-        url,
-        init: {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${apiKey}`,
+      const { response, clearTotalTimeout, controller, isTimedOut } =
+        await fetchWithRetryAndTimeout({
+          url,
+          init: {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify(body),
           },
-          body: JSON.stringify(body),
-        },
-        signal,
-        options: this.httpOptions,
-      })
+          signal,
+          options: this.httpOptions,
+        })
 
       if (!response.ok) {
         const errText = await response.text().catch(() => '')
@@ -250,11 +251,21 @@ export class OpenAiCompatibleProvider implements ProviderPort {
           }
         }
 
+        if (isTimedOut()) {
+          throw new GlossaeError('E_PROVIDER_TIMEOUT', '模型流式生成总耗时超时', {
+            retryable: true,
+          })
+        }
         yield { type: 'done' }
         return
       } catch (err) {
         if (err instanceof FirstTokenTimeoutError) {
           throw new GlossaeError('E_PROVIDER_TIMEOUT', '等待模型首 token 超时')
+        }
+        if (isTimedOut()) {
+          throw new GlossaeError('E_PROVIDER_TIMEOUT', '模型流式生成总耗时超时', {
+            retryable: true,
+          })
         }
         throw err
       } finally {

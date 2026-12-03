@@ -157,14 +157,17 @@ export function ResultSurface() {
   const [expandedCaptureImage, setExpandedCaptureImage] = useState(false)
   const [followUpText, setFollowUpText] = useState('')
   const [followUpWebSearch, setFollowUpWebSearch] = useState(false)
+  const [submittingFollowUp, setSubmittingFollowUp] = useState(false)
   const [activeDraft, setActiveDraft] = useState<DraftEntryView | null>(null)
   const [draftError, setDraftError] = useState<AppError | null>(null)
   const [sinkReport, setSinkReport] = useState<SinkReport | null>(null)
   const [toast, setToast] = useState<string | null>(null)
 
   const currentRequestIdRef = useRef<string | null>(null)
+  const conversationRequestIdsRef = useRef<Set<string>>(new Set())
   const activeDraftIdRef = useRef<string | null>(null)
   const pendingFollowUpTextRef = useRef<string | null>(null)
+  const submittingFollowUpRef = useRef(false)
   const threadEndRef = useRef<HTMLDivElement | null>(null)
   const configRef = useRef<RuntimeConfigView | null>(null)
 
@@ -199,9 +202,12 @@ export function ResultSurface() {
 
     const unsubOpen = window.glossae.on('result:open', (payload) => {
       currentRequestIdRef.current = payload.requestId
+      submittingFollowUpRef.current = false
+      setSubmittingFollowUp(false)
       setOpenPayload(payload)
 
       if (payload.requestKind === 'first') {
+        conversationRequestIdsRef.current = new Set([payload.requestId])
         setBaseRequestId(payload.requestId)
         setExpandedCaptureImage(false)
         setFollowUpText('')
@@ -232,6 +238,7 @@ export function ResultSurface() {
           },
         ])
       } else {
+        conversationRequestIdsRef.current.add(payload.requestId)
         const promptText = pendingFollowUpTextRef.current?.trim() || ''
         pendingFollowUpTextRef.current = null
         setTurns((prev) => {
@@ -337,6 +344,8 @@ export function ResultSurface() {
 
     const unsubDone = window.glossae.on('ai:done', (payload) => {
       if (payload.requestId !== currentRequestIdRef.current) return
+      submittingFollowUpRef.current = false
+      setSubmittingFollowUp(false)
       setTurns((prev) =>
         prev.map((item) =>
           item.requestId === payload.requestId
@@ -345,9 +354,9 @@ export function ResultSurface() {
                 answer: payload.answer,
                 streaming: false,
                 error: null,
-                // 关闭流式输出或被中断时直接完整呈现，流式模式则交由 rAF 平滑推进至全文
+                // 若在首帧 rAF 前已极速完成（revealedChars === 0）或非流式/中断，直接完整展示，绝不卡在空态
                 revealedChars:
-                  !item.hadStreamDeltas || payload.answer.interrupted
+                  !item.hadStreamDeltas || item.revealedChars === 0 || payload.answer.interrupted
                     ? Number.MAX_SAFE_INTEGER
                     : item.revealedChars,
               }
@@ -358,6 +367,8 @@ export function ResultSurface() {
 
     const unsubError = window.glossae.on('ai:error', (payload) => {
       if (payload.requestId !== currentRequestIdRef.current) return
+      submittingFollowUpRef.current = false
+      setSubmittingFollowUp(false)
       setTurns((prev) =>
         prev.map((item) =>
           item.requestId === payload.requestId
@@ -372,7 +383,15 @@ export function ResultSurface() {
     })
 
     const unsubDraftCreated = window.glossae.on('draft:create', (payload) => {
+      // 严格校验草稿归属当前会话请求集合，防止旧会话异步草稿误绑到新会话按钮
+      const allowedIds = conversationRequestIdsRef.current
+      if (payload.requestId && !allowedIds.has(payload.requestId)) {
+        return
+      }
       if ('draft' in payload) {
+        if (payload.draft.sourceRequestId && !allowedIds.has(payload.draft.sourceRequestId)) {
+          return
+        }
         setActiveDraft(payload.draft)
         activeDraftIdRef.current = payload.draft.id
         setDraftError(null)
@@ -415,6 +434,7 @@ export function ResultSurface() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape' && openPayload) {
         void window.glossae.invoke('result:close', { requestId: openPayload.requestId })
       }
@@ -559,13 +579,15 @@ export function ResultSurface() {
   }
 
   async function handleVerifyOnWeb(): Promise<void> {
-    if (!openPayload) return
+    if (!openPayload || submittingFollowUpRef.current) return
     // 首轮已有回答时以追加追问方式发起联网查证，完整保留此前会话记录
     if (canFollowUp && baseRequestId) {
       const displayLabel = isZh ? '联网查证' : 'Verify on Web'
       const instruction = isZh
         ? '请联网搜索并核验上述内容，补充准确背景与参考来源。'
         : 'Please search the web to verify and expand on the above with reference sources.'
+      submittingFollowUpRef.current = true
+      setSubmittingFollowUp(true)
       pendingFollowUpTextRef.current = displayLabel
       try {
         await window.glossae.invoke('result:followUp', {
@@ -575,6 +597,8 @@ export function ResultSurface() {
         })
       } catch (err) {
         pendingFollowUpTextRef.current = null
+        submittingFollowUpRef.current = false
+        setSubmittingFollowUp(false)
         const appErr = err as AppError
         showToast(appErr.message || (isZh ? '联网查证失败' : 'Web verification failed'))
       }
@@ -584,9 +608,11 @@ export function ResultSurface() {
   }
 
   async function handleSendFollowUp(): Promise<void> {
-    if (!baseRequestId) return
+    if (!baseRequestId || submittingFollowUpRef.current) return
     const instruction = followUpText.trim()
     if (!instruction) return
+    submittingFollowUpRef.current = true
+    setSubmittingFollowUp(true)
     pendingFollowUpTextRef.current = instruction
     try {
       await window.glossae.invoke('result:followUp', {
@@ -597,6 +623,8 @@ export function ResultSurface() {
       setFollowUpText('')
     } catch (err) {
       pendingFollowUpTextRef.current = null
+      submittingFollowUpRef.current = false
+      setSubmittingFollowUp(false)
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '追问失败' : 'Follow-up failed'))
     }
@@ -1048,7 +1076,9 @@ export function ResultSurface() {
                         <div className={styles.coreText}>
                           {hasStartedText ? (
                             <>
-                              {formatReadableAnswerText(progressive.coreMeaning) ||
+                              {formatReadableAnswerText(
+                                progressive.coreMeaning || turn.answer?.coreMeaning || '',
+                              ) ||
                                 (turn.answer
                                   ? isZh
                                     ? '（已中断，暂无内容）'
@@ -1289,7 +1319,7 @@ export function ResultSurface() {
             className={styles.followUpInput}
             aria-label={isZh ? '追问输入框' : 'Follow-up input'}
             maxHeight={140}
-            disabled={!canFollowUp}
+            disabled={!canFollowUp || submittingFollowUp}
             placeholder={
               canFollowUp
                 ? isZh
@@ -1302,7 +1332,12 @@ export function ResultSurface() {
             value={followUpText}
             onChange={(e) => setFollowUpText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              if (
+                e.key === 'Enter' &&
+                !e.shiftKey &&
+                !e.nativeEvent.isComposing &&
+                e.nativeEvent.keyCode !== 229
+              ) {
                 e.preventDefault()
                 void handleSendFollowUp()
               }
@@ -1311,7 +1346,7 @@ export function ResultSurface() {
           <button
             type="button"
             className={`${styles.btn} ${styles.btnPrimary}`}
-            disabled={!canFollowUp || !followUpText.trim()}
+            disabled={!canFollowUp || submittingFollowUp || !followUpText.trim()}
             onClick={() => void handleSendFollowUp()}
           >
             {isZh ? '发送' : 'Send'}

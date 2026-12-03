@@ -28,7 +28,7 @@ interface ConversationThreadPaneProps {
     conversationId?: string
     instruction: string
     enableWebSearch: boolean
-  }) => Promise<void>
+  }) => Promise<boolean>
   onCancelStreaming: (requestId: string) => void
   onDeleteConversation: (conversationId: string) => void
   onOpenModelSettings: () => void
@@ -93,15 +93,15 @@ export function ConversationThreadPane({
           : attachedLongText
         : baseText
     if (!combined) return
-    if (!customInstruction) {
-      setDraft('')
-      setAttachedLongText(null)
-    }
-    await onSendMessage({
+    const ok = await onSendMessage({
       ...(conversation ? { conversationId: conversation.id } : {}),
       instruction: combined,
       enableWebSearch: forceWebSearch ?? webSearchOn,
     })
+    if (ok && !customInstruction) {
+      setDraft('')
+      setAttachedLongText(null)
+    }
   }
 
   async function handleOpenSource(url: string): Promise<void> {

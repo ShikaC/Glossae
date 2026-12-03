@@ -109,7 +109,7 @@ export class AnthropicMessagesProvider implements ProviderPort {
       body.tools = [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }]
     }
 
-    const { response, clearTotalTimeout, controller } = await fetchWithRetryAndTimeout({
+    const { response, clearTotalTimeout, controller, isTimedOut } = await fetchWithRetryAndTimeout({
       url,
       init: {
         method: 'POST',
@@ -223,6 +223,11 @@ export class AnthropicMessagesProvider implements ProviderPort {
         }
       }
 
+      if (isTimedOut()) {
+        throw new GlossaeError('E_PROVIDER_TIMEOUT', 'Anthropic 流式生成总耗时超时', {
+          retryable: true,
+        })
+      }
       if (promptTokens > 0 || completionTokens > 0) {
         yield {
           type: 'usage',
@@ -235,6 +240,11 @@ export class AnthropicMessagesProvider implements ProviderPort {
     } catch (err) {
       if (err instanceof FirstTokenTimeoutError) {
         throw new GlossaeError('E_PROVIDER_TIMEOUT', '等待模型首 token 超时')
+      }
+      if (isTimedOut()) {
+        throw new GlossaeError('E_PROVIDER_TIMEOUT', 'Anthropic 流式生成总耗时超时', {
+          retryable: true,
+        })
       }
       throw err
     } finally {

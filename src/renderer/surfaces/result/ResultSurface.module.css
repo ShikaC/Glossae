@@ -135,7 +135,7 @@
   width: fit-content;
   padding: 8px 12px;
   border-radius: 14px 14px 4px 14px;
-  background: var(--accent);
+  background: var(--accent-solid);
   color: #ffffff;
   font-size: 13px;
   line-height: 1.5;
@@ -316,13 +316,13 @@
 }
 
 .btnPrimary {
-  background: var(--accent);
+  background: var(--accent-solid);
   border-color: var(--accent);
   color: #ffffff;
 }
 
 .btnPrimary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: var(--accent-solid-hover);
 }
 
 .btnDanger {
@@ -363,7 +363,7 @@
 .progressFill {
   height: 100%;
   border-radius: 999px;
-  background: var(--accent);
+  background: var(--accent-solid);
   transition: width 220ms ease;
 }
 
@@ -451,7 +451,7 @@
   height: 14px;
   margin-left: 3px;
   vertical-align: -2px;
-  background: var(--accent);
+  background: var(--accent-solid);
   border-radius: 1px;
   animation: blink 900ms steps(1) infinite;
 }

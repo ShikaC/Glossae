@@ -238,7 +238,11 @@ export class RequestPipelineService {
   private readonly readyTimeoutMs: number
   private readonly l2WaitTimeoutMs: number
   private conversation: ActiveConversationState | null = null
-  private activeWorkspaceChat: { requestId: string; abortController: AbortController } | null = null
+  private activeWorkspaceChat: {
+    requestId: string
+    conversationId: string
+    abortController: AbortController
+  } | null = null
 
   constructor(options: RequestPipelineOptions) {
     this.settingsService = options.settingsService
@@ -526,12 +530,29 @@ export class RequestPipelineService {
       throw new GlossaeError('E_REQUEST_NOT_FOUND', '首轮请求记录不存在')
     }
 
-    // 追问只中止当前展示请求，保留首轮快照与历史回答
+    // 追问只中止当前展示请求，保留首轮快照与历史回答；若前一条仍在生成则同步下发 interrupted 完成态，杜绝僵尸气泡
     const prevCurrent = this.conversation.requests.get(this.conversation.currentRequestId)
     if (prevCurrent) {
       this.clearReadyTimer(prevCurrent)
+      const prevRunning =
+        prevCurrent.status === 'binding' ||
+        prevCurrent.status === 'requesting' ||
+        prevCurrent.status === 'streaming'
       prevCurrent.abortController?.abort()
       prevCurrent.abortController = null
+      if (prevRunning) {
+        const partial = extractStreamingCoreMeaning(prevCurrent.rawStreamBuffer) ?? ''
+        const interrupted = buildInterruptedAnswerPlaceholder({
+          actionId: prevCurrent.actionId,
+          title: this.getFallbackTitle(this.conversation.session.contextSnapshot),
+          partialCoreMeaning: partial,
+        })
+        prevCurrent.answer = interrupted
+        prevCurrent.status = 'done'
+        if (prevCurrent.readyReceived) {
+          this.callbacks.sendAiDone({ requestId: prevCurrent.requestId, answer: interrupted })
+        }
+      }
     }
 
     const requestId = randomUUID()
@@ -576,7 +597,8 @@ export class RequestPipelineService {
     this.clearReadyTimer(record)
     record.readyReceived = true
 
-    if (record.pendingReloadReplay) {
+    // 无论来自重载回放，还是在 binding 阶段即已取消/终结，result:ready 抵达后均补发终态，防止界面卡在“生成中…”
+    if (record.pendingReloadReplay || record.status === 'done' || record.status === 'error') {
       record.pendingReloadReplay = false
       if (record.status === 'done' && record.answer) {
         this.callbacks.sendAiDone({ requestId, answer: record.answer })
@@ -708,11 +730,16 @@ export class RequestPipelineService {
 
   /**
    * 关闭结果面板并释放整个对话与语境快照（幂等）。
+   * 未传入 requestId（如系统窗口关闭按钮 / Cmd+W）时无条件释放活跃会话并隐藏面板。
    */
-  closeResult(requestId: string): void {
-    if (!this.conversation) return
-    if (!this.conversation.requests.has(requestId)) return
-    this.disposeActiveConversation()
+  closeResult(requestId?: string): void {
+    if (requestId !== undefined) {
+      if (!this.conversation) return
+      if (!this.conversation.requests.has(requestId)) return
+    }
+    if (this.conversation) {
+      this.disposeActiveConversation()
+    }
     this.callbacks.closeResultPanel()
   }
 
@@ -1515,6 +1542,10 @@ export class RequestPipelineService {
         ? `${finalAnswer.coreMeaning}\n证据：${finalAnswer.evidenceSpan}`
         : finalAnswer.coreMeaning
       conv.historyTurns.push({ role: 'assistant', content: assistantSummary })
+      // 有界裁剪内存对话历史（保留最近 20 轮 / 40 条消息）
+      if (conv.historyTurns.length > 40) {
+        conv.historyTurns = conv.historyTurns.slice(-40)
+      }
 
       this.usageService?.recordSuccess({
         profileId: profile.id,
@@ -1613,11 +1644,8 @@ export class RequestPipelineService {
         }
       }
     } catch (err) {
-      if (
-        abortController.signal.aborted ||
-        isAbortError(err) ||
-        !this.isCurrentRequest(record.requestId)
-      ) {
+      // 仅当本次请求控制器确已主动中止或已切换为其他请求时静默退出；总超时等异常须下发 ai:error
+      if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
         return
       }
       const appError =
@@ -1703,6 +1731,7 @@ export class RequestPipelineService {
             },
             params.signal,
             params.mapUsage,
+            false,
           )
         } catch (err) {
           if (params.signal.aborted || isAbortError(err)) return
@@ -1874,6 +1903,7 @@ export class RequestPipelineService {
       totalTokens: number
       estimated: boolean
     },
+    swallowErrors = true,
   ): Promise<string> {
     let out = ''
     let sawUsage = false
@@ -1895,7 +1925,10 @@ export class RequestPipelineService {
           )
         }
       }
-    } catch {
+    } catch (err) {
+      if (!swallowErrors) {
+        throw err
+      }
       // 模型修复重试异常时退回上一次降级处理，不覆盖主流程错误
     }
     if (usageTarget) {
@@ -1993,14 +2026,11 @@ export class RequestPipelineService {
     }
 
     // 中止上一次未完成的主窗聊天请求
-    if (this.activeWorkspaceChat) {
-      this.activeWorkspaceChat.abortController.abort()
-      this.activeWorkspaceChat = null
-    }
+    this.cancelWorkspaceChat()
 
     const requestId = randomUUID()
     const abortController = new AbortController()
-    this.activeWorkspaceChat = { requestId, abortController }
+    this.activeWorkspaceChat = { requestId, conversationId: record.id, abortController }
 
     void this.executeWorkspaceChatTurn({
       conversationId: record.id,
@@ -2019,6 +2049,24 @@ export class RequestPipelineService {
       this.activeWorkspaceChat.abortController.abort()
       this.activeWorkspaceChat = null
     }
+  }
+
+  /**
+   * 取消指定会话（或全部）的在途主工作台聊天请求，避免删除/清空会话或应用退出后继续写库或推送脏流。
+   */
+  cancelWorkspaceChat(conversationId?: string): void {
+    if (!this.activeWorkspaceChat) return
+    if (conversationId && this.activeWorkspaceChat.conversationId !== conversationId) return
+    this.activeWorkspaceChat.abortController.abort()
+    this.activeWorkspaceChat = null
+  }
+
+  /**
+   * 应用退出前统一中止结果面板会话与主工作台在途请求并清理计时器，防止关闭 SQLite 后出现异步写库竞态。
+   */
+  disposeAll(): void {
+    this.disposeActiveConversation()
+    this.cancelWorkspaceChat()
   }
 
   private async executeWorkspaceChatTurn(params: {
@@ -2263,27 +2311,44 @@ export class RequestPipelineService {
         ...(wantsWebSearch ? { enableWebSearch: true } : {}),
         createdAt: new Date().toISOString(),
       }
-      const updated = this.conversationArchive.upsertTurn({
-        conversationId,
-        origin: params.record.origin,
-        titleHint: answer.title || instruction,
-        sourceApp: params.record.sourceApp,
-        windowTitle: params.record.windowTitle,
-        pageUrl: params.record.pageUrl,
-        selectionText: params.record.selectionText,
-        ocrText: params.record.ocrText,
-        turn,
-      })
+      const stillExists = Boolean(this.conversationArchive.getById(conversationId))
+      const updated = stillExists
+        ? this.conversationArchive.upsertTurn({
+            conversationId,
+            origin: params.record.origin,
+            titleHint: answer.title || instruction,
+            sourceApp: params.record.sourceApp,
+            windowTitle: params.record.windowTitle,
+            pageUrl: params.record.pageUrl,
+            selectionText: params.record.selectionText,
+            ocrText: params.record.ocrText,
+            turn,
+          })
+        : null
 
       if (this.activeWorkspaceChat?.requestId === requestId) {
         this.activeWorkspaceChat = null
       }
+      // 会话已被用户删除时不再推送或复活；关闭自动留档时仍构造内存回执结束流式状态
       if (updated) {
         this.callbacks.sendWorkspaceAiDone?.({
           conversationId,
           requestId,
           turn,
           conversation: updated,
+        })
+      } else if (stillExists) {
+        const fallbackConv: ArchivedConversationRecord = {
+          ...params.record,
+          updatedAt: turn.createdAt,
+          turnCount: params.record.turns.length + 1,
+          turns: [...params.record.turns, turn],
+        }
+        this.callbacks.sendWorkspaceAiDone?.({
+          conversationId,
+          requestId,
+          turn,
+          conversation: fallbackConv,
         })
       }
     } catch (err) {

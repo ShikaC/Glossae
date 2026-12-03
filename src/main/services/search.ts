@@ -126,10 +126,11 @@ export class SearchService {
 
     const targetUrl = resolveSearchUrl(picked.engine.template, query)
     const currentSelection = this.selectionService.getCurrent()
-    const anchorBounds =
-      params.selectionId && currentSelection?.selection.id === params.selectionId
+    const anchorBounds = params.selectionId
+      ? currentSelection?.selection.id === params.selectionId
         ? currentSelection.selection.bounds
-        : currentSelection?.selection.bounds
+        : undefined
+      : currentSelection?.selection.bounds
 
     if (params.selectionId) {
       this.selectionService.dismiss(params.selectionId)

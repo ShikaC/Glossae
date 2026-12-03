@@ -31,6 +31,7 @@ interface MenuCoords {
   top?: number
   bottom?: number
   minWidth: number
+  maxWidth: number
   maxHeight: number
 }
 
@@ -64,8 +65,9 @@ export function DropdownSelect({
     const spaceBelow = viewportH - rect.bottom - gap - 8
     const spaceAbove = rect.top - gap - 8
     const minWidth = Math.max(Math.round(rect.width), 132)
-    const maxMenuWidth = Math.min(Math.max(minWidth, 240), viewportW - 16)
-    const left = Math.max(8, Math.min(rect.left, viewportW - maxMenuWidth - 8))
+    const maxWidth = Math.max(minWidth, viewportW - 16)
+    const desiredWidth = Math.min(Math.max(minWidth, 240), maxWidth)
+    const left = Math.max(8, Math.min(rect.left, viewportW - desiredWidth - 8))
 
     const openUpward = spaceBelow < 150 && spaceAbove > spaceBelow
     if (openUpward) {
@@ -73,6 +75,7 @@ export function DropdownSelect({
         left,
         bottom: Math.round(viewportH - rect.top + gap),
         minWidth,
+        maxWidth: Math.max(minWidth, viewportW - left - 8),
         maxHeight: Math.max(120, Math.min(280, Math.floor(spaceAbove))),
       }
     }
@@ -80,6 +83,7 @@ export function DropdownSelect({
       left,
       top: Math.round(rect.bottom + gap),
       minWidth,
+      maxWidth: Math.max(minWidth, viewportW - left - 8),
       maxHeight: Math.max(120, Math.min(280, Math.floor(spaceBelow))),
     }
   }, [])
@@ -96,10 +100,15 @@ export function DropdownSelect({
     }
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
         e.preventDefault()
+        e.stopPropagation()
+        e.stopImmediatePropagation()
         setOpen(false)
         triggerRef.current?.focus()
+      } else if (e.key === 'Tab') {
+        setOpen(false)
       }
     }
 
@@ -107,21 +116,40 @@ export function DropdownSelect({
       if (e.type === 'scroll' && menuRef.current && e.target instanceof Node) {
         if (menuRef.current.contains(e.target)) return
       }
+      const trigger = triggerRef.current
+      if (trigger) {
+        const r = trigger.getBoundingClientRect()
+        if (
+          r.bottom < 0 ||
+          r.top > window.innerHeight ||
+          r.right < 0 ||
+          r.left > window.innerWidth
+        ) {
+          setOpen(false)
+          return
+        }
+      }
       const next = computeCoords()
       if (next) setCoords(next)
     }
 
     window.addEventListener('mousedown', handlePointerDown, true)
-    window.addEventListener('keydown', handleKeyDown)
+    window.addEventListener('keydown', handleKeyDown, true)
     window.addEventListener('resize', handleReposition)
     window.addEventListener('scroll', handleReposition, true)
     return () => {
       window.removeEventListener('mousedown', handlePointerDown, true)
-      window.removeEventListener('keydown', handleKeyDown)
+      window.removeEventListener('keydown', handleKeyDown, true)
       window.removeEventListener('resize', handleReposition)
       window.removeEventListener('scroll', handleReposition, true)
     }
   }, [open, computeCoords])
+
+  useEffect(() => {
+    if (!open || highlightIndex < 0 || !menuRef.current) return
+    const items = menuRef.current.querySelectorAll<HTMLButtonElement>('[role="option"]')
+    items[highlightIndex]?.scrollIntoView({ block: 'nearest' })
+  }, [open, highlightIndex])
 
   function openMenu(): void {
     if (disabled) return
@@ -222,6 +250,7 @@ export function DropdownSelect({
               ...(coords.top !== undefined ? { top: coords.top } : {}),
               ...(coords.bottom !== undefined ? { bottom: coords.bottom } : {}),
               minWidth: coords.minWidth,
+              maxWidth: coords.maxWidth,
               maxHeight: coords.maxHeight,
             }}
           >
@@ -233,6 +262,7 @@ export function DropdownSelect({
                   key={`${opt.value}-${idx}`}
                   type="button"
                   role="option"
+                  tabIndex={-1}
                   aria-selected={isSelected}
                   data-value={opt.value}
                   disabled={opt.disabled}

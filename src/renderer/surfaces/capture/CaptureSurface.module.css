@@ -318,7 +318,7 @@
 
 .cardBtnPrimary {
   border-color: var(--accent);
-  background: var(--accent);
+  background: var(--accent-solid);
   color: #ffffff;
 }
 

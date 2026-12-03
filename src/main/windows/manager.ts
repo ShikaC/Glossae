@@ -169,6 +169,7 @@ export class WindowManager {
   private dockHideTimer: ReturnType<typeof setTimeout> | null = null
   private readonly searchBoundsByDisplay = new Map<number, Rect>()
   private onResultPanelReloaded?: () => void
+  private onResultWindowClosedByUser?: () => void
   private onToolbarReloaded?: () => void
   private onSearchWindowLoaded?: () => void
   private onSearchWindowResize?: () => void
@@ -219,6 +220,7 @@ export class WindowManager {
 
   setReloadCallbacks(callbacks: {
     onResultPanelReloaded?: () => void
+    onResultWindowClosedByUser?: () => void
     onToolbarReloaded?: () => void
     onSearchWindowLoaded?: () => void
     onSearchWindowResize?: () => void
@@ -227,6 +229,7 @@ export class WindowManager {
     onCaptureOverlayDestroyed?: (senderId: number) => void
   }): void {
     this.onResultPanelReloaded = callbacks.onResultPanelReloaded
+    this.onResultWindowClosedByUser = callbacks.onResultWindowClosedByUser
     this.onToolbarReloaded = callbacks.onToolbarReloaded
     this.onSearchWindowLoaded = callbacks.onSearchWindowLoaded
     this.onSearchWindowResize = callbacks.onSearchWindowResize
@@ -628,6 +631,8 @@ export class WindowManager {
   hideResultPanel(): void {
     const entry = this.singleWindows.get('result')
     if (!entry || entry.window.isDestroyed()) return
+    // 清空尚未送达的 result:open，防止窗口首次加载完成时重放已关闭会话的旧载荷
+    entry.pendingSends = entry.pendingSends.filter((msg) => msg.channel !== 'result:open')
     entry.window.hide()
   }
 
@@ -1043,6 +1048,10 @@ export class WindowManager {
       return { action: 'deny' }
     })
 
+    win.webContents.on('did-start-loading', () => {
+      overlay.loaded = false
+    })
+
     win.webContents.on('did-finish-load', () => {
       overlay.loaded = true
       const queue = overlay.pendingSends.splice(0, overlay.pendingSends.length)
@@ -1185,6 +1194,10 @@ export class WindowManager {
       return { action: 'deny' }
     })
 
+    win.webContents.on('did-start-loading', () => {
+      entry.loaded = false
+    })
+
     win.webContents.on('did-finish-load', () => {
       entry.loaded = true
       entry.loadCount += 1
@@ -1228,6 +1241,12 @@ export class WindowManager {
         event.preventDefault()
         if (surface === 'search') {
           this.onSearchWindowClosedByUser?.()
+        } else if (surface === 'result') {
+          if (this.onResultWindowClosedByUser) {
+            this.onResultWindowClosedByUser()
+          } else {
+            this.hideResultPanel()
+          }
         } else {
           win.hide()
         }

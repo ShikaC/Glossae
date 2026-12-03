@@ -29,9 +29,25 @@ export const AutoGrowTextarea = forwardRef<HTMLTextAreaElement, AutoGrowTextarea
 
     useImperativeHandle(forwardedRef, () => innerRef.current as HTMLTextAreaElement)
 
+    const lastWidthRef = useRef<number>(0)
+
     const syncHeight = useCallback(() => {
       const el = innerRef.current
       if (!el) return
+      // 记录最近可滚动父容器的 scrollTop，避免置 0px 测量引发页面跳动
+      let scrollParent: HTMLElement | null = el.parentElement
+      while (scrollParent) {
+        const overflowY = window.getComputedStyle(scrollParent).overflowY
+        if (
+          (overflowY === 'auto' || overflowY === 'scroll') &&
+          scrollParent.scrollHeight > scrollParent.clientHeight
+        ) {
+          break
+        }
+        scrollParent = scrollParent.parentElement
+      }
+      const savedScrollTop = scrollParent?.scrollTop ?? 0
+
       // 先重置为 0px 以准确测量收缩后的真实 scrollHeight
       el.style.height = '0px'
       const computed = window.getComputedStyle(el)
@@ -46,6 +62,9 @@ export const AutoGrowTextarea = forwardRef<HTMLTextAreaElement, AutoGrowTextarea
         el.style.height = `${Math.max(1, Math.ceil(contentHeight))}px`
         el.style.overflowY = 'hidden'
       }
+      if (scrollParent && scrollParent.scrollTop !== savedScrollTop) {
+        scrollParent.scrollTop = savedScrollTop
+      }
     }, [maxHeight])
 
     useLayoutEffect(() => {
@@ -55,8 +74,14 @@ export const AutoGrowTextarea = forwardRef<HTMLTextAreaElement, AutoGrowTextarea
     useEffect(() => {
       const el = innerRef.current
       if (!el || typeof ResizeObserver === 'undefined') return
-      const observer = new ResizeObserver(() => {
-        syncHeight()
+      lastWidthRef.current = el.getBoundingClientRect().width
+      const observer = new ResizeObserver((entries) => {
+        const width = entries[0]?.contentRect.width ?? el.getBoundingClientRect().width
+        // 仅在容器宽度真正变化时重算高度，避免自身改写 height 触发自激循环
+        if (Math.abs(width - lastWidthRef.current) > 0.5) {
+          lastWidthRef.current = width
+          syncHeight()
+        }
       })
       observer.observe(el)
       return () => observer.disconnect()
@@ -67,10 +92,7 @@ export const AutoGrowTextarea = forwardRef<HTMLTextAreaElement, AutoGrowTextarea
         ref={innerRef}
         rows={rows}
         value={value}
-        onChange={(e) => {
-          onChange?.(e)
-          syncHeight()
-        }}
+        onChange={onChange}
         style={{
           resize: 'none',
           overflowWrap: 'anywhere',

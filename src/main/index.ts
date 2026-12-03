@@ -51,6 +51,7 @@ let hotkeyAdapter: ElectronHotkeyAdapter | null = null
 let searchViewController: SearchViewController | null = null
 let captureServiceRef: CaptureService | null = null
 let knowledgeServiceRef: KnowledgeService | null = null
+let requestPipelineRef: RequestPipelineService | null = null
 let toolbarAppWatchTimer: ReturnType<typeof setInterval> | null = null
 let prewarmTimer: ReturnType<typeof setTimeout> | null = null
 let pendingSecondInstanceOpen = false
@@ -84,6 +85,8 @@ if (!hasSingleInstanceLock) {
       clearInterval(toolbarAppWatchTimer)
       toolbarAppWatchTimer = null
     }
+    // 先中止全部在途模型请求与计时器，再关闭 SQLite，避免退出期间异步写库竞态
+    requestPipelineRef?.disposeAll()
     const activeCaptureId = captureServiceRef?.getActiveSession()?.sessionId
     if (activeCaptureId) {
       captureServiceRef?.releaseSession(activeCaptureId)
@@ -440,7 +443,6 @@ function bootstrapMainProcess(): void {
   const platformHelpers = createElectronIpcPlatformHelpers(windowManager)
 
   let searchServiceRef: SearchService | null = null
-  let requestPipelineRef: RequestPipelineService | null = null
   searchViewController = new SearchViewController({
     onStatePatch: (patch) => {
       searchServiceRef?.syncFromView(patch)
@@ -642,6 +644,9 @@ function bootstrapMainProcess(): void {
   windowManager.setReloadCallbacks({
     onResultPanelReloaded: () => {
       requestPipeline.handleResultPanelReloaded()
+    },
+    onResultWindowClosedByUser: () => {
+      requestPipeline.closeResult()
     },
     onToolbarReloaded: () => {
       const current = selectionService.getCurrent()

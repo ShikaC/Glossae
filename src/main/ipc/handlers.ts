@@ -448,11 +448,13 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
   })
 
   router.register('conversations:delete', ({ conversationId }) => {
+    deps.requestPipeline?.cancelWorkspaceChat(conversationId)
     deps.conversationArchive?.deleteConversation(conversationId)
     return null
   })
 
   router.register('conversations:clear', () => {
+    deps.requestPipeline?.cancelWorkspaceChat()
     deps.conversationArchive?.clearAll()
     return null
   })

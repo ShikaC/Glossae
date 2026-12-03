@@ -108,6 +108,7 @@ export class CaptureService {
   private readonly logger?: StructuredLogger
   private readonly captureSettleMs: number
   private active: ActiveCaptureRecord | null = null
+  private startSeq = 0
 
   constructor(options: CaptureServiceOptions) {
     this.settingsService = options.settingsService
@@ -143,6 +144,8 @@ export class CaptureService {
       throw new GlossaeError('E_PERMISSION_SCREEN', '需要屏幕录制权限才能截图，请在系统设置中授权')
     }
 
+    const seq = ++this.startSeq
+
     // 开启新截图会话前先关闭旧覆盖层并清理旧会话
     if (this.active && !this.active.enteredResultPanel) {
       this.windowBridge.closeOverlays()
@@ -150,6 +153,13 @@ export class CaptureService {
     }
 
     const activeWindow = await this.windowPort.getActiveWindow().catch(() => null)
+    // 若在异步查询前台窗口期间又触发了更新的截图或取消操作，放弃本次过期启动
+    if (seq !== this.startSeq) {
+      if (this.active) {
+        return { ...this.active.session }
+      }
+      throw new GlossaeError('E_CAPTURE_FAILED', '截图会话已被取消', { retryable: true })
+    }
     const displays = this.capturePort.getDisplays()
     if (displays.length === 0) {
       throw new GlossaeError('E_CAPTURE_FAILED', '未检测到可用显示器', { retryable: true })
@@ -486,15 +496,19 @@ export class CaptureService {
         const autoOcr = (
           await this.ocrPort.recognize(rec.latestPngDataUrl, settings.context.ocrLanguages)
         ).trim()
+        if (this.active !== rec) return
         if (autoOcr) {
           resolvedOcr = autoOcr
           rec.ocrText = autoOcr
         }
       } catch {
         // AC-41：视觉通道辅助 OCR 失败不阻断图片请求
+        if (this.active !== rec) return
         resolvedOcr = null
       }
     }
+
+    if (this.active !== rec) return
 
     const frozenContext: ContextSnapshot = {
       ...rec.contextDraft,

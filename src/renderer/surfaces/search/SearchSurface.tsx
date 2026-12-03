@@ -66,11 +66,14 @@ export function SearchSurface() {
       if (urlChanged || queryChanged) {
         setExtractedForUrl(null)
         setExtractedPreview(null)
+        setExtracting(false)
       }
       lastStateUrlRef.current = next.url
       lastStateQueryRef.current = next.query
       setState(next)
-      setQueryInput(next.query)
+      if (queryChanged) {
+        setQueryInput(next.query)
+      }
     })
 
     const unsubExtracted = window.glossae.on('search:extracted', (payload) => {
@@ -107,8 +110,13 @@ export function SearchSurface() {
   // 键盘快捷键（PROJECT-SPEC.md 7.3）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
         e.preventDefault()
+        if (extractedPreview) {
+          setExtractedPreview(null)
+          return
+        }
         void window.glossae.invoke('search:close')
         return
       }
@@ -129,7 +137,7 @@ export function SearchSurface() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [extractedPreview])
 
   const enabledEngines = useMemo(
     () =>
