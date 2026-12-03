@@ -528,6 +528,31 @@ export function ResultSurface() {
     }
   }
 
+  async function handleVerifyOnWeb(): Promise<void> {
+    if (!openPayload) return
+    // 首轮已有回答时以追加追问方式发起联网查证，完整保留此前会话记录
+    if (canFollowUp && baseRequestId) {
+      const displayLabel = isZh ? '联网查证' : 'Verify on Web'
+      const instruction = isZh
+        ? '请联网搜索并核验上述内容，补充准确背景与参考来源。'
+        : 'Please search the web to verify and expand on the above with reference sources.'
+      pendingFollowUpTextRef.current = displayLabel
+      try {
+        await window.glossae.invoke('result:followUp', {
+          baseRequestId,
+          instruction,
+          enableWebSearch: true,
+        })
+      } catch (err) {
+        pendingFollowUpTextRef.current = null
+        const appErr = err as AppError
+        showToast(appErr.message || (isZh ? '联网查证失败' : 'Web verification failed'))
+      }
+      return
+    }
+    await handleRetry({ enableWebSearch: true })
+  }
+
   async function handleSendFollowUp(): Promise<void> {
     if (!baseRequestId) return
     const instruction = followUpText.trim()
@@ -618,6 +643,20 @@ export function ResultSurface() {
             )}
           </div>
           <div className={styles.headerRight}>
+            <button
+              type="button"
+              className={styles.pinBtn}
+              aria-label={isZh ? '在主窗打开会话' : 'Open in Main Workspace'}
+              title={isZh ? '在主窗口会话工作台中打开并留档查看' : 'Open in Main Workspace'}
+              onClick={() =>
+                void window.glossae.invoke('workspace:open', {
+                  view: 'conversations',
+                  ...(baseRequestId ? { conversationId: baseRequestId } : {}),
+                })
+              }
+            >
+              {isZh ? '在主窗打开' : 'Workspace'}
+            </button>
             <button
               type="button"
               className={`${styles.pinBtn} ${pinned ? styles.pinBtnActive : ''}`}
@@ -1168,7 +1207,7 @@ export function ResultSurface() {
                   <button
                     type="button"
                     className={styles.btn}
-                    onClick={() => void handleRetry({ enableWebSearch: true })}
+                    onClick={() => void handleVerifyOnWeb()}
                   >
                     {isZh ? '联网查证' : 'Verify on Web'}
                   </button>

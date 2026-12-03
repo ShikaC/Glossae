@@ -131,7 +131,8 @@
 }
 
 .userBubble {
-  max-width: 82%;
+  max-width: 100%;
+  width: fit-content;
   padding: 8px 12px;
   border-radius: 14px 14px 4px 14px;
   background: var(--accent);

@@ -92,14 +92,17 @@ export function extractSearchQueryFromContext(params: {
   const cleanInstruction = (params.instruction ?? '').replace(/\s+/g, ' ').trim()
   const cleanTitle = (params.windowTitle ?? '').replace(/\s+/g, ' ').trim()
 
+  const GENERIC_WEB_VERIFY_RE =
+    /^(?:请)?(?:帮我)?(?:联网(?:搜索|查证|核验|查询)|搜一下|查一下|verify\s+on\s+web|web\s+search|search\s+the\s+web)[。！!？?]*$|^请联网搜索并核验上述内容|^please search the web to verify/i
+
   const parts: string[] = []
   if (cleanSelection) {
     parts.push(sliceChars(cleanSelection, 90))
   } else if (cleanTitle) {
     parts.push(sliceChars(cleanTitle, 60))
   }
-  if (cleanInstruction) {
-    // 若提问只是泛指“这是什么网站”，搭配选区/域名更有检索价值；若提问有具体实体也一并带上
+  if (cleanInstruction && !(parts.length > 0 && GENERIC_WEB_VERIFY_RE.test(cleanInstruction))) {
+    // 若提问包含具体实体或问题则一并带上；纯“联网查证/联网搜索”指令不稀释原选区检索词
     const compactQ = sliceChars(cleanInstruction, 50)
     if (!parts.some((p) => p.includes(compactQ))) {
       parts.push(compactQ)
