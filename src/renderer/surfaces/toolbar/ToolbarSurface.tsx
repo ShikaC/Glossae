@@ -8,6 +8,7 @@ import type {
   SelectionSnapshot,
 } from '@contracts/types'
 import { getMessages } from '@renderer/i18n/index'
+import { useDocumentTheme } from '@renderer/theme'
 import styles from './ToolbarSurface.module.css'
 
 type SearchMenuMode = 'first-time' | 'switch' | null
@@ -100,17 +101,11 @@ export function ToolbarSurface() {
   const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
   const isZh = locale === 'zh-CN'
 
+  useDocumentTheme(config?.theme)
+
   useEffect(() => {
     document.documentElement.lang = locale
-    if (config) {
-      const prefersDark =
-        typeof window !== 'undefined' &&
-        window.matchMedia &&
-        window.matchMedia('(prefers-color-scheme: dark)').matches
-      document.documentElement.dataset.theme =
-        config.theme === 'system' ? (prefersDark ? 'dark' : 'light') : config.theme
-    }
-  }, [locale, config])
+  }, [locale])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

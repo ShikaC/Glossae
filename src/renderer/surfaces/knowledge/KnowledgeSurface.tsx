@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { KnowledgeOpenState, RuntimeConfigView } from '@contracts/types'
 import { getMessages } from '@renderer/i18n/index'
+import { useDocumentTheme } from '@renderer/theme'
 import { KnowledgeBrowser } from './KnowledgeBrowser'
 
 /**
@@ -38,17 +39,11 @@ export function KnowledgeSurface() {
     }
   }, [])
 
+  useDocumentTheme(config?.theme)
+
   useEffect(() => {
     document.documentElement.lang = locale
-    if (config) {
-      const prefersDark =
-        typeof window !== 'undefined' &&
-        window.matchMedia &&
-        window.matchMedia('(prefers-color-scheme: dark)').matches
-      document.documentElement.dataset.theme =
-        config.theme === 'system' ? (prefersDark ? 'dark' : 'light') : config.theme
-    }
-  }, [locale, config])
+  }, [locale])
 
   return (
     <div style={{ height: '100vh' }}>

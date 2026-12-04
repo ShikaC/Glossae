@@ -28,6 +28,7 @@ export interface Messages {
     context: string
     search: string
     knowledge: string
+    conversations: string
     shortcuts: string
     about: string
   }
@@ -52,6 +53,7 @@ export interface Messages {
     themeDark: string
     translationTarget: string
     launchAtLogin: string
+    silentLaunch: string
     singleInstance: string
     singleInstanceAlwaysOn: string
     excludedApps: string
@@ -161,6 +163,7 @@ const ZH_CN: Messages = {
     context: '语境',
     search: '搜索',
     knowledge: '知识库',
+    conversations: '会话管理',
     shortcuts: '快捷键',
     about: '关于',
   },
@@ -186,6 +189,7 @@ const ZH_CN: Messages = {
     themeDark: '深色',
     translationTarget: '翻译目标语言',
     launchAtLogin: '开机自启',
+    silentLaunch: '静默启动',
     singleInstance: '单实例保护',
     singleInstanceAlwaysOn: '始终开启（只读）',
     excludedApps: '排除应用列表',
@@ -295,6 +299,7 @@ const EN_US: Messages = {
     context: 'Context',
     search: 'Search',
     knowledge: 'Knowledge',
+    conversations: 'Conversations',
     shortcuts: 'Shortcuts',
     about: 'About',
   },
@@ -321,6 +326,7 @@ const EN_US: Messages = {
     themeDark: 'Dark',
     translationTarget: 'Translation Target Language',
     launchAtLogin: 'Launch at Login',
+    silentLaunch: 'Silent Launch',
     singleInstance: 'Single Instance',
     singleInstanceAlwaysOn: 'Always Enabled (Read-only)',
     excludedApps: 'Excluded Applications',

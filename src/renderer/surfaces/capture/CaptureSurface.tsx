@@ -10,6 +10,7 @@ import type {
 } from '@contracts/types'
 import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
 import { getMessages } from '@renderer/i18n/index'
+import { useDocumentTheme } from '@renderer/theme'
 import styles from './CaptureSurface.module.css'
 
 /**
@@ -195,17 +196,11 @@ export function CaptureSurface() {
     }
   }, [])
 
+  useDocumentTheme(config?.theme)
+
   useEffect(() => {
     document.documentElement.lang = locale
-    if (config) {
-      const prefersDark =
-        typeof window !== 'undefined' &&
-        window.matchMedia &&
-        window.matchMedia('(prefers-color-scheme: dark)').matches
-      document.documentElement.dataset.theme =
-        config.theme === 'system' ? (prefersDark ? 'dark' : 'light') : config.theme
-    }
-  }, [locale, config])
+  }, [locale])
 
   const submitFullscreen = useCallback(
     async (targetDisplay?: DisplayGeometry) => {
@@ -664,7 +659,8 @@ export function CaptureSurface() {
             </button>
             <button
               type="button"
-              className={`${styles.barBtn} ${webSearchOn ? styles.barBtnWebActive : styles.barBtnWebOff}`}
+              className={`${styles.barBtn} ${styles.barIconBtn} ${webSearchOn ? styles.barIconBtnWebActive : ''}`}
+              aria-label={isZh ? '联网' : 'Web'}
               aria-pressed={webSearchOn}
               disabled={busyAction !== null}
               title={
@@ -678,7 +674,21 @@ export function CaptureSurface() {
               }
               onClick={() => setWebSearchOn((prev) => !prev)}
             >
-              {isZh ? '联网' : 'Web'}
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="9.5" />
+                <path d="M2.5 12h19" />
+                <path d="M12 2.5a14.5 14.5 0 0 1 0 19 14.5 14.5 0 0 1 0-19Z" />
+              </svg>
             </button>
             <span className={styles.divider} />
             <button

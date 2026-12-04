@@ -102,29 +102,29 @@
   color: var(--accent);
 }
 
-.barBtnWebOff {
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
+.barIconBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--text-muted);
 }
 
-.barBtnWebOff:hover:not(:disabled) {
+.barIconBtn:hover:not(:disabled) {
   background: var(--bg-hover);
-  border-color: var(--border-strong);
-  color: var(--text-secondary);
+  color: var(--text-primary);
 }
 
-.barBtnWebActive {
-  background: var(--accent-soft);
-  border: 1px solid var(--accent);
-  box-shadow: inset 0 0 0 0.5px var(--accent);
+.barIconBtnWebActive {
   color: var(--accent);
 }
 
-.barBtnWebActive:hover:not(:disabled) {
+.barIconBtnWebActive:hover:not(:disabled) {
   background: var(--accent-soft);
-  border-color: var(--accent-hover);
-  box-shadow: inset 0 0 0 0.5px var(--accent-hover);
   color: var(--accent-hover);
 }
 
