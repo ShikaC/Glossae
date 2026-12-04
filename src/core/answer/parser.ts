@@ -8,6 +8,14 @@ import type { AnswerPayload, Confidence } from './index'
 
 const VALID_KINDS = new Set<AnswerKind>(['term', 'phrase', 'sentence', 'passage', 'document'])
 const VALID_CONFIDENCES = new Set<Confidence>(['high', 'medium', 'low'])
+const NULL_LIKE_TAG_RE = /^(null|none|n\/a|nil|undefined|无|暂无)$/i
+
+function normalizeOptionalMetadataTag(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || NULL_LIKE_TAG_RE.test(trimmed)) return null
+  return trimmed
+}
 
 export type ParseAnswerResult =
   | { ok: true; answer: AnswerPayload; repairedLocally: boolean }
@@ -52,7 +60,8 @@ function normalizeParsedObject(
 
   const evidenceSpan = typeof obj.evidenceSpan === 'string' ? obj.evidenceSpan.trim() : ''
 
-  const domain = typeof obj.domain === 'string' && obj.domain.trim() ? obj.domain.trim() : null
+  const domain = normalizeOptionalMetadataTag(obj.domain)
+  const site = normalizeOptionalMetadataTag(obj.site)
 
   return {
     title,
@@ -63,6 +72,7 @@ function normalizeParsedObject(
     confidence,
     alternatives,
     domain,
+    ...(site !== null ? { site } : {}),
   }
 }
 

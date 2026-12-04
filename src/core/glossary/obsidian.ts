@@ -310,7 +310,8 @@ export function renderNewObsidianNote(entry: GlossaryEntry): string {
   const fm = buildManagedFrontmatter(entry)
   const fmYaml = stringifySimpleYamlMap(fm)
   const managedBlock = renderManagedBlockContent(entry)
-  return `---\n${fmYaml}\n---\n\n# ${entry.term}\n\n${managedBlock}\n`
+  const safeHeading = entry.term.replace(/[\r\n]+/g, ' ').trim()
+  return `---\n${fmYaml}\n---\n\n# ${safeHeading}\n\n${managedBlock}\n`
 }
 
 /**

@@ -49,6 +49,8 @@ export interface GlossaryEntry {
   model: string
   confidence: Confidence
   alternatives: string[]
+  /** 标记是否由“高置信度自动写入术语库”直接收录，便于用户事后区分复核 */
+  autoApproved?: boolean
   createdAt: string
   updatedAt: string
   occurrences: Occurrence[]
@@ -168,8 +170,27 @@ export function extractSiteTagFromUrl(rawUrl: string | null | undefined): string
   }
 }
 
+const KNOWN_SITE_ALIASES: Readonly<Record<string, string>> = {
+  'linux do': 'linux.do',
+  linuxdo: 'linux.do',
+  'linux.do': 'linux.do',
+  github: 'github.com',
+  'github.com': 'github.com',
+  zhihu: 'zhihu.com',
+  知乎: 'zhihu.com',
+  'zhihu.com': 'zhihu.com',
+  arxiv: 'arxiv.org',
+  'arxiv.org': 'arxiv.org',
+  wikipedia: 'wikipedia.org',
+  维基百科: 'wikipedia.org',
+  'wikipedia.org': 'wikipedia.org',
+  v2ex: 'v2ex.com',
+  'v2ex.com': 'v2ex.com',
+}
+
 /**
- * 将站点标签字符串拆分为独立标签列表（不按 `/` 切分，保留域名路径且不剔除 general）。
+ * 将站点标签字符串拆分为独立标签列表（不按 `/` 切分，保留域名路径且不剔除 general），
+ * 并把常见社区/站点别名（如 "LINUX DO"、"GitHub"、"知乎"）规范化为统一的小写域名。
  */
 export function parseSiteTags(raw: string | null | undefined): string[] {
   if (!raw) return []
@@ -178,13 +199,17 @@ export function parseSiteTags(raw: string | null | undefined): string[] {
   for (const part of raw.split(/[,，、|;；]+/)) {
     const cleaned = part.trim()
     if (!cleaned) continue
-    const extracted = /^https?:\/\//i.test(cleaned)
-      ? (extractSiteTagFromUrl(cleaned) ?? cleaned)
-      : cleaned
-    const key = extracted.toLowerCase()
+    let extracted = cleaned
+    if (/^https?:\/\//i.test(cleaned)) {
+      extracted = extractSiteTagFromUrl(cleaned) ?? cleaned
+    } else if (/^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(cleaned)) {
+      extracted = cleaned.replace(/^www\./i, '').toLowerCase()
+    }
+    const canonical = KNOWN_SITE_ALIASES[extracted.toLowerCase()] ?? extracted
+    const key = canonical.toLowerCase()
     if (!seen.has(key)) {
       seen.add(key)
-      out.push(extracted)
+      out.push(canonical)
     }
   }
   return out

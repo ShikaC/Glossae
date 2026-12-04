@@ -50,6 +50,7 @@ export const settingsSectionSchema = z.enum([
   'context',
   'search',
   'knowledge',
+  'conversations',
   'shortcuts',
   'about',
 ])
@@ -196,6 +197,16 @@ export const obsidianSettingsSchema = z.object({
 
 export const knowledgeSettingsSchema = z.object({
   draftRetentionDays: z.number().int().min(1).max(365),
+  autoApproveHighConfidence: z.boolean().default(false),
+  obsidian: obsidianSettingsSchema,
+  sqlite: z.object({
+    enabled: z.boolean(),
+  }),
+})
+
+export const knowledgeSettingsInputSchema = z.object({
+  draftRetentionDays: z.number().int().min(1).max(365),
+  autoApproveHighConfidence: z.boolean().optional(),
   obsidian: obsidianSettingsSchema,
   sqlite: z.object({
     enabled: z.boolean(),
@@ -318,9 +329,11 @@ export const appSettingsSchema: z.ZodType<AppSettings> = z.object({
   translationTargetLanguage: z.string().trim().min(1),
   theme: themeSchema,
   launchAtLogin: z.boolean(),
+  silentLaunch: z.boolean().default(false),
   onboardingCompleted: z.boolean(),
   selectionTriggerMode: selectionTriggerModeSchema,
   streamOutput: z.boolean(),
+  deepThinking: z.boolean().default(false),
   profiles: z.array(modelProfileSchema),
   activeProfileId: z.string().trim().min(1).nullable(),
   context: contextSettingsSchema,
@@ -337,9 +350,11 @@ export const persistedSettingsSchema: z.ZodType<PersistedSettings> = z.object({
   translationTargetLanguage: z.string().trim().min(1),
   theme: themeSchema,
   launchAtLogin: z.boolean(),
+  silentLaunch: z.boolean().default(false),
   onboardingCompleted: z.boolean(),
   selectionTriggerMode: selectionTriggerModeSchema,
   streamOutput: z.boolean(),
+  deepThinking: z.boolean().default(false),
   profiles: z.array(modelProfileSchema),
   activeProfileId: z.string().trim().min(1).nullable(),
   context: contextSettingsSchema,
@@ -357,9 +372,11 @@ export const appSettingsViewSchema: z.ZodType<AppSettingsView> = z.object({
   translationTargetLanguage: z.string().trim().min(1),
   theme: themeSchema,
   launchAtLogin: z.boolean(),
+  silentLaunch: z.boolean().default(false),
   onboardingCompleted: z.boolean(),
   selectionTriggerMode: selectionTriggerModeSchema,
   streamOutput: z.boolean(),
+  deepThinking: z.boolean().default(false),
   profiles: z.array(modelProfileViewSchema),
   activeProfileId: z.string().trim().min(1).nullable(),
   context: contextSettingsSchema,
@@ -403,13 +420,15 @@ export const settingsPatchSchema: z.ZodType<SettingsPatch> = z
     translationTargetLanguage: z.string().trim().min(1).optional(),
     theme: themeSchema.optional(),
     launchAtLogin: z.boolean().optional(),
+    silentLaunch: z.boolean().optional(),
     onboardingCompleted: z.boolean().optional(),
     selectionTriggerMode: selectionTriggerModeSchema.optional(),
     streamOutput: z.boolean().optional(),
+    deepThinking: z.boolean().optional(),
     profiles: z.array(modelProfileInputSchema).optional(),
     activeProfileId: z.string().trim().min(1).nullable().optional(),
     context: contextSettingsSchema.optional(),
-    knowledge: knowledgeSettingsSchema.optional(),
+    knowledge: knowledgeSettingsInputSchema.optional(),
     archive: archiveSettingsSchema.optional(),
     shortcuts: shortcutSettingsSchema.optional(),
     search: searchSettingsInputSchema.optional(),
@@ -429,9 +448,11 @@ export function createDefaultPersistedSettings(): PersistedSettings {
     translationTargetLanguage: 'zh-CN',
     theme: 'system',
     launchAtLogin: false,
+    silentLaunch: false,
     onboardingCompleted: false,
     selectionTriggerMode: 'both',
     streamOutput: true,
+    deepThinking: false,
     profiles: [],
     activeProfileId: null,
     context: {
@@ -444,6 +465,7 @@ export function createDefaultPersistedSettings(): PersistedSettings {
     },
     knowledge: {
       draftRetentionDays: DEFAULT_DRAFT_RETENTION_DAYS,
+      autoApproveHighConfidence: false,
       obsidian: {
         enabled: false,
         vaultPath: null,

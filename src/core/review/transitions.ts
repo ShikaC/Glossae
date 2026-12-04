@@ -1,9 +1,11 @@
 import type { AnswerPayload } from '../answer/index'
 import {
+  extractSiteTagFromUrl,
   normalizeDomain,
   normalizeSite,
   normalizeTerm,
   parseDomainTags,
+  parseSiteTags,
   type GlossaryEntry,
   type Occurrence,
   type Revision,
@@ -79,20 +81,43 @@ export function toDraftEntryView(draft: DraftEntry): DraftEntryView {
 export function buildInitialDraftReview(params: {
   answer: AnswerPayload
   selectionFallbackTerm: string
+  sourceUrl?: string | null
   existingDuplicate?: GlossaryEntry | null
   preferAnswerContent?: boolean
 }): DraftReview {
-  const { answer, selectionFallbackTerm, existingDuplicate, preferAnswerContent } = params
+  const { answer, selectionFallbackTerm, sourceUrl, existingDuplicate, preferAnswerContent } =
+    params
   const rawTerm = (answer.title || selectionFallbackTerm || '未命名术语').trim().slice(0, 80)
   const term = rawTerm || '未命名术语'
-  const domain = normalizeDomain(answer.domain)
+
+  // 仅使用本次回答与当前来源 URL 识别出的站点剔除 domain 中的重复站点词，避免二阶段查重引入既有词条站点后改变 dedupeKey
+  const ownSiteCandidates = [
+    ...(answer.site ? [answer.site] : []),
+    ...(sourceUrl ? [extractSiteTagFromUrl(sourceUrl) ?? ''] : []),
+  ].filter(Boolean)
+  const siteCandidates = [
+    ...ownSiteCandidates,
+    ...(existingDuplicate?.site ? [existingDuplicate.site] : []),
+  ].filter(Boolean)
+  const mergedSite = siteCandidates.length > 0 ? normalizeSite(siteCandidates.join(', ')) : null
+
+  const ownSiteTagSet = new Set(
+    parseSiteTags(ownSiteCandidates.join(', ')).map((t) => t.toLowerCase()),
+  )
+  const cleanedDomainTags = parseDomainTags(answer.domain).filter((tag) => {
+    if (ownSiteTagSet.size === 0) return true
+    const normalizedAsSite = parseSiteTags(tag)[0]?.toLowerCase() ?? tag.toLowerCase()
+    return !ownSiteTagSet.has(tag.toLowerCase()) && !ownSiteTagSet.has(normalizedAsSite)
+  })
+  const domain = cleanedDomainTags.length > 0 ? cleanedDomainTags.join(', ') : null
   const evidenceQuote = (answer.evidenceSpan || '').trim().slice(0, 2000)
 
   if (existingDuplicate && !preferAnswerContent) {
+    const dupSite = mergedSite ?? existingDuplicate.site ?? null
     return {
       term: existingDuplicate.term,
       domain: existingDuplicate.domain,
-      ...(existingDuplicate.site ? { site: existingDuplicate.site } : {}),
+      ...(dupSite ? { site: dupSite } : {}),
       coreMeaning: existingDuplicate.coreMeaning,
       keyPoints: [...existingDuplicate.keyPoints],
       evidenceQuote,
@@ -102,7 +127,7 @@ export function buildInitialDraftReview(params: {
   return {
     term,
     domain,
-    ...(existingDuplicate?.site ? { site: existingDuplicate.site } : {}),
+    ...(mergedSite ? { site: mergedSite } : {}),
     coreMeaning: sanitizeTermTextForGlossary(answer.coreMeaning || '', domain).slice(0, 4000),
     keyPoints: answer.keyPoints
       .map((item) => sanitizeTermTextForGlossary(item, domain))
@@ -182,8 +207,12 @@ export function buildGlossaryEntryFromDraft(params: {
         ]
       : [...existingEntry.revisions]
 
+    const { autoApproved: prevAutoApproved, ...baseExisting } = existingEntry
+    // 人工已审核词条合并时保持人工确认态；仅当原词条与本次草稿均为自动收录时保留 autoApproved 标记
+    const keepAutoApproved = Boolean(draft.autoApproved && prevAutoApproved)
+
     return {
-      ...existingEntry,
+      ...baseExisting,
       term,
       normalizedTerm,
       domain,
@@ -206,6 +235,7 @@ export function buildGlossaryEntryFromDraft(params: {
       model: draft.model,
       confidence: draft.answer.confidence,
       alternatives: [...draft.answer.alternatives],
+      ...(keepAutoApproved ? { autoApproved: true } : {}),
       updatedAt: reviewedAt,
       occurrences: isInPlaceEdit
         ? [...existingEntry.occurrences]
@@ -234,6 +264,7 @@ export function buildGlossaryEntryFromDraft(params: {
     model: draft.model,
     confidence: draft.answer.confidence,
     alternatives: [...draft.answer.alternatives],
+    ...(draft.autoApproved ? { autoApproved: true } : {}),
     createdAt: reviewedAt,
     updatedAt: reviewedAt,
     occurrences: [newOccurrence],

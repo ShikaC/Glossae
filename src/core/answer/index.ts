@@ -63,6 +63,7 @@ export interface AnswerPayload {
   confidence: Confidence
   alternatives: string[]
   domain: string | null
+  site?: string | null
   degraded?: boolean
   degradedReasons?: DegradationReason[]
   evidenceUnverified?: boolean

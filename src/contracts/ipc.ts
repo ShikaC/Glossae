@@ -22,6 +22,7 @@ import type {
   DraftStatus,
   FollowUpInput,
   GlossaryEntry,
+  InstalledAppInfo,
   KnowledgeOpenState,
   KnowledgeStatus,
   MergeMode,
@@ -51,7 +52,7 @@ import {
 } from './settings'
 
 /**
- * 全部 77 个 IPC 通道（56 invoke + 21 send）的唯一 Zod schema 与类型映射。
+ * 全部 IPC 通道（invoke + send）的唯一 Zod schema 与类型映射。
  * 严格对应 PROJECT-SPEC.md 8.5 与 9.1–9.6。
  */
 
@@ -319,6 +320,7 @@ export const answerPayloadSchema = z.object({
   confidence: confidenceSchema,
   alternatives: z.array(z.string()),
   domain: z.string().nullable(),
+  site: z.string().nullable().optional(),
   degraded: z.boolean().optional(),
   degradedReasons: z.array(degradationReasonSchema).optional(),
   evidenceUnverified: z.boolean().optional(),
@@ -408,6 +410,7 @@ export const draftEntryViewSchema: z.ZodType<DraftEntryView> = z.object({
   model: z.string(),
   duplicateOf: nonEmptyString.nullable(),
   editingEntryId: nonEmptyString.nullable().optional(),
+  autoApproved: z.boolean().optional(),
   mergeMode: z.enum(['merge', 'create']),
   reviewedAt: nonEmptyString.nullable(),
 })
@@ -426,6 +429,7 @@ export const sinkReportSchema: z.ZodType<SinkReport> = z.object({
     }),
   ),
   updatedAt: nonEmptyString,
+  autoApproved: z.boolean().optional(),
 })
 
 export const searchStateSchema: z.ZodType<SearchState> = z.object({
@@ -590,6 +594,10 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
   'permission:request': z.object({ kind: z.enum(['accessibility', 'screen']) }).strict(),
   'dialog:pickDirectory': z.object({ purpose: z.literal('obsidianVault') }).strict(),
   'system:openPath': z.object({ kind: z.enum(['userData', 'logs', 'glossary']) }).strict(),
+  'system:listInstalledApps': z
+    .object({ forceRefresh: z.boolean().optional() })
+    .strict()
+    .optional(),
   'shell:openExternal': z.object({ url: httpOrHttpsUrlSchema }).strict(),
   'app:getRuntimeConfig': voidPayloadSchema,
   'conversations:list': z.object({ archived: z.boolean().optional() }).strict().optional(),
@@ -601,7 +609,10 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
   'conversations:archive': z.object({ conversationId: nonEmptyString }).strict(),
   'conversations:restore': z.object({ conversationId: nonEmptyString }).strict(),
   'conversations:delete': z.object({ conversationId: nonEmptyString }).strict(),
-  'conversations:clear': voidPayloadSchema,
+  'conversations:clear': z
+    .object({ scope: z.enum(['active', 'archived', 'all']).optional() })
+    .strict()
+    .optional(),
   'conversations:sendMessage': z
     .object({
       conversationId: nonEmptyString,
@@ -867,6 +878,10 @@ export interface IpcInvokeMap {
   'permission:request': { req: { kind: 'accessibility' | 'screen' }; res: PermissionStatus }
   'dialog:pickDirectory': { req: { purpose: 'obsidianVault' }; res: { path: string | null } }
   'system:openPath': { req: { kind: 'userData' | 'logs' | 'glossary' }; res: null }
+  'system:listInstalledApps': {
+    req: { forceRefresh?: boolean } | undefined
+    res: InstalledAppInfo[]
+  }
   'shell:openExternal': { req: { url: string }; res: null }
   'app:getRuntimeConfig': { req: undefined; res: RuntimeConfigView }
   'conversations:list': {
@@ -884,7 +899,10 @@ export interface IpcInvokeMap {
   'conversations:archive': { req: { conversationId: string }; res: null }
   'conversations:restore': { req: { conversationId: string }; res: null }
   'conversations:delete': { req: { conversationId: string }; res: null }
-  'conversations:clear': { req: undefined; res: null }
+  'conversations:clear': {
+    req: { scope?: 'active' | 'archived' | 'all' } | undefined
+    res: null
+  }
   'conversations:sendMessage': {
     req: { conversationId: string; instruction: string; enableWebSearch?: boolean }
     res: { conversationId: string; requestId: string }

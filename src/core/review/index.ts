@@ -81,6 +81,8 @@ export interface DraftEntry {
   duplicateOf: string | null
   /** 若由已收录术语触发原地编辑，记录被编辑的源条目 ID，避免误判重复写入或虚增出现次数 */
   editingEntryId?: string | null
+  /** 标记该草稿是否由高置信度开关自动确认写入 */
+  autoApproved?: boolean
   mergeMode: MergeMode
   reviewedAt: string | null
 }
@@ -119,6 +121,8 @@ export interface SinkReport {
   draftId: string
   results: SinkReportItem[]
   updatedAt: string
+  /** 是否由高置信度自动收录规则写入 */
+  autoApproved?: boolean
 }
 
 export const DRAFT_QUEUE_LIMIT = 500

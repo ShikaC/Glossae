@@ -1,5 +1,5 @@
 /**
- * 全部 77 个 IPC 通道常量（56 个 invoke + 21 个 send）与 7 个窗口表面的收发白名单矩阵。
+ * 全部 IPC 通道常量（invoke + send）与 7 个窗口表面的收发白名单矩阵。
  * 本文件严禁引入 zod 或第三方包，确保 sandbox: true 的 preload 脚本可安全内联引用。
  * 严格对应 PROJECT-SPEC.md 8.5。
  */
@@ -83,6 +83,7 @@ export const INVOKE_CHANNELS = [
   'permission:request',
   'dialog:pickDirectory',
   'system:openPath',
+  'system:listInstalledApps',
   'shell:openExternal',
   'app:getRuntimeConfig',
   'conversations:list',
@@ -227,6 +228,7 @@ export const SURFACE_ALLOWED_INVOKES: Readonly<Record<WindowSurface, readonly In
     'knowledge:getSinkStatus',
     'knowledge:rebuild',
     'system:openPath',
+    'system:listInstalledApps',
     'shell:openExternal',
     'clipboard:writeText',
     'conversations:list',

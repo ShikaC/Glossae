@@ -124,3 +124,15 @@ export type {
   WebSearchSettingsView,
   WebSearchTrigger,
 } from '../core/settings/index'
+
+/**
+ * 本机已安装应用元数据（供“排除应用列表”图标+名称可视化选择使用）。
+ */
+export interface InstalledAppInfo {
+  name: string
+  fsName: string
+  bundleId?: string
+  value: string
+  iconDataUrl?: string
+  isSystemUtility?: boolean
+}

@@ -16,7 +16,7 @@ export type SelectionTriggerMode = 'both' | 'hotkey' | 'auto'
 export type PermissionState = 'granted' | 'denied' | 'unknown' | 'notRequired'
 
 export type SettingsSection =
-  'general' | 'model' | 'context' | 'search' | 'knowledge' | 'shortcuts' | 'about'
+  'general' | 'model' | 'context' | 'search' | 'knowledge' | 'conversations' | 'shortcuts' | 'about'
 
 export interface SecretRecord {
   ciphertext: string
@@ -66,8 +66,16 @@ export interface ObsidianSettings {
 
 export interface KnowledgeSettings {
   draftRetentionDays: number
+  autoApproveHighConfidence: boolean
   obsidian: ObsidianSettings
   sqlite: { enabled: boolean }
+}
+
+export interface KnowledgeSettingsInput extends Omit<
+  KnowledgeSettings,
+  'autoApproveHighConfidence'
+> {
+  autoApproveHighConfidence?: boolean
 }
 
 export interface ShortcutSettings {
@@ -154,9 +162,11 @@ export interface AppSettings {
   translationTargetLanguage: string
   theme: ThemeSetting
   launchAtLogin: boolean
+  silentLaunch: boolean
   onboardingCompleted: boolean
   selectionTriggerMode: SelectionTriggerMode
   streamOutput: boolean
+  deepThinking: boolean
   profiles: ModelProfile[]
   activeProfileId: string | null
   context: ContextSettings
@@ -200,9 +210,13 @@ export interface ApiKeyWrite {
   apiKey: string
 }
 
-export type SettingsPatch = Omit<Partial<AppSettings>, 'profiles' | 'search' | 'configVersion'> & {
+export type SettingsPatch = Omit<
+  Partial<AppSettings>,
+  'profiles' | 'search' | 'knowledge' | 'configVersion'
+> & {
   profiles?: ModelProfileInput[]
   search?: SearchSettingsInput
+  knowledge?: KnowledgeSettingsInput
   apiKeyWrites?: ApiKeyWrite[]
   webSearchApiKeyWrite?: { apiKey: string }
 }
