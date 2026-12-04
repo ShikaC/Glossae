@@ -22,6 +22,7 @@ import type { SettingsService } from './settings'
 export interface PendingL2Task {
   promise: Promise<string | null>
   settled: boolean
+  result: string | null
 }
 
 export interface ActiveSelectionRecord {
@@ -29,6 +30,7 @@ export interface ActiveSelectionRecord {
   context: ContextSnapshot
   sourceWindowHandle: unknown
   frozen: boolean
+  userEditedL2?: boolean
   l2Task?: PendingL2Task
 }
 
@@ -153,29 +155,43 @@ export class SelectionContextService {
     ) {
       const task: PendingL2Task = {
         settled: false,
+        result: null,
         promise: this.captureSurroundingL2(selection)
           .then((res) => {
             task.settled = true
             if (res.skippedForPermission || !res.surrounding) {
+              task.result = null
               return null
             }
-            // 若选区仍活跃且未冻结，直接回填语境卡片并推送 context:changed
-            if (this.current === record && !record.frozen) {
-              record.context = {
-                ...record.context,
+            task.result = res.surrounding
+            // 按 selection.id 匹配活跃选区（而非对象引用相等），允许用户在 L2 返回前编辑其他层；
+            // 若选区未冻结且用户未手动改写 L2，则直接回填语境卡片并推送 context:changed
+            if (
+              this.current &&
+              this.current.selection.id === record.selection.id &&
+              !this.current.frozen &&
+              !this.current.userEditedL2
+            ) {
+              const nextContext: ContextSnapshot = {
+                ...this.current.context,
                 id: randomUUID(),
                 surrounding: res.surrounding,
                 layers: {
-                  ...record.context.layers,
+                  ...this.current.context.layers,
                   l2: true,
                 },
               }
-              this.onContextChanged(record.context)
+              this.current = {
+                ...this.current,
+                context: nextContext,
+              }
+              this.onContextChanged(nextContext)
             }
             return res.surrounding
           })
           .catch(() => {
             task.settled = true
+            task.result = null
             return null
           }),
       }
@@ -212,7 +228,10 @@ export class SelectionContextService {
       return { surrounding: rec.context.surrounding ?? null, timedOut: false }
     }
     if (rec.l2Task.settled) {
-      return { surrounding: rec.context.surrounding ?? null, timedOut: false }
+      return {
+        surrounding: rec.context.surrounding ?? rec.l2Task.result ?? null,
+        timedOut: false,
+      }
     }
 
     let timer: ReturnType<typeof setTimeout> | null = null
@@ -277,6 +296,7 @@ export class SelectionContextService {
     this.current = {
       ...this.current,
       context: nextContext,
+      ...(payload.layer === 'l2' ? { userEditedL2: true } : {}),
     }
 
     this.onContextChanged(nextContext)

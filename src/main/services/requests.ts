@@ -115,7 +115,7 @@ interface ActiveConversationState {
   captureInstruction?: string
   currentRequestId: string
   requests: Map<string, ManagedRequestRecord>
-  historyTurns: ConversationTurn[]
+  historyTurns: Array<ConversationTurn & { requestId?: string }>
 }
 
 export interface RequestPipelineCallbacks {
@@ -953,6 +953,7 @@ export class RequestPipelineService {
     let degradedReasons: DegradationReason[] = []
     let skipEvidenceModelRetry = false
     let webSources: WebSourceRef[] = []
+    let enteredModelPhase = false
 
     const addDegradedReason = (reason: DegradationReason) => {
       if (!degradedReasons.includes(reason)) {
@@ -964,12 +965,12 @@ export class RequestPipelineService {
       // === 阶段 1：M3 语境准备（L2 1.5s 等待 / 链接抓取 / 页面正文抓取） ===
       if (record.pendingL2SelectionId) {
         const l2SelectionId = record.pendingL2SelectionId
-        record.pendingL2SelectionId = undefined
         const l2Result = await this.selectionService.waitForPendingL2(
           l2SelectionId,
           this.l2WaitTimeoutMs,
         )
         if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) return
+        record.pendingL2SelectionId = undefined
         if (l2Result.timedOut) {
           snapshot = {
             ...snapshot,
@@ -993,7 +994,6 @@ export class RequestPipelineService {
 
       if (record.pendingLinkUrl) {
         const linkUrl = record.pendingLinkUrl
-        record.pendingLinkUrl = undefined
         if (!this.pageFetchPort) {
           throw new GlossaeError(
             'E_SEARCH_EXTRACT_FAILED',
@@ -1004,6 +1004,7 @@ export class RequestPipelineService {
         try {
           const extracted = await this.pageFetchPort.fetchUrl(linkUrl, abortController.signal)
           if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) return
+          record.pendingLinkUrl = undefined
           snapshot = {
             ...snapshot,
             id: randomUUID(),
@@ -1026,10 +1027,10 @@ export class RequestPipelineService {
 
       if (record.pendingPageExtract) {
         const extractFn = record.pendingPageExtract
-        record.pendingPageExtract = undefined
         try {
           const extracted = await extractFn()
           if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) return
+          record.pendingPageExtract = undefined
           snapshot = {
             ...snapshot,
             id: randomUUID(),
@@ -1120,31 +1121,19 @@ export class RequestPipelineService {
         }
       }
 
-      // === 阶段 3：M3 长文分段路由（6.4.3：T >= D 时走 3 路并发 map-reduce，否则单次直读） ===
+      // === 阶段 3：M3 长文分段路由基础度量（具体分段策略在故障转移循环内按每个候选模型的 contextWindow 计算） ===
       const docText = snapshot.documentText?.trim() || ''
       const routeTokens =
         snapshot.mode === 'document' && docText
           ? estimateTokens(docText)
           : estimateTokens(snapshot.selection)
-      const textRoute = decideTextRoute(routeTokens, profile.contextWindow, profile.maxOutputTokens)
-      const shouldUseSegmented =
-        record.requestKind === 'first' &&
-        !shouldAttachImage &&
-        docText.length > 0 &&
-        (textRoute.strategy === 'segmented' || textRoute.strategy === 'forcedSegmented')
-
-      const segments = shouldUseSegmented
-        ? splitDocumentIntoSegments(
-            docText,
-            textRoute.segmentTargetTokens,
-            textRoute.availableWindow,
-          )
-        : []
 
       const glossaryEntries: GlossaryEntry[] =
         record.actionId === 'explain' && this.knowledgeService && snapshot.selection.trim()
           ? this.knowledgeService.lookupFeedbackEntries(snapshot.selection)
           : []
+
+      let emittedStreamDelta = false
 
       const runSingleProviderPass = async (passParams: {
         passSnapshot: ContextSnapshot
@@ -1166,7 +1155,12 @@ export class RequestPipelineService {
             context: passParams.passSnapshot,
             translationTargetLanguage: settings.translationTargetLanguage,
             instruction: record.instruction,
-            history: record.requestKind === 'followUp' ? conv.historyTurns : undefined,
+            history:
+              record.requestKind === 'followUp'
+                ? conv.historyTurns
+                    .filter((item) => item.requestId !== record.requestId)
+                    .map(({ role, content }) => ({ role, content }))
+                : undefined,
             includeDocumentText: record.includeDocumentText,
             hasAttachedImage: passParams.attachImage,
             ...(passParams.passWebSources.length > 0
@@ -1250,6 +1244,7 @@ export class RequestPipelineService {
               firstCoreMeaningMs = Date.now() - startedAt
             }
             if (streamEnabled) {
+              emittedStreamDelta = true
               this.callbacks.sendAiDelta({
                 requestId: record.requestId,
                 type: 'text',
@@ -1264,6 +1259,7 @@ export class RequestPipelineService {
             reasoningEndedAt = nowTs
             reasoningChars += delta.text
             if (streamEnabled) {
+              emittedStreamDelta = true
               this.callbacks.sendAiDelta({
                 requestId: record.requestId,
                 type: 'reasoning',
@@ -1309,7 +1305,7 @@ export class RequestPipelineService {
         }
       }
 
-      const mapUsage = {
+      let mapUsage = {
         promptTokens: 0,
         completionTokens: 0,
         totalTokens: 0,
@@ -1317,13 +1313,37 @@ export class RequestPipelineService {
       }
       let passResult: Awaited<ReturnType<typeof runSingleProviderPass>> = null
       const failedAttempts: Array<{ name: string; model: string; message: string }> = []
+      enteredModelPhase = true
 
-      // 按模型优先级顺序依次尝试：当前模型尚未输出正文前失败（非用户取消）自动故障转移至下一备选模型
+      // 按模型优先级顺序依次尝试：当前模型尚未向界面输出正文或思考过程前失败（非用户取消）自动故障转移至下一备选模型
       for (let candidateIndex = 0; candidateIndex < failoverChain.length; candidateIndex += 1) {
         profile = failoverChain[candidateIndex]!
         shouldAttachImage = Boolean(
           record.includeImage && profile.vision && Boolean(conv.captureImageDataUrl),
         )
+        const candidateMapUsage = {
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          estimated: false,
+        }
+        const textRoute = decideTextRoute(
+          routeTokens,
+          profile.contextWindow,
+          profile.maxOutputTokens,
+        )
+        const shouldUseSegmented =
+          record.requestKind === 'first' &&
+          !shouldAttachImage &&
+          docText.length > 0 &&
+          (textRoute.strategy === 'segmented' || textRoute.strategy === 'forcedSegmented')
+        const segments = shouldUseSegmented
+          ? splitDocumentIntoSegments(
+              docText,
+              textRoute.segmentTargetTokens,
+              textRoute.availableWindow,
+            )
+          : []
         const hasNextCandidate = candidateIndex + 1 < failoverChain.length
 
         try {
@@ -1349,7 +1369,7 @@ export class RequestPipelineService {
               profile,
               translationTargetLanguage: settings.translationTargetLanguage,
               signal: abortController.signal,
-              mapUsage,
+              mapUsage: candidateMapUsage,
             })
             if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
               return
@@ -1479,6 +1499,7 @@ export class RequestPipelineService {
               }
             }
           }
+          mapUsage = candidateMapUsage
           break
         } catch (candidateErr) {
           const errMessage =
@@ -1491,6 +1512,7 @@ export class RequestPipelineService {
             abortController.signal.aborted ||
             !this.isCurrentRequest(record.requestId) ||
             record.rawStreamBuffer.length > 0 ||
+            emittedStreamDelta ||
             !hasNextCandidate
           ) {
             if (!hasNextCandidate && failedAttempts.length > 0 && !abortController.signal.aborted) {
@@ -1619,14 +1641,23 @@ export class RequestPipelineService {
       conv.session.answers[record.requestId] = finalAnswer
       conv.session.updatedAt = new Date().toISOString()
 
-      // 追加对话历史供后续追问使用（首轮记录助手摘要，追问记录用户指令 + 助手摘要）
+      // 更新对话历史供后续追问使用（同一 requestId 重跑/联网查证时原地替换，避免重复叠加历史）
+      conv.historyTurns = conv.historyTurns.filter((item) => item.requestId !== record.requestId)
       if (record.requestKind === 'followUp' && record.instruction?.trim()) {
-        conv.historyTurns.push({ role: 'user', content: record.instruction.trim() })
+        conv.historyTurns.push({
+          requestId: record.requestId,
+          role: 'user',
+          content: record.instruction.trim(),
+        })
       }
       const assistantSummary = finalAnswer.evidenceSpan
         ? `${finalAnswer.coreMeaning}\n证据：${finalAnswer.evidenceSpan}`
         : finalAnswer.coreMeaning
-      conv.historyTurns.push({ role: 'assistant', content: assistantSummary })
+      conv.historyTurns.push({
+        requestId: record.requestId,
+        role: 'assistant',
+        content: assistantSummary,
+      })
       // 有界裁剪内存对话历史（保留最近 20 轮 / 40 条消息）
       if (conv.historyTurns.length > 40) {
         conv.historyTurns = conv.historyTurns.slice(-40)
@@ -1653,22 +1684,29 @@ export class RequestPipelineService {
         message: `stream=${String(streamEnabled)} chunks=${textChunkCount} reasoning=${reasoningChunkCount} firstMs=${String(firstChunkMs)} coreMs=${String(firstCoreMeaningMs)} firstKey=${String(firstJsonKey)}`,
       })
 
+      const allowCaptureMediaArchive =
+        this.settingsService.getSettingsView().archive.saveCaptureImages
+      const isCaptureZeroDisk = snapshot.origin === 'capture' && !allowCaptureMediaArchive
       const archivedPromptText =
         record.requestKind === 'followUp'
           ? record.instruction?.trim() || '继续追问'
-          : record.instruction?.trim() ||
-            snapshot.selection.trim() ||
-            snapshot.windowTitle?.trim() ||
-            '截图内容'
+          : isCaptureZeroDisk
+            ? record.instruction?.trim() ||
+              finalAnswer.title ||
+              snapshot.windowTitle?.trim() ||
+              '截图内容'
+            : record.instruction?.trim() ||
+              snapshot.selection.trim() ||
+              snapshot.windowTitle?.trim() ||
+              '截图内容'
 
-      const archivedDocText =
-        snapshot.documentText?.trim() ||
-        (codePointLength(snapshot.selection) > SELECTION_PREVIEW_MAX_LENGTH
-          ? snapshot.selection.trim()
-          : undefined)
+      const archivedDocText = isCaptureZeroDisk
+        ? undefined
+        : snapshot.documentText?.trim() ||
+          (codePointLength(snapshot.selection) > SELECTION_PREVIEW_MAX_LENGTH
+            ? snapshot.selection.trim()
+            : undefined)
 
-      const allowCaptureMediaArchive =
-        this.settingsService.getSettingsView().archive.saveCaptureImages
       const archivedAnswer = allowCaptureMediaArchive
         ? finalAnswer
         : stripOcrTextFromAnswer(finalAnswer)
@@ -1680,7 +1718,7 @@ export class RequestPipelineService {
         sourceApp: snapshot.sourceApp,
         windowTitle: snapshot.windowTitle,
         pageUrl: snapshot.pageUrl,
-        selectionText: snapshot.selection,
+        ...(!isCaptureZeroDisk ? { selectionText: snapshot.selection } : {}),
         ...(archivedDocText ? { documentText: archivedDocText } : {}),
         ...(allowCaptureMediaArchive ? { ocrText: conv.captureOcrText } : {}),
         ...(allowCaptureMediaArchive ? { captureImageDataUrl: conv.captureImageDataUrl } : {}),
@@ -1704,8 +1742,13 @@ export class RequestPipelineService {
         ...(reasoningDurationMs !== undefined ? { reasoningDurationMs } : {}),
       })
 
-      // M4（AC-13 / AC-54 / AC-72）：仅首轮未中断模型动作自动创建 draftKind = 'auto' 草稿，追问不自动生成
-      if (this.knowledgeService && record.requestKind === 'first' && !finalAnswer.interrupted) {
+      // M4（AC-13 / AC-54 / AC-72）：仅首轮未中断模型动作自动创建/刷新 draftKind = 'auto' 草稿，追问不自动生成
+      if (
+        this.knowledgeService &&
+        record.requestKind === 'first' &&
+        !finalAnswer.interrupted &&
+        (!record.autoDraft || record.autoDraft.status === 'draft')
+      ) {
         try {
           const draftInput = this.buildDraftInputFromRequest(
             record as ManagedRequestRecord & { answer: AnswerPayload },
@@ -1714,18 +1757,19 @@ export class RequestPipelineService {
           )
           const autoDraft = this.knowledgeService.createAutoDraft(draftInput)
           record.autoDraft = autoDraft
-          this.callbacks.sendDraftCreated?.({
-            requestId: record.requestId,
-            draft: autoDraft,
-          })
 
-          // 若用户开启“高置信度自动写入术语库”，仅针对全新 explain 词条（非降级、通过原文校验、未命中已有人工词条）自动入库
+          // 若用户开启“高置信度自动写入术语库”，仅针对普通选区中的全新术语/短语 explain 词条
+          // （非文档模式、非降级、通过原文校验、未命中已有人工词条）自动入库
           const autoApproveEnabled = Boolean(
             this.settingsService.getSettingsView().knowledge?.autoApproveHighConfidence,
           )
+          const isAutoApprovableKind =
+            autoDraft.answer.kind === 'term' || autoDraft.answer.kind === 'phrase'
           if (
             autoApproveEnabled &&
             record.actionId === 'explain' &&
+            snapshot.mode === 'selection' &&
+            isAutoApprovableKind &&
             !finalAnswer.degraded &&
             finalAnswer.confidence === 'high' &&
             !finalAnswer.evidenceUnverified &&
@@ -1771,6 +1815,12 @@ export class RequestPipelineService {
               })
             }
           }
+
+          // 统一在自动入库状态收敛后下发一次 draft:create，确保结果面板直接获得最终草稿状态
+          this.callbacks.sendDraftCreated?.({
+            requestId: record.requestId,
+            draft: record.autoDraft,
+          })
         } catch (draftErr) {
           const appErr =
             draftErr instanceof GlossaeError
@@ -1806,9 +1856,11 @@ export class RequestPipelineService {
       record.status = 'error'
       record.abortController = null
 
-      this.usageService?.recordFailure({
-        profileId: profile.id,
-      })
+      if (enteredModelPhase) {
+        this.usageService?.recordFailure({
+          profileId: profile.id,
+        })
+      }
 
       const imgKB =
         shouldAttachImage && conv.captureImageDataUrl
@@ -1882,7 +1934,7 @@ export class RequestPipelineService {
             false,
           )
         } catch (err) {
-          if (params.signal.aborted || isAbortError(err)) return
+          if (params.signal.aborted) return
           if (err instanceof GlossaeError && err.appError.code === 'E_PROVIDER_RATE_LIMIT') {
             concurrency = Math.max(1, concurrency - 1)
           }
@@ -2008,7 +2060,29 @@ export class RequestPipelineService {
         retryKind: 'model',
         message: '发起一次证据模型修复重试',
       })
-      const corpus = collectEnabledEvidenceCorpus(snapshot)
+      const rawCorpus = collectEnabledEvidenceCorpus(snapshot, {
+        includeDocumentText: record.includeDocumentText,
+      })
+      const maxRepairCorpusTokens = Math.max(
+        1000,
+        Math.floor((profile.contextWindow - profile.maxOutputTokens) * 0.45),
+      )
+      const corpus: string[] = []
+      let usedRepairTokens = 0
+      for (const source of rawCorpus) {
+        const remainingTokens = maxRepairCorpusTokens - usedRepairTokens
+        if (remainingTokens <= 64) break
+        const sourceTokens = estimateTokens(source)
+        if (sourceTokens <= remainingTokens) {
+          corpus.push(source)
+          usedRepairTokens += sourceTokens
+        } else {
+          // 按估算比例安全截断超长正文，避免证据修复请求击穿模型上下文窗口
+          const maxChars = Math.max(200, Math.floor(remainingTokens * 2.5))
+          corpus.push(sliceByCodePoints(source, maxChars))
+          break
+        }
+      }
       const repairPrompt = buildEvidenceRepairPrompt({
         previousJson: JSON.stringify(answer),
         evidenceSources: corpus,
@@ -2401,6 +2475,7 @@ export class RequestPipelineService {
             if (reasoningStartedAt === null) reasoningStartedAt = nowTs
             reasoningEndedAt = nowTs
             if (streamEnabled) {
+              streamedAnyText = true
               this.callbacks.sendWorkspaceAiDelta?.({
                 conversationId,
                 requestId,
@@ -2598,7 +2673,7 @@ export class RequestPipelineService {
         })
       }
     } catch (err) {
-      if (abortController.signal.aborted || isAbortError(err)) {
+      if (abortController.signal.aborted) {
         if (this.activeWorkspaceChat?.requestId === requestId) {
           this.activeWorkspaceChat = null
         }

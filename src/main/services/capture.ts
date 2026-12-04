@@ -427,6 +427,9 @@ export class CaptureService {
     senderId: number,
   ): Promise<void> {
     const rec = this.requireActiveRecord(params.sessionId)
+    if (rec.enteredResultPanel) {
+      return
+    }
     if (!rec.latestPngDataUrl) {
       throw new GlossaeError('E_CAPTURE_NOT_READY', '当前没有可用的截图图像，请先框选区域', {
         retryable: true,
