@@ -233,6 +233,9 @@ test('M4 审核入库、Obsidian 保护、修订历史、术语库检索与术�
     await kbPage.getByRole('tab', { name: /历史|History/ }).click()
     await kbPage.getByLabel(/全选终态草稿|Select All/).check()
     await kbPage.getByRole('button', { name: /清理所选历史草稿|Purge Selected/ }).click()
+    const purgeConfirm = kbPage.getByRole('alertdialog')
+    await expect(purgeConfirm).toBeVisible()
+    await purgeConfirm.getByRole('button', { name: /确认清理|Confirm Purge/ }).click()
     await expect(
       kbPage.getByText(/暂无已收录或已放弃的历史草稿记录|No terminal draft history/),
     ).toBeVisible()

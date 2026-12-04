@@ -70,12 +70,20 @@ test('M0 完整端到端真机验收', async () => {
     await page.getByRole('button', { name: /刷新状态|Refresh Status/ }).click()
     await expect(page.getByRole('status')).toBeVisible()
 
-    // 2. 验证深色模式切换：内容区 + Electron 原生标题栏（nativeTheme）同步切换
-    const themeSelect = page.getByRole('combobox', { name: /主题|Theme/ })
-    await themeSelect.click()
-    await page.getByRole('option', { name: /深色|Dark/ }).click()
+    // 2. 验证深色模式切换：通过侧边栏设置旁的日/月图标按钮切换，内容区 + Electron 原生标题栏（nativeTheme）同步切换
+    const lightSwitchBtn = page.getByRole('button', {
+      name: /切换为浅色模式|Switch to Light Mode/,
+    })
+    if (await lightSwitchBtn.isVisible().catch(() => false)) {
+      await lightSwitchBtn.click()
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
+    }
+    await page.getByRole('button', { name: /切换为深色模式|Switch to Dark Mode/ }).click()
 
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+    await expect(
+      page.getByRole('checkbox', { name: /主题外观跟随系统|Follow system appearance/ }),
+    ).not.toBeChecked()
 
     const nativeThemeState = await electronApp.evaluate(({ nativeTheme }) => ({
       themeSource: nativeTheme.themeSource,
@@ -144,6 +152,9 @@ test('M0 完整端到端真机验收', async () => {
     await dialog.getByRole('button', { name: /保存更改|Save Changes/ }).click()
     await expect(page.getByText(/••••4321/)).toBeVisible()
     await page.getByRole('button', { name: /删除|Delete/ }).click()
+    const deleteConfirmDialog = page.getByRole('alertdialog')
+    await expect(deleteConfirmDialog).toBeVisible()
+    await deleteConfirmDialog.getByRole('button', { name: /确认删除|Confirm Delete/ }).click()
 
     await expect
       .poll(() => {

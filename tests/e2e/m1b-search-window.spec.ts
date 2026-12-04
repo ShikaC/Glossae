@@ -330,6 +330,9 @@ test('M1b 悬浮搜索窗口完整链路真机端到端验收', async () => {
     // 9. 在设置页点击“清除搜索会话数据”：清空会话历史，保留引擎与默认引擎（AC-64）
     await settingsPage.getByRole('button', { name: /^搜索$|^Search$/ }).click()
     await settingsPage.getByRole('button', { name: /清除搜索会话数据|Clear Search Data/ }).click()
+    const clearSearchConfirm = settingsPage.getByRole('alertdialog')
+    await expect(clearSearchConfirm).toBeVisible()
+    await clearSearchConfirm.getByRole('button', { name: /确认清除|Confirm Clear/ }).click()
     await expect(
       settingsPage.getByText(/已清除独立搜索会话数据|Search session data cleared/),
     ).toBeVisible()

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
   aggregateModelUsage,
   buildOrderedModelFailoverChain,
@@ -11,6 +11,7 @@ import type {
   AppSettingsView,
   ArchivedConversationOrigin,
   ArchivedConversationSummary,
+  InstalledAppInfo,
   ModelProfileInput,
   ModelProfileView,
   ModelUsageStats,
@@ -19,11 +20,12 @@ import type {
   SettingsPatch,
   SettingsSection,
 } from '@contracts/types'
+import { ConfirmDialog } from '@renderer/components/ConfirmDialog'
 import { DropdownSelect } from '@renderer/components/DropdownSelect'
 import { getMessages } from '@renderer/i18n/index'
+import { applyDocumentTheme, getSystemPrefersDark, useDocumentTheme } from '@renderer/theme'
 import { ModelEditorModal } from './ModelEditorModal'
 import {
-  COMMON_EXCLUDED_APPS,
   CONTEXT_BUDGET_PRESETS,
   DRAFT_RETENTION_PRESETS,
   formatAcceleratorForDisplay,
@@ -47,6 +49,7 @@ const SECTIONS: readonly SettingsSection[] = [
   'context',
   'search',
   'knowledge',
+  'conversations',
   'shortcuts',
   'about',
 ]
@@ -73,15 +76,6 @@ function toProfileInput(profile: ModelProfileView): ModelProfileInput {
   const { apiKeyLastFour: _lastFour, ...input } = profile
   void _lastFour
   return input
-}
-
-function applyDocumentTheme(theme: AppSettingsView['theme']): void {
-  const prefersDark =
-    typeof window !== 'undefined' &&
-    window.matchMedia &&
-    window.matchMedia('(prefers-color-scheme: dark)').matches
-  const resolved = theme === 'system' ? (prefersDark ? 'dark' : 'light') : theme
-  document.documentElement.dataset.theme = resolved
 }
 
 function formatPermissionBadge(
@@ -137,6 +131,7 @@ type ShortcutField = 'triggerToolbar' | 'capture' | 'closePanel'
 export interface SettingsSurfaceProps {
   embedded?: boolean
   requestedSection?: SettingsSection
+  externalTheme?: AppSettingsView['theme']
   onSectionChange?: (section: SettingsSection) => void
   onSettingsChanged?: (view: AppSettingsView) => void
 }
@@ -144,6 +139,7 @@ export interface SettingsSurfaceProps {
 export function SettingsSurface({
   embedded = false,
   requestedSection,
+  externalTheme,
   onSectionChange,
   onSettingsChanged,
 }: SettingsSurfaceProps = {}) {
@@ -167,6 +163,12 @@ export function SettingsSurface({
     text: string
   } | null>(null)
   const [saving, setSaving] = useState(false)
+  const savingCountRef = useRef(0)
+  const settingsRef = useRef<AppSettingsView | null>(null)
+
+  useEffect(() => {
+    settingsRef.current = settings
+  }, [settings])
 
   // 模型编辑弹窗与测试拉取到的可用模型 ID 缓存
   const [editingModal, setEditingModal] = useState<{
@@ -175,17 +177,27 @@ export function SettingsSurface({
   } | null>(null)
   const [fetchedModels, setFetchedModels] = useState<Record<string, string[]>>({})
   const [modelUsage, setModelUsage] = useState<Record<string, ModelUsageStats>>({})
-  const [confirmResetUsageOpen, setConfirmResetUsageOpen] = useState(false)
-  const [resettingUsage, setResettingUsage] = useState(false)
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    title: string
+    description: string
+    confirmLabel: string
+    onConfirm: () => Promise<void>
+  } | null>(null)
+  const [confirmBusy, setConfirmBusy] = useState(false)
+  const [archivedSearch, setArchivedSearch] = useState('')
   const [draggingProfileId, setDraggingProfileId] = useState<string | null>(null)
   const [dragOverProfileId, setDragOverProfileId] = useState<string | null>(null)
   const [archivedConversations, setArchivedConversations] = useState<ArchivedConversationSummary[]>(
     [],
   )
 
-  // 低频自定义输入辅助状态
+  // 低频自定义输入与本机已安装应用筛选状态
   const [customTargetLangMode, setCustomTargetLangMode] = useState(false)
-  const [customExcludedApp, setCustomExcludedApp] = useState('')
+  const [installedApps, setInstalledApps] = useState<InstalledAppInfo[]>([])
+  const [loadingInstalledApps, setLoadingInstalledApps] = useState(false)
+  const [installedAppsLoaded, setInstalledAppsLoaded] = useState(false)
+  const [excludedAppQuery, setExcludedAppQuery] = useState('')
+  const [showSystemUtilities, setShowSystemUtilities] = useState(false)
   const [customBudgetMode, setCustomBudgetMode] = useState(false)
   const [customFilenameMode, setCustomFilenameMode] = useState(false)
   const [showAddEngineForm, setShowAddEngineForm] = useState(false)
@@ -194,18 +206,6 @@ export function SettingsSurface({
   const [webSearchApiKeyInput, setWebSearchApiKeyInput] = useState('')
   const [testingWebSearch, setTestingWebSearch] = useState(false)
   const [recordingShortcut, setRecordingShortcut] = useState<ShortcutField | null>(null)
-
-  useEffect(() => {
-    if (!confirmResetUsageOpen) return
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return
-      if (e.key === 'Escape' && !resettingUsage) {
-        setConfirmResetUsageOpen(false)
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [confirmResetUsageOpen, resettingUsage])
 
   const isMac = window.glossae.getMeta().platform === 'darwin'
 
@@ -265,7 +265,6 @@ export function SettingsSurface({
             (p) => p.value === view.knowledge.obsidian.fileNameTemplate,
           ),
         )
-        applyDocumentTheme(view.theme)
       } catch (err) {
         if (!active) return
         const appErr = err as AppError
@@ -298,7 +297,7 @@ export function SettingsSurface({
 
   useEffect(() => {
     let active = true
-    if (section === 'general') {
+    if (section === 'conversations') {
       void window.glossae
         .invoke('conversations:list', { archived: true })
         .then((list) => {
@@ -327,18 +326,54 @@ export function SettingsSurface({
   )
   const isZh = locale === 'zh-CN'
 
+  const refreshInstalledApps = useCallback(async (forceRefresh = false) => {
+    setLoadingInstalledApps(true)
+    try {
+      const list = await window.glossae.invoke(
+        'system:listInstalledApps',
+        forceRefresh ? { forceRefresh: true } : undefined,
+      )
+      setInstalledApps(list)
+      setInstalledAppsLoaded(true)
+    } catch {
+      setInstalledAppsLoaded(true)
+    } finally {
+      setLoadingInstalledApps(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (section !== 'general' || installedAppsLoaded) return
+    let active = true
+    void window.glossae
+      .invoke('system:listInstalledApps')
+      .then((list) => {
+        if (!active) return
+        setInstalledApps(list)
+        setInstalledAppsLoaded(true)
+      })
+      .catch(() => {
+        if (active) setInstalledAppsLoaded(true)
+      })
+    return () => {
+      active = false
+    }
+  }, [section, installedAppsLoaded])
+
+  const currentTheme: AppSettingsView['theme'] = externalTheme ?? settings?.theme ?? 'system'
+  useDocumentTheme(settings ? currentTheme : undefined)
+
   useEffect(() => {
     document.documentElement.lang = locale
-    if (settings) {
-      applyDocumentTheme(settings.theme)
-    }
-  }, [locale, settings])
+  }, [locale])
 
   const savePatch = useCallback(
     async (patch: SettingsPatch, successMessage?: string): Promise<boolean> => {
+      savingCountRef.current += 1
       setSaving(true)
       try {
         const updated = await window.glossae.invoke('settings:update', patch)
+        settingsRef.current = updated
         setSettings(updated)
         onSettingsChanged?.(updated)
         showToast('success', successMessage ?? t.app.saved)
@@ -348,7 +383,10 @@ export function SettingsSurface({
         showToast('error', `${appErr.code ?? 'ERROR'}: ${appErr.message ?? '保存失败'}`)
         return false
       } finally {
-        setSaving(false)
+        savingCountRef.current = Math.max(0, savingCountRef.current - 1)
+        if (savingCountRef.current === 0) {
+          setSaving(false)
+        }
       }
     },
     [onSettingsChanged, showToast, t.app.saved],
@@ -503,24 +541,52 @@ export function SettingsSurface({
     }
   }
 
-  async function handleAddExcludedApp(appName: string): Promise<void> {
-    if (!settings) return
-    const trimmed = appName.trim()
+  function matchesExcludedEntry(appItem: InstalledAppInfo, entry: string): boolean {
+    const norm = entry.trim().toLowerCase()
+    if (!norm) return false
+    return (
+      norm === appItem.value.toLowerCase() ||
+      norm === appItem.name.toLowerCase() ||
+      norm === appItem.fsName.toLowerCase() ||
+      (appItem.bundleId ? norm === appItem.bundleId.toLowerCase() : false)
+    )
+  }
+
+  function isInstalledAppExcluded(appItem: InstalledAppInfo): boolean {
+    if (!settings) return false
+    return settings.excludedApps.some((entry) => matchesExcludedEntry(appItem, entry))
+  }
+
+  async function handleToggleInstalledApp(appItem: InstalledAppInfo): Promise<void> {
+    const latest = settingsRef.current
+    if (!latest) return
+    const excluded = latest.excludedApps.some((entry) => matchesExcludedEntry(appItem, entry))
+    const nextList = excluded
+      ? latest.excludedApps.filter((entry) => !matchesExcludedEntry(appItem, entry))
+      : [...latest.excludedApps, appItem.value]
+    await savePatch({ excludedApps: nextList })
+  }
+
+  async function handleAddCustomExcludedFromQuery(raw: string): Promise<void> {
+    const latest = settingsRef.current
+    if (!latest) return
+    const trimmed = raw.trim()
     if (!trimmed) return
-    if (settings.excludedApps.some((item) => item.toLowerCase() === trimmed.toLowerCase())) {
+    if (latest.excludedApps.some((item) => item.toLowerCase() === trimmed.toLowerCase())) {
       showToast('error', isZh ? `「${trimmed}」已在排除列表中` : `"${trimmed}" is already excluded`)
       return
     }
-    const ok = await savePatch({ excludedApps: [...settings.excludedApps, trimmed] })
+    const ok = await savePatch({ excludedApps: [...latest.excludedApps, trimmed] })
     if (ok) {
-      setCustomExcludedApp('')
+      setExcludedAppQuery('')
     }
   }
 
   async function handleRemoveExcludedApp(appName: string): Promise<void> {
-    if (!settings) return
+    const latest = settingsRef.current
+    if (!latest) return
     await savePatch({
-      excludedApps: settings.excludedApps.filter((item) => item !== appName),
+      excludedApps: latest.excludedApps.filter((item) => item !== appName),
     })
   }
 
@@ -803,27 +869,6 @@ export function SettingsSurface({
                 </div>
 
                 <div className={styles.field}>
-                  <span className={styles.label}>{t.general.theme}</span>
-                  <DropdownSelect
-                    ariaLabel={t.general.theme}
-                    value={settings.theme}
-                    options={[
-                      { value: 'system', label: t.general.themeSystem },
-                      { value: 'light', label: t.general.themeLight },
-                      { value: 'dark', label: t.general.themeDark },
-                    ]}
-                    onChange={(val) => {
-                      const nextTheme = val as AppSettingsView['theme']
-                      setSettings({ ...settings, theme: nextTheme })
-                      applyDocumentTheme(nextTheme)
-                      void savePatch({ theme: nextTheme })
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div className={styles.fieldRow}>
-                <div className={styles.field}>
                   <span className={styles.label}>{t.general.translationTarget}</span>
                   <DropdownSelect
                     ariaLabel={t.general.translationTarget}
@@ -874,25 +919,62 @@ export function SettingsSurface({
                     </div>
                   )}
                 </div>
-
-                <div className={styles.field}>
-                  <span className={styles.label}>{t.general.singleInstance}</span>
-                  <span className={styles.badge}>{t.general.singleInstanceAlwaysOn}</span>
-                </div>
               </div>
 
-              <label className={styles.checkboxRow}>
-                <input
-                  type="checkbox"
-                  checked={settings.launchAtLogin}
-                  onChange={(e) => {
-                    const nextVal = e.target.checked
-                    setSettings({ ...settings, launchAtLogin: nextVal })
-                    void savePatch({ launchAtLogin: nextVal })
-                  }}
-                />
-                <span>{t.general.launchAtLogin}</span>
-              </label>
+              <div className={styles.checkboxGroupRow}>
+                <label className={styles.checkboxRow}>
+                  <input
+                    type="checkbox"
+                    checked={currentTheme === 'system'}
+                    onChange={(e) => {
+                      const followSystem = e.target.checked
+                      const nextTheme: AppSettingsView['theme'] = followSystem
+                        ? 'system'
+                        : getSystemPrefersDark()
+                          ? 'dark'
+                          : 'light'
+                      setSettings({ ...settings, theme: nextTheme })
+                      onSettingsChanged?.({ ...settings, theme: nextTheme })
+                      applyDocumentTheme(nextTheme)
+                      void savePatch({ theme: nextTheme })
+                    }}
+                  />
+                  <span>{isZh ? '主题外观跟随系统' : 'Follow system appearance'}</span>
+                </label>
+
+                <label className={styles.checkboxRow}>
+                  <input
+                    type="checkbox"
+                    checked={settings.launchAtLogin}
+                    onChange={(e) => {
+                      const nextVal = e.target.checked
+                      setSettings({ ...settings, launchAtLogin: nextVal })
+                      void savePatch({ launchAtLogin: nextVal })
+                    }}
+                  />
+                  <span>{t.general.launchAtLogin}</span>
+                </label>
+
+                <label
+                  className={styles.checkboxRow}
+                  title={
+                    isZh
+                      ? '启动后仅驻留菜单栏 / 系统托盘'
+                      : 'Start minimized in menu bar / system tray'
+                  }
+                >
+                  <input
+                    type="checkbox"
+                    checked={settings.silentLaunch}
+                    onChange={(e) => {
+                      const nextVal = e.target.checked
+                      setSettings({ ...settings, silentLaunch: nextVal })
+                      void savePatch({ silentLaunch: nextVal })
+                    }}
+                  />
+                  <span>{t.general.silentLaunch}</span>
+                </label>
+              </div>
 
               <div className={styles.field}>
                 <span className={styles.label}>{t.general.excludedApps}</span>
@@ -900,260 +982,234 @@ export function SettingsSurface({
 
                 {settings.excludedApps.length > 0 && (
                   <div className={styles.chipGroup}>
-                    {settings.excludedApps.map((appName) => (
-                      <span key={appName} className={styles.chipTag}>
-                        {appName}
-                        <button
-                          type="button"
-                          className={styles.chipRemove}
-                          aria-label={isZh ? `移除 ${appName}` : `Remove ${appName}`}
-                          onClick={() => void handleRemoveExcludedApp(appName)}
-                        >
-                          ×
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                <div className={styles.fieldRow}>
-                  <DropdownSelect
-                    ariaLabel={isZh ? '快捷添加常见排除应用' : 'Quick add excluded app'}
-                    value=""
-                    options={[
-                      {
-                        value: '',
-                        label: isZh ? '从常见应用中快捷添加…' : 'Quick add a common app…',
-                      },
-                      ...COMMON_EXCLUDED_APPS.filter(
-                        (item) => !settings.excludedApps.includes(item.value),
-                      ).map((item) => ({
-                        value: item.value,
-                        label: isZh ? item.labelZh : item.labelEn,
-                      })),
-                    ]}
-                    onChange={(val) => {
-                      if (val) {
-                        void handleAddExcludedApp(val)
-                      }
-                    }}
-                  />
-
-                  <div className={styles.inlineRow}>
-                    <input
-                      className={styles.input}
-                      placeholder={
-                        isZh ? '或输入其他应用名 / 包名' : 'Or enter another app name / bundle ID'
-                      }
-                      value={customExcludedApp}
-                      onChange={(e) => setCustomExcludedApp(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && customExcludedApp.trim()) {
-                          e.preventDefault()
-                          void handleAddExcludedApp(customExcludedApp)
-                        }
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className={styles.btn}
-                      disabled={saving || !customExcludedApp.trim()}
-                      onClick={() => void handleAddExcludedApp(customExcludedApp)}
-                    >
-                      {t.app.add}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </section>
-
-            <section className={styles.card}>
-              <h2 className={styles.sectionTitle}>
-                {isZh ? '会话留档与本地历史' : 'Conversation Archive'}
-              </h2>
-              <span className={styles.hint}>
-                {isZh
-                  ? '自动将悬浮窗中的划词解释、截图提问与页面解读保存到主窗口左侧历史列表，所有数据仅存于本地应用目录。'
-                  : 'Automatically archive floating inquiries to the main workspace sidebar. Stored strictly on your local machine.'}
-              </span>
-              <label className={styles.checkboxRow}>
-                <input
-                  type="checkbox"
-                  checked={settings.archive.enabled}
-                  onChange={(e) => {
-                    const nextArchive = { ...settings.archive, enabled: e.target.checked }
-                    setSettings({ ...settings, archive: nextArchive })
-                    void savePatch({ archive: nextArchive })
-                  }}
-                />
-                <span>
-                  {isZh
-                    ? '自动留档每次悬浮窗询问到历史会话列表'
-                    : 'Auto-archive floating inquiries to conversation history'}
-                </span>
-              </label>
-              <label className={styles.checkboxRow}>
-                <input
-                  type="checkbox"
-                  disabled={!settings.archive.enabled}
-                  checked={settings.archive.saveCaptureImages}
-                  onChange={(e) => {
-                    const nextArchive = {
-                      ...settings.archive,
-                      saveCaptureImages: e.target.checked,
-                    }
-                    setSettings({ ...settings, archive: nextArchive })
-                    void savePatch({ archive: nextArchive })
-                  }}
-                />
-                <span>
-                  {isZh
-                    ? '留档时保存截图图片至本地（删除会话或清空历史时同步删除）'
-                    : 'Save captured screenshots locally (deleted when conversation is removed)'}
-                </span>
-              </label>
-              <div className={styles.actions}>
-                <button
-                  type="button"
-                  className={`${styles.btn} ${styles.btnSm}`}
-                  disabled={saving}
-                  onClick={async () => {
-                    try {
-                      await window.glossae.invoke('conversations:clear')
-                      setArchivedConversations([])
-                      showToast(
-                        'success',
-                        isZh
-                          ? '已清空全部历史会话及本地截图资产'
-                          : 'All archived conversations cleared',
+                    {settings.excludedApps.map((entry) => {
+                      const matched = installedApps.find((item) =>
+                        matchesExcludedEntry(item, entry),
                       )
-                    } catch (err) {
-                      const appErr = err as AppError
-                      showToast('error', appErr.message ?? '清空失败')
-                    }
-                  }}
-                >
-                  {isZh ? '清空全部历史会话' : 'Clear All Conversations'}
-                </button>
-              </div>
-
-              <div className={styles.archivedSection}>
-                <div className={styles.archivedSectionHeader}>
-                  <strong className={styles.archivedSectionTitle}>
-                    {isZh
-                      ? `已归档会话 (${archivedConversations.length})`
-                      : `Archived Conversations (${archivedConversations.length})`}
-                  </strong>
-                  <span className={styles.hint}>
-                    {isZh
-                      ? '在主工作台归档的会话会保留在此处，可随时恢复至左侧列表或永久删除。'
-                      : 'Archived conversations stay here and can be restored or permanently deleted.'}
-                  </span>
-                </div>
-
-                {archivedConversations.length === 0 ? (
-                  <div className={styles.archivedEmpty}>
-                    {isZh ? '暂无已归档会话' : 'No archived conversations'}
-                  </div>
-                ) : (
-                  <div className={styles.archivedList}>
-                    {archivedConversations.map((item) => {
-                      const archivedTime = item.archivedAt
-                        ? new Date(item.archivedAt).toLocaleString(locale, {
-                            month: '2-digit',
-                            day: '2-digit',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })
-                        : ''
+                      const displayName = matched?.name ?? entry
                       return (
-                        <div key={item.id} className={styles.archivedRow}>
-                          <div className={styles.archivedInfo}>
-                            <div className={styles.archivedTitleRow}>
-                              <span className={styles.archivedTitle}>{item.title}</span>
-                              <span className={styles.badge}>
-                                {formatArchiveOriginLabel(item.origin, isZh)}
-                              </span>
-                            </div>
-                            <div className={styles.archivedMeta}>
-                              <span>
-                                {isZh ? `${item.turnCount} 轮对话` : `${item.turnCount} turns`}
-                              </span>
-                              {item.sourceApp && (
-                                <>
-                                  <span>·</span>
-                                  <span>{item.sourceApp}</span>
-                                </>
-                              )}
-                              {archivedTime && (
-                                <>
-                                  <span>·</span>
-                                  <span>
-                                    {isZh ? `归档于 ${archivedTime}` : `Archived ${archivedTime}`}
-                                  </span>
-                                </>
-                              )}
-                            </div>
-                          </div>
-                          <div className={styles.actions}>
-                            <button
-                              type="button"
-                              className={`${styles.btn} ${styles.btnSm}`}
-                              disabled={saving}
-                              onClick={async () => {
-                                try {
-                                  await window.glossae.invoke('conversations:restore', {
-                                    conversationId: item.id,
-                                  })
-                                  setArchivedConversations((prev) =>
-                                    prev.filter((c) => c.id !== item.id),
-                                  )
-                                  showToast(
-                                    'success',
-                                    isZh
-                                      ? `已恢复会话：${item.title}`
-                                      : `Restored conversation: ${item.title}`,
-                                  )
-                                } catch (err) {
-                                  const appErr = err as AppError
-                                  showToast('error', appErr.message ?? '恢复失败')
-                                }
-                              }}
-                            >
-                              {isZh ? '恢复' : 'Restore'}
-                            </button>
-                            <button
-                              type="button"
-                              className={`${styles.btn} ${styles.btnSm} ${styles.btnDanger}`}
-                              disabled={saving}
-                              onClick={async () => {
-                                try {
-                                  await window.glossae.invoke('conversations:delete', {
-                                    conversationId: item.id,
-                                  })
-                                  setArchivedConversations((prev) =>
-                                    prev.filter((c) => c.id !== item.id),
-                                  )
-                                  showToast(
-                                    'success',
-                                    isZh
-                                      ? `已永久删除会话：${item.title}`
-                                      : `Permanently deleted: ${item.title}`,
-                                  )
-                                } catch (err) {
-                                  const appErr = err as AppError
-                                  showToast('error', appErr.message ?? '删除失败')
-                                }
-                              }}
-                            >
-                              {isZh ? '永久删除' : 'Delete Permanently'}
-                            </button>
-                          </div>
-                        </div>
+                        <span key={entry} className={styles.chipTag}>
+                          {matched?.iconDataUrl && (
+                            <img
+                              src={matched.iconDataUrl}
+                              alt=""
+                              className={styles.chipIcon}
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span>{displayName}</span>
+                          <button
+                            type="button"
+                            className={styles.chipRemove}
+                            disabled={saving}
+                            aria-label={isZh ? `移除 ${displayName}` : `Remove ${displayName}`}
+                            onClick={() => void handleRemoveExcludedApp(entry)}
+                          >
+                            ×
+                          </button>
+                        </span>
                       )
                     })}
                   </div>
                 )}
+
+                <div className={styles.appPickerBox}>
+                  <div className={styles.appPickerSearchRow}>
+                    <input
+                      className={styles.input}
+                      aria-label={isZh ? '搜索本机应用' : 'Search installed apps'}
+                      placeholder={
+                        isZh ? '搜索本机应用名称或包名…' : 'Search installed app name or bundle ID…'
+                      }
+                      value={excludedAppQuery}
+                      onChange={(e) => setExcludedAppQuery(e.target.value)}
+                    />
+                    <label className={styles.appPickerFilterToggle}>
+                      <input
+                        type="checkbox"
+                        checked={showSystemUtilities}
+                        onChange={(e) => setShowSystemUtilities(e.target.checked)}
+                      />
+                      <span>{isZh ? '显示系统工具' : 'System utilities'}</span>
+                    </label>
+                    <button
+                      type="button"
+                      className={`${styles.btn} ${styles.btnSm}`}
+                      disabled={loadingInstalledApps}
+                      onClick={() => void refreshInstalledApps(true)}
+                    >
+                      {loadingInstalledApps
+                        ? isZh
+                          ? '扫描中…'
+                          : 'Scanning…'
+                        : isZh
+                          ? '刷新列表'
+                          : 'Refresh'}
+                    </button>
+                  </div>
+
+                  {(() => {
+                    const q = excludedAppQuery.trim().toLowerCase()
+                    const filteredApps = q
+                      ? installedApps.filter(
+                          (item) =>
+                            item.name.toLowerCase().includes(q) ||
+                            item.fsName.toLowerCase().includes(q) ||
+                            (item.bundleId?.toLowerCase().includes(q) ?? false),
+                        )
+                      : installedApps.filter(
+                          (item) =>
+                            showSystemUtilities ||
+                            !item.isSystemUtility ||
+                            isInstalledAppExcluded(item),
+                        )
+
+                    if (!installedAppsLoaded && installedApps.length === 0) {
+                      return (
+                        <div className={styles.appPickerEmpty}>
+                          {isZh ? '正在识别本机已安装应用…' : 'Scanning installed applications…'}
+                        </div>
+                      )
+                    }
+
+                    if (filteredApps.length === 0) {
+                      return (
+                        <div className={styles.appPickerEmpty}>
+                          <span>
+                            {q
+                              ? isZh
+                                ? `未在本机应用列表中找到「${excludedAppQuery.trim()}」`
+                                : `No installed app matching "${excludedAppQuery.trim()}"`
+                              : isZh
+                                ? '暂未识别到本机应用'
+                                : 'No installed applications detected'}
+                          </span>
+                          {q && (
+                            <button
+                              type="button"
+                              className={`${styles.btn} ${styles.btnSm}`}
+                              disabled={saving}
+                              onClick={() =>
+                                void handleAddCustomExcludedFromQuery(excludedAppQuery)
+                              }
+                            >
+                              {isZh
+                                ? `+ 按名称 / 包名排除「${excludedAppQuery.trim()}」`
+                                : `+ Exclude "${excludedAppQuery.trim()}"`}
+                            </button>
+                          )}
+                        </div>
+                      )
+                    }
+
+                    const hasExactMatch =
+                      q.length > 0 &&
+                      installedApps.some(
+                        (item) =>
+                          item.name.toLowerCase() === q ||
+                          item.fsName.toLowerCase() === q ||
+                          item.value.toLowerCase() === q ||
+                          item.bundleId?.toLowerCase() === q,
+                      )
+
+                    // 按当前可见应用名称长度（75 分位估算像素宽）结合容器宽度动态适配 2～3 列
+                    const estimatedWidths = filteredApps
+                      .map((item) => {
+                        let px = 0
+                        for (const ch of item.name) {
+                          px += ch.charCodeAt(0) > 255 ? 13 : 7.5
+                        }
+                        return px + 68
+                      })
+                      .sort((a, b) => a - b)
+                    const p75Width =
+                      estimatedWidths[Math.floor((estimatedWidths.length - 1) * 0.75)] ?? 190
+                    const adaptiveColMinPx = Math.max(176, Math.min(252, Math.round(p75Width)))
+
+                    return (
+                      <>
+                        <div
+                          className={styles.appPickerList}
+                          style={
+                            {
+                              '--app-picker-col-min': `${adaptiveColMinPx}px`,
+                            } as CSSProperties
+                          }
+                          role="listbox"
+                          aria-multiselectable="true"
+                          aria-label={t.general.excludedApps}
+                        >
+                          {filteredApps.map((appItem) => {
+                            const excluded = isInstalledAppExcluded(appItem)
+                            const showFsSub =
+                              appItem.fsName.toLowerCase() !== appItem.name.toLowerCase()
+                            return (
+                              <button
+                                key={`${appItem.value}:${appItem.fsName}`}
+                                type="button"
+                                role="option"
+                                aria-selected={excluded}
+                                disabled={saving}
+                                title={
+                                  showFsSub ? `${appItem.name} (${appItem.fsName})` : appItem.name
+                                }
+                                className={`${styles.appPickerItem} ${
+                                  excluded ? styles.appPickerItemSelected : ''
+                                }`}
+                                onClick={() => void handleToggleInstalledApp(appItem)}
+                              >
+                                <span className={styles.appPickerLeft}>
+                                  {appItem.iconDataUrl ? (
+                                    <img
+                                      src={appItem.iconDataUrl}
+                                      alt=""
+                                      className={styles.appPickerIcon}
+                                      aria-hidden="true"
+                                    />
+                                  ) : (
+                                    <span
+                                      className={styles.appPickerIconFallback}
+                                      aria-hidden="true"
+                                    >
+                                      {appItem.name.slice(0, 1).toUpperCase()}
+                                    </span>
+                                  )}
+                                  <span className={styles.appPickerNames}>
+                                    <span className={styles.appPickerTitle}>{appItem.name}</span>
+                                  </span>
+                                </span>
+                                {excluded && (
+                                  <span
+                                    className={styles.appPickerStatus}
+                                    aria-label={isZh ? '已排除' : 'Excluded'}
+                                  >
+                                    ✓
+                                  </span>
+                                )}
+                              </button>
+                            )
+                          })}
+                        </div>
+                        {q && !hasExactMatch && (
+                          <div className={styles.appPickerCustomRow}>
+                            <button
+                              type="button"
+                              className={`${styles.btn} ${styles.btnSm}`}
+                              disabled={saving}
+                              onClick={() =>
+                                void handleAddCustomExcludedFromQuery(excludedAppQuery)
+                              }
+                            >
+                              {isZh
+                                ? `+ 按名称 / 包名排除「${excludedAppQuery.trim()}」`
+                                : `+ Exclude "${excludedAppQuery.trim()}"`}
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )
+                  })()}
+                </div>
               </div>
             </section>
           </>
@@ -1208,8 +1264,34 @@ export function SettingsSurface({
                       <button
                         type="button"
                         className={`${styles.btn} ${styles.btnSm}`}
-                        disabled={globalStats.totalRequests === 0 || resettingUsage}
-                        onClick={() => setConfirmResetUsageOpen(true)}
+                        disabled={globalStats.totalRequests === 0 || confirmBusy}
+                        onClick={() =>
+                          setPendingConfirm({
+                            title: isZh
+                              ? '确认清零全局使用量统计？'
+                              : 'Reset Global Usage Statistics?',
+                            description: isZh
+                              ? '此操作将永久清空所有模型已累计的请求次数、成功/失败计数与 Token 消耗记录，且无法恢复。'
+                              : 'This permanently clears cumulative requests, success/failure counts, and token usage across all models.',
+                            confirmLabel: isZh ? '确认清零' : 'Confirm Reset',
+                            onConfirm: async () => {
+                              try {
+                                await window.glossae.invoke('model:resetUsage', {})
+                                setModelUsage({})
+                                showToast(
+                                  'success',
+                                  isZh ? '已清零全局使用量统计' : 'Global usage statistics reset',
+                                )
+                              } catch (err) {
+                                const appErr = err as AppError
+                                showToast(
+                                  'error',
+                                  appErr.message ?? (isZh ? '清零失败' : 'Reset failed'),
+                                )
+                              }
+                            },
+                          })
+                        }
                       >
                         {isZh ? '清零统计' : 'Reset Stats'}
                       </button>
@@ -1285,6 +1367,23 @@ export function SettingsSurface({
                   {isZh
                     ? '流式输出（生成过程中逐字实时展示回答；关闭后等待整段完成后一次显示）'
                     : 'Streaming output (display answer incrementally while generating)'}
+                </span>
+              </label>
+
+              <label className={styles.checkboxRow}>
+                <input
+                  type="checkbox"
+                  checked={settings.deepThinking}
+                  onChange={(e) => {
+                    const nextThinking = e.target.checked
+                    setSettings({ ...settings, deepThinking: nextThinking })
+                    void savePatch({ deepThinking: nextThinking })
+                  }}
+                />
+                <span>
+                  {isZh
+                    ? '深度思考模式（关闭后向 DeepSeek 等支持思考切换的模型请求快速直出答案；开启后展示完整思考过程）'
+                    : 'Deep thinking mode (disable for faster direct answers on thinking-capable models like DeepSeek)'}
                 </span>
               </label>
 
@@ -1443,7 +1542,20 @@ export function SettingsSurface({
                               type="button"
                               className={`${styles.btn} ${styles.btnSm} ${styles.btnDanger}`}
                               disabled={saving}
-                              onClick={() => void handleDeleteProfile(profile)}
+                              onClick={() =>
+                                setPendingConfirm({
+                                  title: isZh
+                                    ? `确认删除模型「${profile.name}」？`
+                                    : `Delete "${profile.name}"?`,
+                                  description: isZh
+                                    ? `将移除模型配置「${profile.name}」（${profile.model}）及其本地加密保存的 API 密钥，且无法恢复。`
+                                    : `Removes model "${profile.name}" (${profile.model}) and its locally encrypted API key.`,
+                                  confirmLabel: isZh ? '确认删除' : 'Confirm Delete',
+                                  onConfirm: async () => {
+                                    await handleDeleteProfile(profile)
+                                  },
+                                })
+                              }
                             >
                               {t.app.delete}
                             </button>
@@ -1899,7 +2011,18 @@ export function SettingsSurface({
                             type="button"
                             className={`${styles.btn} ${styles.btnSm}`}
                             disabled={saving}
-                            onClick={() => void savePatch({ webSearchApiKeyWrite: { apiKey: '' } })}
+                            onClick={() =>
+                              setPendingConfirm({
+                                title: isZh ? '确认清除联网搜索密钥？' : 'Clear Web Search Key?',
+                                description: isZh
+                                  ? '清除后当前联网搜索服务商的 API 密钥将从本机移除，需重新填写后方可继续使用需鉴权的检索服务。'
+                                  : 'Removes the saved web search API key from local storage.',
+                                confirmLabel: isZh ? '确认清除' : 'Confirm Clear',
+                                onConfirm: async () => {
+                                  await savePatch({ webSearchApiKeyWrite: { apiKey: '' } })
+                                },
+                              })
+                            }
                           >
                             {isZh ? '清除密钥' : 'Clear Key'}
                           </button>
@@ -2015,12 +2138,28 @@ export function SettingsSurface({
                       type="button"
                       className={`${styles.btn} ${styles.btnSm} ${styles.btnDanger}`}
                       onClick={() =>
-                        void savePatch({
-                          search: {
-                            engines: settings.search.engines.filter(
-                              (item) => item.id !== engine.id,
-                            ),
-                            activeEngineId: settings.search.activeEngineId,
+                        setPendingConfirm({
+                          title: isZh
+                            ? `确认删除搜索引擎「${engine.name}」？`
+                            : `Delete Search Engine "${engine.name}"?`,
+                          description: isZh
+                            ? `将从自定义引擎列表中永久移除「${engine.name}」（${engine.template}）。`
+                            : `Permanently removes "${engine.name}" (${engine.template}) from your search engines.`,
+                          confirmLabel: isZh ? '确认删除' : 'Confirm Delete',
+                          onConfirm: async () => {
+                            const latest = settingsRef.current
+                            if (!latest) return
+                            await savePatch({
+                              search: {
+                                engines: latest.search.engines.filter(
+                                  (item) => item.id !== engine.id,
+                                ),
+                                activeEngineId:
+                                  latest.search.activeEngineId === engine.id
+                                    ? null
+                                    : latest.search.activeEngineId,
+                              },
+                            })
                           },
                         })
                       }
@@ -2036,20 +2175,29 @@ export function SettingsSurface({
                   type="button"
                   className={styles.btn}
                   disabled={saving}
-                  onClick={async () => {
-                    try {
-                      await window.glossae.invoke('search:clearData')
-                      showToast(
-                        'success',
-                        isZh
-                          ? '已清除独立搜索会话数据（保留引擎列表与默认引擎）'
-                          : 'Search session data cleared',
-                      )
-                    } catch (err) {
-                      const appErr = err as AppError
-                      showToast('error', appErr.message ?? '清除失败')
-                    }
-                  }}
+                  onClick={() =>
+                    setPendingConfirm({
+                      title: isZh ? '确认清除搜索会话数据？' : 'Clear Search Session Data?',
+                      description: isZh
+                        ? '将清除悬浮搜索窗口内的 Cookie、登录状态与页面缓存；搜索引擎列表与默认引擎配置会保留。'
+                        : 'Clears cookies, login state, and cache in the floating search window while keeping your search engines.',
+                      confirmLabel: isZh ? '确认清除' : 'Confirm Clear',
+                      onConfirm: async () => {
+                        try {
+                          await window.glossae.invoke('search:clearData')
+                          showToast(
+                            'success',
+                            isZh
+                              ? '已清除独立搜索会话数据（保留引擎列表与默认引擎）'
+                              : 'Search session data cleared',
+                          )
+                        } catch (err) {
+                          const appErr = err as AppError
+                          showToast('error', appErr.message ?? '清除失败')
+                        }
+                      },
+                    })
+                  }
                 >
                   {t.search.clearData}
                 </button>
@@ -2111,6 +2259,31 @@ export function SettingsSurface({
                   }}
                 />
               </div>
+
+              <label className={styles.checkboxRow}>
+                <input
+                  type="checkbox"
+                  checked={settings.knowledge.autoApproveHighConfidence}
+                  onChange={(e) => {
+                    const nextKnowledge = {
+                      ...settings.knowledge,
+                      autoApproveHighConfidence: e.target.checked,
+                    }
+                    setSettings({ ...settings, knowledge: nextKnowledge })
+                    void savePatch({ knowledge: nextKnowledge })
+                  }}
+                />
+                <span>
+                  {isZh
+                    ? '高置信度词条自动写入术语库'
+                    : 'Auto-save high-confidence entries to glossary'}
+                </span>
+              </label>
+              <span className={styles.hint}>
+                {isZh
+                  ? '开启后，模型判定置信度为 high 且通过原文依据校验的词条将自动收录进术语库（同步写入已启用的 Obsidian）；medium 与 low 仍进入待审核队列。'
+                  : 'When enabled, entries rated high confidence with verified evidence are written directly to the glossary (and Obsidian if enabled); medium and low entries stay in the review queue.'}
+              </span>
             </section>
 
             <section className={styles.card}>
@@ -2312,6 +2485,284 @@ export function SettingsSurface({
           </>
         )}
 
+        {section === 'conversations' && (
+          <>
+            <section className={styles.card}>
+              <h2 className={styles.sectionTitle}>
+                {isZh ? '会话留档与本地历史' : 'Conversation Archive'}
+              </h2>
+              <span className={styles.hint}>
+                {isZh
+                  ? '自动将悬浮窗中的划词解释、截图提问与页面解读保存到主窗口左侧历史列表，所有数据仅存于本地应用目录。'
+                  : 'Automatically archive floating inquiries to the main workspace sidebar. Stored strictly on your local machine.'}
+              </span>
+              <label className={styles.checkboxRow}>
+                <input
+                  type="checkbox"
+                  checked={settings.archive.enabled}
+                  onChange={(e) => {
+                    const nextArchive = { ...settings.archive, enabled: e.target.checked }
+                    setSettings({ ...settings, archive: nextArchive })
+                    void savePatch({ archive: nextArchive })
+                  }}
+                />
+                <span>
+                  {isZh
+                    ? '自动留档每次悬浮窗询问到历史会话列表'
+                    : 'Auto-archive floating inquiries to conversation history'}
+                </span>
+              </label>
+              <label className={styles.checkboxRow}>
+                <input
+                  type="checkbox"
+                  disabled={!settings.archive.enabled}
+                  checked={settings.archive.saveCaptureImages}
+                  onChange={(e) => {
+                    const nextArchive = {
+                      ...settings.archive,
+                      saveCaptureImages: e.target.checked,
+                    }
+                    setSettings({ ...settings, archive: nextArchive })
+                    void savePatch({ archive: nextArchive })
+                  }}
+                />
+                <span>
+                  {isZh
+                    ? '留档时保存截图图片至本地（删除会话或清空历史时同步删除）'
+                    : 'Save captured screenshots locally (deleted when conversation is removed)'}
+                </span>
+              </label>
+              <div className={styles.actions}>
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnSm} ${styles.btnDanger}`}
+                  disabled={saving}
+                  onClick={() =>
+                    setPendingConfirm({
+                      title: isZh ? '确认清空全部历史会话？' : 'Clear Active History?',
+                      description: isZh
+                        ? '此操作将永久删除左侧列表中的全部未归档历史会话及对应本地截图资产，且无法恢复；下方已归档会话会完整保留。'
+                        : 'This permanently deletes all unarchived conversation history and local screenshot assets. Archived conversations below remain intact.',
+                      confirmLabel: isZh ? '确认清空' : 'Confirm Clear',
+                      onConfirm: async () => {
+                        try {
+                          await window.glossae.invoke('conversations:clear', { scope: 'active' })
+                          showToast(
+                            'success',
+                            isZh
+                              ? '已清空未归档的历史会话（已归档会话已保留）'
+                              : 'Active conversation history cleared (archived kept)',
+                          )
+                        } catch (err) {
+                          const appErr = err as AppError
+                          showToast('error', appErr.message ?? '清空失败')
+                        }
+                      },
+                    })
+                  }
+                >
+                  {isZh ? '清空全部历史会话' : 'Clear All Conversations'}
+                </button>
+              </div>
+            </section>
+
+            <section className={styles.card}>
+              <div className={styles.profileHeader}>
+                <h2 className={styles.sectionTitle}>
+                  {isZh
+                    ? `已归档会话 (${archivedConversations.length})`
+                    : `Archived Conversations (${archivedConversations.length})`}
+                </h2>
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnSm} ${styles.btnDanger}`}
+                  disabled={archivedConversations.length === 0 || saving}
+                  onClick={() =>
+                    setPendingConfirm({
+                      title: isZh ? '确认清空全部已归档会话？' : 'Delete All Archived?',
+                      description: isZh
+                        ? `此操作将永久删除全部 ${archivedConversations.length} 条已归档会话及其截图资产，且无法恢复；左侧活跃历史会话会完整保留。`
+                        : `Permanently deletes all ${archivedConversations.length} archived conversations and their local screenshots. Active conversations remain untouched.`,
+                      confirmLabel: isZh ? '确认全部删除' : 'Delete All Archived',
+                      onConfirm: async () => {
+                        try {
+                          await window.glossae.invoke('conversations:clear', {
+                            scope: 'archived',
+                          })
+                          setArchivedConversations([])
+                          showToast(
+                            'success',
+                            isZh
+                              ? '已清空全部已归档会话'
+                              : 'All archived conversations permanently deleted',
+                          )
+                        } catch (err) {
+                          const appErr = err as AppError
+                          showToast('error', appErr.message ?? '删除失败')
+                        }
+                      },
+                    })
+                  }
+                >
+                  {isZh ? '全部删除' : 'Delete All'}
+                </button>
+              </div>
+              <span className={styles.hint}>
+                {isZh
+                  ? '在主工作台归档的会话会保留在此处，可随时恢复至左侧列表，或永久删除单条与全部归档记录。'
+                  : 'Conversations archived from the workspace are stored here. Restore them anytime or permanently delete them.'}
+              </span>
+
+              {archivedConversations.length > 0 && (
+                <input
+                  type="search"
+                  className={styles.input}
+                  aria-label={isZh ? '搜索已归档会话' : 'Search archived conversations'}
+                  placeholder={
+                    isZh ? '按标题或来源筛选已归档会话…' : 'Filter archived by title or app…'
+                  }
+                  value={archivedSearch}
+                  onChange={(e) => setArchivedSearch(e.target.value)}
+                />
+              )}
+
+              {(() => {
+                const q = archivedSearch.trim().toLowerCase()
+                const filtered = q
+                  ? archivedConversations.filter(
+                      (c) =>
+                        c.title.toLowerCase().includes(q) ||
+                        (c.sourceApp ?? '').toLowerCase().includes(q),
+                    )
+                  : archivedConversations
+
+                if (archivedConversations.length === 0) {
+                  return (
+                    <div className={styles.archivedEmpty}>
+                      {isZh ? '暂无已归档会话' : 'No archived conversations'}
+                    </div>
+                  )
+                }
+                if (filtered.length === 0) {
+                  return (
+                    <div className={styles.archivedEmpty}>
+                      {isZh ? '未找到匹配的已归档会话' : 'No matching archived conversations'}
+                    </div>
+                  )
+                }
+                return (
+                  <div className={styles.archivedList}>
+                    {filtered.map((item) => {
+                      const archivedTime = item.archivedAt
+                        ? new Date(item.archivedAt).toLocaleString(locale, {
+                            month: '2-digit',
+                            day: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })
+                        : ''
+                      return (
+                        <div key={item.id} className={styles.archivedRow}>
+                          <div className={styles.archivedInfo}>
+                            <div className={styles.archivedTitleRow}>
+                              <span className={styles.archivedTitle}>{item.title}</span>
+                              <span className={styles.badge}>
+                                {formatArchiveOriginLabel(item.origin, isZh)}
+                              </span>
+                            </div>
+                            <div className={styles.archivedMeta}>
+                              <span>
+                                {isZh ? `${item.turnCount} 轮对话` : `${item.turnCount} turns`}
+                              </span>
+                              {item.sourceApp && (
+                                <>
+                                  <span>·</span>
+                                  <span>{item.sourceApp}</span>
+                                </>
+                              )}
+                              {archivedTime && (
+                                <>
+                                  <span>·</span>
+                                  <span>
+                                    {isZh ? `归档于 ${archivedTime}` : `Archived ${archivedTime}`}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                          <div className={styles.actions}>
+                            <button
+                              type="button"
+                              className={`${styles.btn} ${styles.btnSm}`}
+                              disabled={saving}
+                              onClick={async () => {
+                                try {
+                                  await window.glossae.invoke('conversations:restore', {
+                                    conversationId: item.id,
+                                  })
+                                  setArchivedConversations((prev) =>
+                                    prev.filter((c) => c.id !== item.id),
+                                  )
+                                  showToast(
+                                    'success',
+                                    isZh
+                                      ? `已恢复会话：${item.title}`
+                                      : `Restored conversation: ${item.title}`,
+                                  )
+                                } catch (err) {
+                                  const appErr = err as AppError
+                                  showToast('error', appErr.message ?? '恢复失败')
+                                }
+                              }}
+                            >
+                              {isZh ? '恢复' : 'Restore'}
+                            </button>
+                            <button
+                              type="button"
+                              className={`${styles.btn} ${styles.btnSm} ${styles.btnDanger}`}
+                              disabled={saving}
+                              onClick={() =>
+                                setPendingConfirm({
+                                  title: isZh ? '确认永久删除该会话？' : 'Delete Conversation?',
+                                  description: isZh
+                                    ? `将永久删除已归档会话「${item.title}」及其关联截图资产，且无法恢复。`
+                                    : `Permanently deletes "${item.title}" and any saved screenshots.`,
+                                  confirmLabel: isZh ? '确认删除' : 'Confirm Delete',
+                                  onConfirm: async () => {
+                                    try {
+                                      await window.glossae.invoke('conversations:delete', {
+                                        conversationId: item.id,
+                                      })
+                                      setArchivedConversations((prev) =>
+                                        prev.filter((c) => c.id !== item.id),
+                                      )
+                                      showToast(
+                                        'success',
+                                        isZh
+                                          ? `已永久删除会话：${item.title}`
+                                          : `Permanently deleted: ${item.title}`,
+                                      )
+                                    } catch (err) {
+                                      const appErr = err as AppError
+                                      showToast('error', appErr.message ?? '删除失败')
+                                    }
+                                  },
+                                })
+                              }
+                            >
+                              {isZh ? '永久删除' : 'Delete Permanently'}
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )
+              })()}
+            </section>
+          </>
+        )}
+
         {section === 'shortcuts' && (
           <section className={styles.card}>
             <div className={styles.profileHeader}>
@@ -2432,6 +2883,9 @@ export function SettingsSurface({
               </span>
               <span className={styles.badge}>{t.about.license}: MIT</span>
               <span className={styles.badge}>Config v{settings.configVersion}</span>
+              <span className={styles.badge}>
+                {t.general.singleInstance}: {t.general.singleInstanceAlwaysOn}
+              </span>
             </div>
             <div className={styles.actions}>
               <button
@@ -2481,89 +2935,32 @@ export function SettingsSurface({
         />
       )}
 
-      {confirmResetUsageOpen && (
-        <div
-          className={styles.modalOverlay}
-          role="presentation"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && !resettingUsage) {
-              setConfirmResetUsageOpen(false)
-            }
-          }}
-        >
-          <div
-            className={styles.modalDialog}
-            style={{ maxWidth: 440 }}
-            role="alertdialog"
-            aria-modal="true"
-            aria-label={isZh ? '确认清零统计' : 'Confirm Reset Usage'}
-          >
-            <div className={styles.modalHeader}>
-              <h3 className={styles.modalTitle}>
-                {isZh ? '确认清零全局使用量统计？' : 'Reset Global Usage Statistics?'}
-              </h3>
-              <button
-                type="button"
-                className={styles.modalClose}
-                aria-label={t.app.close}
-                disabled={resettingUsage}
-                onClick={() => setConfirmResetUsageOpen(false)}
-              >
-                ×
-              </button>
-            </div>
-            <div className={styles.modalBody}>
-              <p
-                style={{ margin: 0, fontSize: 13.5, lineHeight: 1.6, color: 'var(--text-primary)' }}
-              >
-                {isZh
-                  ? '此操作将永久清空所有模型已累计的请求次数、成功/失败计数与 Token 消耗记录，且无法恢复。'
-                  : 'This permanently clears cumulative requests, success/failure counts, and token usage across all models. This action cannot be undone.'}
-              </p>
-            </div>
-            <div className={styles.modalFooter}>
-              <button
-                type="button"
-                className={styles.btn}
-                disabled={resettingUsage}
-                onClick={() => setConfirmResetUsageOpen(false)}
-              >
-                {t.app.cancel}
-              </button>
-              <button
-                type="button"
-                className={`${styles.btn} ${styles.btnDanger}`}
-                disabled={resettingUsage}
-                onClick={async () => {
-                  setResettingUsage(true)
-                  try {
-                    await window.glossae.invoke('model:resetUsage', {})
-                    setModelUsage({})
-                    setConfirmResetUsageOpen(false)
-                    showToast(
-                      'success',
-                      isZh ? '已清零全局使用量统计' : 'Global usage statistics reset',
-                    )
-                  } catch (err) {
-                    const appErr = err as AppError
-                    showToast('error', appErr.message ?? (isZh ? '清零失败' : 'Reset failed'))
-                  } finally {
-                    setResettingUsage(false)
-                  }
-                }}
-              >
-                {resettingUsage
-                  ? isZh
-                    ? '清零中…'
-                    : 'Resetting…'
-                  : isZh
-                    ? '确认清零'
-                    : 'Confirm Reset'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmDialog
+        open={Boolean(pendingConfirm)}
+        title={pendingConfirm?.title ?? ''}
+        description={pendingConfirm?.description ?? ''}
+        confirmLabel={
+          confirmBusy
+            ? isZh
+              ? '处理中…'
+              : 'Working…'
+            : (pendingConfirm?.confirmLabel ?? t.app.delete)
+        }
+        cancelLabel={t.app.cancel}
+        busy={confirmBusy}
+        onCancel={() => {
+          if (!confirmBusy) setPendingConfirm(null)
+        }}
+        onConfirm={() => {
+          if (!pendingConfirm || confirmBusy) return
+          const action = pendingConfirm.onConfirm
+          setConfirmBusy(true)
+          void action().finally(() => {
+            setConfirmBusy(false)
+            setPendingConfirm(null)
+          })
+        }}
+      />
 
       {statusMessage && (
         <div className={styles.toastContainer}>

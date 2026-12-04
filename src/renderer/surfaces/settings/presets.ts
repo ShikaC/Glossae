@@ -22,15 +22,6 @@ export const TRANSLATION_LANGUAGE_PRESETS: readonly SelectPresetOption<string>[]
   { value: 'es-ES', labelZh: 'Español (es-ES)', labelEn: 'Spanish (es-ES)' },
 ]
 
-export const COMMON_EXCLUDED_APPS: readonly SelectPresetOption<string>[] = [
-  { value: '1Password', labelZh: '1Password（密码管理）', labelEn: '1Password' },
-  { value: 'Bitwarden', labelZh: 'Bitwarden（密码管理）', labelEn: 'Bitwarden' },
-  { value: 'Keychain Access', labelZh: '钥匙串访问 (Keychain Access)', labelEn: 'Keychain Access' },
-  { value: 'Terminal', labelZh: '终端 (Terminal)', labelEn: 'Terminal' },
-  { value: 'iTerm2', labelZh: 'iTerm2', labelEn: 'iTerm2' },
-  { value: 'WeChat', labelZh: '微信 (WeChat)', labelEn: 'WeChat' },
-]
-
 export interface ProviderPreset {
   id: string
   labelZh: string
