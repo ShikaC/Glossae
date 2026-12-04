@@ -84,6 +84,16 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     maxOutputTokens: 4096,
   },
   {
+    id: 'opencode-zen',
+    labelZh: 'OpenCode Zen',
+    labelEn: 'OpenCode Zen',
+    protocol: 'openai',
+    baseUrl: 'https://opencode.ai/zen/v1',
+    defaultModel: 'deepseek-v4.1-flash',
+    contextWindow: 1048576,
+    maxOutputTokens: 4096,
+  },
+  {
     id: 'anthropic',
     labelZh: 'Anthropic Claude',
     labelEn: 'Anthropic Claude',

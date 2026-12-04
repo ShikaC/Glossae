@@ -264,6 +264,7 @@
   font-size: 13px;
   font-weight: 500;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .btnSm {
@@ -319,11 +320,47 @@
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
+  transition:
+    border-color 120ms ease,
+    background 120ms ease,
+    opacity 120ms ease,
+    box-shadow 120ms ease;
 }
 
 .modelRowActive {
   border-color: var(--accent);
   background: var(--accent-soft);
+}
+
+.modelRowDraggable {
+  cursor: grab;
+}
+
+.modelRowDraggable:active {
+  cursor: grabbing;
+}
+
+.modelRowDragging {
+  opacity: 0.45;
+}
+
+.modelRowDragOver {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.dragHandle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  padding: 2px 0;
+  cursor: grab;
+}
+
+.modelRowDraggable:hover .dragHandle {
+  color: var(--text-secondary);
 }
 
 .modelInfo {
@@ -372,6 +409,8 @@
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .badgeActive {
@@ -431,6 +470,8 @@
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .chip:hover {
@@ -454,6 +495,8 @@
   background: var(--bg-subtle);
   color: var(--text-primary);
   font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .chipRemove {
@@ -492,23 +535,53 @@
   color: var(--text-primary);
 }
 
-/* 快捷键录制按钮 */
+/* 快捷键单行左右布局与按键录制框 */
+.shortcutList {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.shortcutRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.shortcutRow:last-child {
+  border-bottom: 0;
+  padding-bottom: 2px;
+}
+
+.shortcutLabel {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
 .recorderRow {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .recorderBtn {
-  flex: 1;
-  padding: 8px 12px;
+  min-width: 168px;
+  padding: 7px 14px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   background: var(--bg-subtle);
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 13px;
-  text-align: left;
+  text-align: center;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -517,6 +590,7 @@
 }
 
 .recorderBtnRecording {
+  min-width: 240px;
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent);
@@ -803,4 +877,186 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* 已归档会话管理列表 */
+.archivedSection {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  margin-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.archivedSectionHeader {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.archivedSectionTitle {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.archivedEmpty {
+  padding: 14px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-subtle);
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.archivedList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.archivedRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+}
+
+.archivedInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.archivedTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.archivedTitle {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.archivedMeta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* 模型编辑弹窗：实时关键词筛选与即点即选列表 */
+.modelPickerBox {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-app);
+  overflow: hidden;
+}
+
+.modelPickerHeader {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.modelPickerSearch {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-app);
+  color: var(--text-primary);
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.modelPickerSearch:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.modelPickerCount {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.modelPickerList {
+  display: flex;
+  flex-direction: column;
+  max-height: 184px;
+  overflow-y: auto;
+  padding: 4px;
+  gap: 2px;
+}
+
+.modelPickerItem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  padding: 6px 8px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 100ms ease;
+}
+
+.modelPickerItem:hover {
+  background: var(--bg-hover);
+}
+
+.modelPickerItemActive {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.modelPickerCode {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelPickerCheck {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.modelPickerEmpty {
+  padding: 14px 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
 }

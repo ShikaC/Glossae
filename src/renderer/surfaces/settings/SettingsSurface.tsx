@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
-  createEmptyModelUsageStats,
+  aggregateModelUsage,
+  buildOrderedModelFailoverChain,
   DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
   formatTokenCount,
   MODEL_PROFILE_DEFAULTS,
@@ -8,6 +9,8 @@ import {
 import type {
   AppError,
   AppSettingsView,
+  ArchivedConversationOrigin,
+  ArchivedConversationSummary,
   ModelProfileInput,
   ModelProfileView,
   ModelUsageStats,
@@ -113,6 +116,22 @@ function formatPermissionBadge(
   }
 }
 
+function formatArchiveOriginLabel(origin: ArchivedConversationOrigin, isZh: boolean): string {
+  switch (origin) {
+    case 'capture':
+      return isZh ? '截图' : 'Capture'
+    case 'link':
+      return isZh ? '链接' : 'Link'
+    case 'page':
+      return isZh ? '页面' : 'Page'
+    case 'chat':
+      return isZh ? '对话' : 'Chat'
+    case 'selection':
+    default:
+      return isZh ? '划词' : 'Selection'
+  }
+}
+
 type ShortcutField = 'triggerToolbar' | 'capture' | 'closePanel'
 
 export interface SettingsSurfaceProps {
@@ -156,6 +175,13 @@ export function SettingsSurface({
   } | null>(null)
   const [fetchedModels, setFetchedModels] = useState<Record<string, string[]>>({})
   const [modelUsage, setModelUsage] = useState<Record<string, ModelUsageStats>>({})
+  const [confirmResetUsageOpen, setConfirmResetUsageOpen] = useState(false)
+  const [resettingUsage, setResettingUsage] = useState(false)
+  const [draggingProfileId, setDraggingProfileId] = useState<string | null>(null)
+  const [dragOverProfileId, setDragOverProfileId] = useState<string | null>(null)
+  const [archivedConversations, setArchivedConversations] = useState<ArchivedConversationSummary[]>(
+    [],
+  )
 
   // 低频自定义输入辅助状态
   const [customTargetLangMode, setCustomTargetLangMode] = useState(false)
@@ -168,6 +194,18 @@ export function SettingsSurface({
   const [webSearchApiKeyInput, setWebSearchApiKeyInput] = useState('')
   const [testingWebSearch, setTestingWebSearch] = useState(false)
   const [recordingShortcut, setRecordingShortcut] = useState<ShortcutField | null>(null)
+
+  useEffect(() => {
+    if (!confirmResetUsageOpen) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
+      if (e.key === 'Escape' && !resettingUsage) {
+        setConfirmResetUsageOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [confirmResetUsageOpen, resettingUsage])
 
   const isMac = window.glossae.getMeta().platform === 'darwin'
 
@@ -192,19 +230,30 @@ export function SettingsSurface({
     }
   }, [])
 
+  const refreshArchivedConversations = useCallback(async () => {
+    try {
+      const list = await window.glossae.invoke('conversations:list', { archived: true })
+      setArchivedConversations(list)
+    } catch {
+      // 忽略归档列表瞬时读取异常
+    }
+  }, [])
+
   useEffect(() => {
     let active = true
     async function load() {
       try {
-        const [view, perm, usageRes] = await Promise.all([
+        const [view, perm, usageRes, archivedList] = await Promise.all([
           window.glossae.invoke('settings:get'),
           window.glossae.invoke('permission:status'),
           window.glossae.invoke('model:getUsage'),
+          window.glossae.invoke('conversations:list', { archived: true }),
         ])
         if (!active) return
         setSettings(view)
         setPermissions(perm)
         setModelUsage(usageRes.byProfile)
+        setArchivedConversations(archivedList)
         setCustomTargetLangMode(
           !TRANSLATION_LANGUAGE_PRESETS.some((p) => p.value === view.translationTargetLanguage),
         )
@@ -229,21 +278,38 @@ export function SettingsSurface({
       selectSection(nextSection)
     })
 
+    const unsubscribeConversations = window.glossae.on('conversations:changed', () => {
+      void refreshArchivedConversations()
+    })
+
     const onFocus = () => {
       void refreshModelUsage()
+      void refreshArchivedConversations()
     }
     window.addEventListener('focus', onFocus)
 
     return () => {
       active = false
       unsubscribe()
+      unsubscribeConversations()
       window.removeEventListener('focus', onFocus)
     }
-  }, [showToast, refreshModelUsage, selectSection])
+  }, [showToast, refreshModelUsage, refreshArchivedConversations, selectSection])
 
   useEffect(() => {
-    if (section !== 'model') return
     let active = true
+    if (section === 'general') {
+      void window.glossae
+        .invoke('conversations:list', { archived: true })
+        .then((list) => {
+          if (active) setArchivedConversations(list)
+        })
+        .catch(() => undefined)
+      return () => {
+        active = false
+      }
+    }
+    if (section !== 'model') return
     void window.glossae
       .invoke('model:getUsage')
       .then((res) => {
@@ -326,7 +392,7 @@ export function SettingsSurface({
       name: isZh ? '新模型' : 'New Model',
       protocol: 'openai',
       baseUrl: 'https://api.openai.com/v1',
-      model: 'gpt-4o-mini',
+      model: '',
       contextWindow: MODEL_PROFILE_DEFAULTS.contextWindow,
       maxOutputTokens: MODEL_PROFILE_DEFAULTS.maxOutputTokens,
       vision: MODEL_PROFILE_DEFAULTS.vision,
@@ -385,11 +451,14 @@ export function SettingsSurface({
 
   async function handleDeleteProfile(profile: ModelProfileView): Promise<void> {
     if (!settings) return
-    const remaining = settings.profiles.filter((p) => p.id !== profile.id)
-    const nextActive = settings.activeProfileId === profile.id ? null : settings.activeProfileId
+    const orderedRemaining = buildOrderedModelFailoverChain(
+      settings.profiles.filter((p) => p.id !== profile.id),
+      settings.activeProfileId,
+    )
+    const nextActive = orderedRemaining[0]?.id ?? null
     await savePatch(
       {
-        profiles: remaining.map(toProfileInput),
+        profiles: orderedRemaining.map(toProfileInput),
         activeProfileId: nextActive,
       },
       isZh ? `已删除模型：${profile.name}` : `Deleted model: ${profile.name}`,
@@ -951,6 +1020,7 @@ export function SettingsSurface({
                   onClick={async () => {
                     try {
                       await window.glossae.invoke('conversations:clear')
+                      setArchivedConversations([])
                       showToast(
                         'success',
                         isZh
@@ -966,67 +1036,138 @@ export function SettingsSurface({
                   {isZh ? '清空全部历史会话' : 'Clear All Conversations'}
                 </button>
               </div>
+
+              <div className={styles.archivedSection}>
+                <div className={styles.archivedSectionHeader}>
+                  <strong className={styles.archivedSectionTitle}>
+                    {isZh
+                      ? `已归档会话 (${archivedConversations.length})`
+                      : `Archived Conversations (${archivedConversations.length})`}
+                  </strong>
+                  <span className={styles.hint}>
+                    {isZh
+                      ? '在主工作台归档的会话会保留在此处，可随时恢复至左侧列表或永久删除。'
+                      : 'Archived conversations stay here and can be restored or permanently deleted.'}
+                  </span>
+                </div>
+
+                {archivedConversations.length === 0 ? (
+                  <div className={styles.archivedEmpty}>
+                    {isZh ? '暂无已归档会话' : 'No archived conversations'}
+                  </div>
+                ) : (
+                  <div className={styles.archivedList}>
+                    {archivedConversations.map((item) => {
+                      const archivedTime = item.archivedAt
+                        ? new Date(item.archivedAt).toLocaleString(locale, {
+                            month: '2-digit',
+                            day: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })
+                        : ''
+                      return (
+                        <div key={item.id} className={styles.archivedRow}>
+                          <div className={styles.archivedInfo}>
+                            <div className={styles.archivedTitleRow}>
+                              <span className={styles.archivedTitle}>{item.title}</span>
+                              <span className={styles.badge}>
+                                {formatArchiveOriginLabel(item.origin, isZh)}
+                              </span>
+                            </div>
+                            <div className={styles.archivedMeta}>
+                              <span>
+                                {isZh ? `${item.turnCount} 轮对话` : `${item.turnCount} turns`}
+                              </span>
+                              {item.sourceApp && (
+                                <>
+                                  <span>·</span>
+                                  <span>{item.sourceApp}</span>
+                                </>
+                              )}
+                              {archivedTime && (
+                                <>
+                                  <span>·</span>
+                                  <span>
+                                    {isZh ? `归档于 ${archivedTime}` : `Archived ${archivedTime}`}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                          <div className={styles.actions}>
+                            <button
+                              type="button"
+                              className={`${styles.btn} ${styles.btnSm}`}
+                              disabled={saving}
+                              onClick={async () => {
+                                try {
+                                  await window.glossae.invoke('conversations:restore', {
+                                    conversationId: item.id,
+                                  })
+                                  setArchivedConversations((prev) =>
+                                    prev.filter((c) => c.id !== item.id),
+                                  )
+                                  showToast(
+                                    'success',
+                                    isZh
+                                      ? `已恢复会话：${item.title}`
+                                      : `Restored conversation: ${item.title}`,
+                                  )
+                                } catch (err) {
+                                  const appErr = err as AppError
+                                  showToast('error', appErr.message ?? '恢复失败')
+                                }
+                              }}
+                            >
+                              {isZh ? '恢复' : 'Restore'}
+                            </button>
+                            <button
+                              type="button"
+                              className={`${styles.btn} ${styles.btnSm} ${styles.btnDanger}`}
+                              disabled={saving}
+                              onClick={async () => {
+                                try {
+                                  await window.glossae.invoke('conversations:delete', {
+                                    conversationId: item.id,
+                                  })
+                                  setArchivedConversations((prev) =>
+                                    prev.filter((c) => c.id !== item.id),
+                                  )
+                                  showToast(
+                                    'success',
+                                    isZh
+                                      ? `已永久删除会话：${item.title}`
+                                      : `Permanently deleted: ${item.title}`,
+                                  )
+                                } catch (err) {
+                                  const appErr = err as AppError
+                                  showToast('error', appErr.message ?? '删除失败')
+                                }
+                              }}
+                            >
+                              {isZh ? '永久删除' : 'Delete Permanently'}
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
             </section>
           </>
         )}
 
         {section === 'model' && (
-          <section className={styles.card}>
-            <div className={styles.profileHeader}>
-              <h2 className={styles.sectionTitle}>{t.model.profilesTitle}</h2>
-              <button
-                type="button"
-                className={`${styles.btn} ${styles.btnPrimary}`}
-                onClick={handleOpenCreateModel}
-              >
-                {t.model.addProfile}
-              </button>
-            </div>
-
-            <div className={styles.field}>
-              <span className={styles.label}>{t.model.activeProfile}</span>
-              <DropdownSelect
-                ariaLabel={t.model.activeProfile}
-                value={settings.activeProfileId ?? ''}
-                options={[
-                  { value: '', label: t.model.noActiveProfile },
-                  ...settings.profiles.map((p) => ({
-                    value: p.id,
-                    label: `${p.name} (${p.model})`,
-                  })),
-                ]}
-                onChange={(val) => {
-                  const nextId = val ? val : null
-                  setSettings({ ...settings, activeProfileId: nextId })
-                  void savePatch({ activeProfileId: nextId })
-                }}
-              />
-            </div>
-
-            <label className={styles.checkboxRow}>
-              <input
-                type="checkbox"
-                checked={settings.streamOutput}
-                onChange={(e) => {
-                  const nextStream = e.target.checked
-                  setSettings({ ...settings, streamOutput: nextStream })
-                  void savePatch({ streamOutput: nextStream })
-                }}
-              />
-              <span>
-                {isZh
-                  ? '流式输出（生成过程中逐字实时展示回答；关闭后等待整段完成后一次显示）'
-                  : 'Streaming output (display answer incrementally while generating)'}
-              </span>
-            </label>
-
+          <>
             {(() => {
-              const activeProfile = settings.profiles.find((p) => p.id === settings.activeProfileId)
-              if (!activeProfile) return null
-              const stats =
-                modelUsage[activeProfile.id] ?? createEmptyModelUsageStats(activeProfile.id)
-              const formattedLastUsed = stats.lastUsedAt
-                ? new Date(stats.lastUsedAt).toLocaleString(locale, {
+              const globalStats = aggregateModelUsage(modelUsage)
+              const lastUsedProfile = globalStats.lastUsedProfileId
+                ? settings.profiles.find((p) => p.id === globalStats.lastUsedProfileId)
+                : null
+              const formattedLastUsed = globalStats.lastUsedAt
+                ? new Date(globalStats.lastUsedAt).toLocaleString(locale, {
                     month: '2-digit',
                     day: '2-digit',
                     hour: '2-digit',
@@ -1037,25 +1178,23 @@ export function SettingsSurface({
                   : 'Not used yet'
 
               return (
-                <div
-                  className={styles.usageCard}
-                  aria-label={isZh ? '当前模型使用量' : 'Active Model Usage'}
+                <section
+                  className={styles.card}
+                  aria-label={isZh ? '全局模型使用量' : 'Global Model Usage'}
                 >
                   <div className={styles.usageHeader}>
                     <div>
-                      <strong className={styles.usageTitle}>
-                        {isZh
-                          ? `当前模型使用量 · ${activeProfile.name}`
-                          : `Active Model Usage · ${activeProfile.name}`}
-                      </strong>
+                      <h2 className={styles.sectionTitle}>
+                        {isZh ? '全局模型使用量' : 'Global Model Usage'}
+                      </h2>
                       <div className={styles.hint}>
-                        {stats.hasEstimatedTokens
+                        {globalStats.hasEstimatedTokens
                           ? isZh
-                            ? '按本地累计统计（部分网关未上报 usage 时已自动按字符估算）'
-                            : 'Local cumulative stats (includes character-based estimate where gateway omits usage)'
+                            ? '汇总所有模型的本地累计统计（部分网关未上报 usage 时已自动估算）'
+                            : 'Cumulative stats across all models (includes estimates where gateway omits usage)'
                           : isZh
-                            ? '按模型服务返回的真实 Token 与本地请求累计统计'
-                            : 'Cumulative stats based on provider token usage'}
+                            ? '汇总所有模型返回的真实 Token 与本地请求累计统计'
+                            : 'Cumulative token & request stats across all configured models'}
                       </div>
                     </div>
                     <div className={styles.actions}>
@@ -1069,24 +1208,8 @@ export function SettingsSurface({
                       <button
                         type="button"
                         className={`${styles.btn} ${styles.btnSm}`}
-                        disabled={stats.totalRequests === 0}
-                        onClick={async () => {
-                          try {
-                            const res = await window.glossae.invoke('model:resetUsage', {
-                              profileId: activeProfile.id,
-                            })
-                            setModelUsage((prev) => ({ ...prev, [activeProfile.id]: res.stats }))
-                            showToast(
-                              'success',
-                              isZh
-                                ? `已清零「${activeProfile.name}」的使用量统计`
-                                : `Usage stats reset for ${activeProfile.name}`,
-                            )
-                          } catch (err) {
-                            const appErr = err as AppError
-                            showToast('error', appErr.message ?? '清零失败')
-                          }
-                        }}
+                        disabled={globalStats.totalRequests === 0 || resettingUsage}
+                        onClick={() => setConfirmResetUsageOpen(true)}
                       >
                         {isZh ? '清零统计' : 'Reset Stats'}
                       </button>
@@ -1097,12 +1220,12 @@ export function SettingsSurface({
                     <div className={styles.usageMetric}>
                       <span className={styles.usageLabel}>{isZh ? '请求次数' : 'Requests'}</span>
                       <strong className={styles.usageValue}>
-                        {stats.totalRequests.toLocaleString('en-US')}
+                        {globalStats.totalRequests.toLocaleString('en-US')}
                       </strong>
                       <span className={styles.usageSub}>
                         {isZh
-                          ? `成功 ${stats.successRequests} · 失败 ${stats.failedRequests}`
-                          : `OK ${stats.successRequests} · Err ${stats.failedRequests}`}
+                          ? `成功 ${globalStats.successRequests} · 失败 ${globalStats.failedRequests}`
+                          : `OK ${globalStats.successRequests} · Err ${globalStats.failedRequests}`}
                       </span>
                     </div>
 
@@ -1111,120 +1234,228 @@ export function SettingsSurface({
                         {isZh ? '总 Token' : 'Total Tokens'}
                       </span>
                       <strong className={styles.usageValue}>
-                        {formatTokenCount(stats.totalTokens)}
+                        {formatTokenCount(globalStats.totalTokens)}
                       </strong>
                       <span className={styles.usageSub}>
                         {isZh
-                          ? `输入 ${formatTokenCount(stats.promptTokens)} · 输出 ${formatTokenCount(stats.completionTokens)}`
-                          : `In ${formatTokenCount(stats.promptTokens)} · Out ${formatTokenCount(stats.completionTokens)}`}
+                          ? `输入 ${formatTokenCount(globalStats.promptTokens)} · 输出 ${formatTokenCount(globalStats.completionTokens)}`
+                          : `In ${formatTokenCount(globalStats.promptTokens)} · Out ${formatTokenCount(globalStats.completionTokens)}`}
                       </span>
                     </div>
 
                     <div className={styles.usageMetric}>
                       <span className={styles.usageLabel}>{isZh ? '最近使用' : 'Last Used'}</span>
                       <strong className={styles.usageValueSm}>{formattedLastUsed}</strong>
-                      <span className={styles.usageSub}>{activeProfile.model}</span>
+                      <span className={styles.usageSub}>
+                        {lastUsedProfile
+                          ? `${lastUsedProfile.name} (${lastUsedProfile.model})`
+                          : isZh
+                            ? `已配置 ${settings.profiles.length} 个模型`
+                            : `${settings.profiles.length} configured`}
+                      </span>
                     </div>
                   </div>
-                </div>
+                </section>
               )
             })()}
 
-            {settings.profiles.length === 0 ? (
-              <p className={styles.hint}>{t.model.emptyProfiles}</p>
-            ) : (
-              <div className={styles.modelList}>
-                {settings.profiles.map((profile) => {
-                  const isActive = settings.activeProfileId === profile.id
-                  const rowUsage = modelUsage[profile.id]
-                  return (
-                    <div
-                      key={profile.id}
-                      className={`${styles.modelRow} ${isActive ? styles.modelRowActive : ''}`}
-                    >
-                      <div className={styles.modelInfo}>
-                        <div className={styles.modelTitleRow}>
-                          <span className={styles.modelName}>{profile.name}</span>
-                          {isActive && (
-                            <span className={`${styles.badge} ${styles.badgeActive}`}>
-                              {isZh ? '当前使用' : 'Active'}
+            <section className={styles.card}>
+              <div className={styles.profileHeader}>
+                <h2 className={styles.sectionTitle}>{t.model.profilesTitle}</h2>
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnPrimary}`}
+                  onClick={handleOpenCreateModel}
+                >
+                  {t.model.addProfile}
+                </button>
+              </div>
+
+              <label className={styles.checkboxRow}>
+                <input
+                  type="checkbox"
+                  checked={settings.streamOutput}
+                  onChange={(e) => {
+                    const nextStream = e.target.checked
+                    setSettings({ ...settings, streamOutput: nextStream })
+                    void savePatch({ streamOutput: nextStream })
+                  }}
+                />
+                <span>
+                  {isZh
+                    ? '流式输出（生成过程中逐字实时展示回答；关闭后等待整段完成后一次显示）'
+                    : 'Streaming output (display answer incrementally while generating)'}
+                </span>
+              </label>
+
+              <p className={styles.hint} style={{ margin: 0 }}>
+                {isZh
+                  ? '默认按列表顺序从 #1 开始依次向下尝试，当前模型失败时自动尝试下一个模型；拖动模型卡片可调整调用顺序。'
+                  : 'Models are tried sequentially starting from #1 downward; drag cards to reorder.'}
+              </p>
+
+              {settings.profiles.length === 0 ? (
+                <p className={styles.hint}>{t.model.emptyProfiles}</p>
+              ) : (
+                <div className={styles.modelList}>
+                  {buildOrderedModelFailoverChain(settings.profiles, settings.activeProfileId).map(
+                    (profile, idx, ordered) => {
+                      const isFirst = idx === 0
+                      const rowUsage = modelUsage[profile.id]
+                      const isDragging = draggingProfileId === profile.id
+                      const isDragOver =
+                        dragOverProfileId === profile.id && draggingProfileId !== profile.id
+                      const canDrag = ordered.length > 1 && !saving
+
+                      const commitReorder = (fromId: string, toId: string) => {
+                        if (fromId === toId) return
+                        const fromIdx = ordered.findIndex((p) => p.id === fromId)
+                        const toIdx = ordered.findIndex((p) => p.id === toId)
+                        if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return
+                        const nextOrdered = [...ordered]
+                        const [moved] = nextOrdered.splice(fromIdx, 1)
+                        if (!moved) return
+                        nextOrdered.splice(toIdx, 0, moved)
+
+                        const nextInputs: ModelProfileInput[] = nextOrdered.map(toProfileInput)
+                        const nextActiveId = nextInputs[0]?.id ?? null
+                        setSettings({
+                          ...settings,
+                          profiles: nextOrdered,
+                          activeProfileId: nextActiveId,
+                        })
+                        void savePatch(
+                          { profiles: nextInputs, activeProfileId: nextActiveId },
+                          isZh ? '已更新模型调用顺序' : 'Model order updated',
+                        )
+                      }
+
+                      return (
+                        <div
+                          key={profile.id}
+                          draggable={canDrag}
+                          onDragStart={(e) => {
+                            if (!canDrag) return
+                            setDraggingProfileId(profile.id)
+                            e.dataTransfer.effectAllowed = 'move'
+                            e.dataTransfer.setData('text/plain', profile.id)
+                          }}
+                          onDragOver={(e) => {
+                            if (!draggingProfileId || draggingProfileId === profile.id) return
+                            e.preventDefault()
+                            e.dataTransfer.dropEffect = 'move'
+                            if (dragOverProfileId !== profile.id) {
+                              setDragOverProfileId(profile.id)
+                            }
+                          }}
+                          onDragLeave={(e) => {
+                            if (
+                              dragOverProfileId === profile.id &&
+                              !e.currentTarget.contains(e.relatedTarget as Node | null)
+                            ) {
+                              setDragOverProfileId(null)
+                            }
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault()
+                            const sourceId =
+                              draggingProfileId || e.dataTransfer.getData('text/plain')
+                            setDraggingProfileId(null)
+                            setDragOverProfileId(null)
+                            if (sourceId) {
+                              commitReorder(sourceId, profile.id)
+                            }
+                          }}
+                          onDragEnd={() => {
+                            setDraggingProfileId(null)
+                            setDragOverProfileId(null)
+                          }}
+                          className={`${styles.modelRow} ${isFirst ? styles.modelRowActive : ''} ${canDrag ? styles.modelRowDraggable : ''} ${isDragging ? styles.modelRowDragging : ''} ${isDragOver ? styles.modelRowDragOver : ''}`}
+                        >
+                          {ordered.length > 1 && (
+                            <span
+                              className={styles.dragHandle}
+                              title={isZh ? '拖动调整调用顺序' : 'Drag to reorder'}
+                              aria-hidden="true"
+                            >
+                              <svg width="12" height="16" viewBox="0 0 12 16" fill="currentColor">
+                                <circle cx="3.5" cy="3.5" r="1.2" />
+                                <circle cx="8.5" cy="3.5" r="1.2" />
+                                <circle cx="3.5" cy="8" r="1.2" />
+                                <circle cx="8.5" cy="8" r="1.2" />
+                                <circle cx="3.5" cy="12.5" r="1.2" />
+                                <circle cx="8.5" cy="12.5" r="1.2" />
+                              </svg>
                             </span>
                           )}
-                          <span className={styles.badge}>
-                            {profile.protocol === 'openai' ? 'OpenAI' : 'Anthropic'}
-                          </span>
-                          <span
-                            className={`${styles.badge} ${profile.apiKeyLastFour ? styles.badgeOk : styles.badgeWarn}`}
-                          >
-                            {profile.apiKeyLastFour
-                              ? `••••${profile.apiKeyLastFour}`
-                              : t.model.apiKeyNotSet}
-                          </span>
-                        </div>
-                        <div className={styles.modelMeta}>
-                          <code className={styles.modelIdCode}>{profile.model}</code>
-                          <span>·</span>
-                          <span>{Math.round(profile.contextWindow / 1024)}K ctx</span>
-                          {rowUsage && rowUsage.totalRequests > 0 && (
-                            <>
-                              <span>·</span>
-                              <span>
-                                {isZh
-                                  ? `${rowUsage.totalRequests} 次请求 · ${formatTokenCount(rowUsage.totalTokens)} tok`
-                                  : `${rowUsage.totalRequests} req · ${formatTokenCount(rowUsage.totalTokens)} tok`}
+                          <div className={styles.modelInfo}>
+                            <div className={styles.modelTitleRow}>
+                              <span
+                                className={`${styles.badge} ${isFirst ? styles.badgeActive : ''}`}
+                              >
+                                #{idx + 1}
                               </span>
-                            </>
-                          )}
-                        </div>
-                      </div>
+                              <span className={styles.modelName}>{profile.name}</span>
+                              <span className={styles.badge}>
+                                {profile.protocol === 'openai' ? 'OpenAI' : 'Anthropic'}
+                              </span>
+                              <span
+                                className={`${styles.badge} ${profile.apiKeyLastFour ? styles.badgeOk : styles.badgeWarn}`}
+                              >
+                                {profile.apiKeyLastFour
+                                  ? `••••${profile.apiKeyLastFour}`
+                                  : t.model.apiKeyNotSet}
+                              </span>
+                            </div>
+                            <div className={styles.modelMeta}>
+                              <code className={styles.modelIdCode}>{profile.model}</code>
+                              <span>·</span>
+                              <span>{Math.round(profile.contextWindow / 1024)}K ctx</span>
+                              {rowUsage && rowUsage.totalRequests > 0 && (
+                                <>
+                                  <span>·</span>
+                                  <span>
+                                    {isZh
+                                      ? `${rowUsage.totalRequests} 次请求 · ${formatTokenCount(rowUsage.totalTokens)} tok`
+                                      : `${rowUsage.totalRequests} req · ${formatTokenCount(rowUsage.totalTokens)} tok`}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
 
-                      <div className={styles.actions}>
-                        {!isActive && (
-                          <button
-                            type="button"
-                            className={`${styles.btn} ${styles.btnSm}`}
-                            disabled={saving}
-                            onClick={() =>
-                              void savePatch(
-                                { activeProfileId: profile.id },
-                                isZh
-                                  ? `已切换当前模型：${profile.name}`
-                                  : `Active model: ${profile.name}`,
-                              )
-                            }
-                          >
-                            {isZh ? '设为当前' : 'Use'}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className={`${styles.btn} ${styles.btnSm}`}
-                          onClick={() => void handleTestProfile(profile.id)}
-                        >
-                          {t.model.testConnection}
-                        </button>
-                        <button
-                          type="button"
-                          className={`${styles.btn} ${styles.btnSm}`}
-                          onClick={() => handleOpenEditModel(profile)}
-                        >
-                          {isZh ? '修改' : 'Edit'}
-                        </button>
-                        <button
-                          type="button"
-                          className={`${styles.btn} ${styles.btnSm} ${styles.btnDanger}`}
-                          disabled={saving}
-                          onClick={() => void handleDeleteProfile(profile)}
-                        >
-                          {t.app.delete}
-                        </button>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-          </section>
+                          <div className={styles.actions}>
+                            <button
+                              type="button"
+                              className={`${styles.btn} ${styles.btnSm}`}
+                              onClick={() => void handleTestProfile(profile.id)}
+                            >
+                              {t.model.testConnection}
+                            </button>
+                            <button
+                              type="button"
+                              className={`${styles.btn} ${styles.btnSm}`}
+                              onClick={() => handleOpenEditModel(profile)}
+                            >
+                              {isZh ? '修改' : 'Edit'}
+                            </button>
+                            <button
+                              type="button"
+                              className={`${styles.btn} ${styles.btnSm} ${styles.btnDanger}`}
+                              disabled={saving}
+                              onClick={() => void handleDeleteProfile(profile)}
+                            >
+                              {t.app.delete}
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    },
+                  )}
+                </div>
+              )}
+            </section>
+          </>
         )}
 
         {section === 'context' && (
@@ -2135,58 +2366,60 @@ export function SettingsSurface({
               />
               <span className={styles.hint}>
                 {isZh
-                  ? '选中文字后按快捷键即可弹出悬浮工具栏；点击下方快捷键框直接按下键盘组合键即可录制。'
-                  : 'Click any shortcut field below and press a key combination to record it.'}
+                  ? '选中文字后按快捷键即可弹出悬浮工具栏；点击右侧按键框直接按下键盘组合键即可录制。'
+                  : 'Click any key box on the right and press a key combination to record it.'}
               </span>
             </div>
 
-            {(
-              [
-                {
-                  field: 'triggerToolbar' as const,
-                  label: isZh ? '呼出悬浮工具栏快捷键' : 'Trigger Toolbar Shortcut',
-                },
-                {
-                  field: 'capture' as const,
-                  label: t.shortcuts.capture,
-                },
-                {
-                  field: 'closePanel' as const,
-                  label: t.shortcuts.closePanel,
-                },
-              ] as const
-            ).map(({ field, label }) => {
-              const isRecording = recordingShortcut === field
-              const currentValue = settings.shortcuts[field]
-              return (
-                <div key={field} className={styles.field}>
-                  <span className={styles.label}>{label}</span>
-                  <div className={styles.recorderRow}>
-                    <button
-                      type="button"
-                      className={`${styles.recorderBtn} ${isRecording ? styles.recorderBtnRecording : ''}`}
-                      aria-label={label}
-                      onClick={() => setRecordingShortcut(isRecording ? null : field)}
-                    >
-                      {isRecording
-                        ? isZh
-                          ? '请直接按下组合键…（按 Esc 取消）'
-                          : 'Press key combination… (Esc to cancel)'
-                        : formatAcceleratorForDisplay(currentValue, isMac)}
-                    </button>
-                    {isRecording && (
+            <div className={styles.shortcutList}>
+              {(
+                [
+                  {
+                    field: 'triggerToolbar' as const,
+                    label: isZh ? '呼出悬浮工具栏' : 'Trigger Toolbar',
+                  },
+                  {
+                    field: 'capture' as const,
+                    label: t.shortcuts.capture,
+                  },
+                  {
+                    field: 'closePanel' as const,
+                    label: t.shortcuts.closePanel,
+                  },
+                ] as const
+              ).map(({ field, label }) => {
+                const isRecording = recordingShortcut === field
+                const currentValue = settings.shortcuts[field]
+                return (
+                  <div key={field} className={styles.shortcutRow}>
+                    <span className={styles.shortcutLabel}>{label}</span>
+                    <div className={styles.recorderRow}>
                       <button
                         type="button"
-                        className={`${styles.btn} ${styles.btnSm}`}
-                        onClick={() => setRecordingShortcut(null)}
+                        className={`${styles.recorderBtn} ${isRecording ? styles.recorderBtnRecording : ''}`}
+                        aria-label={label}
+                        onClick={() => setRecordingShortcut(isRecording ? null : field)}
                       >
-                        {t.app.cancel}
+                        {isRecording
+                          ? isZh
+                            ? '请直接按下组合键…（按 Esc 取消）'
+                            : 'Press key combination… (Esc to cancel)'
+                          : formatAcceleratorForDisplay(currentValue, isMac)}
                       </button>
-                    )}
+                      {isRecording && (
+                        <button
+                          type="button"
+                          className={`${styles.btn} ${styles.btnSm}`}
+                          onClick={() => setRecordingShortcut(null)}
+                        >
+                          {t.app.cancel}
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )
-            })}
+                )
+              })}
+            </div>
           </section>
         )}
 
@@ -2240,9 +2473,96 @@ export function SettingsSurface({
           t={t}
           saving={saving}
           onSave={handleSaveModelModal}
+          onModelsFetched={(profileId, models) =>
+            setFetchedModels((prev) => ({ ...prev, [profileId]: models }))
+          }
           onClose={() => setEditingModal(null)}
           onValidationError={(message) => showToast('error', message)}
         />
+      )}
+
+      {confirmResetUsageOpen && (
+        <div
+          className={styles.modalOverlay}
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !resettingUsage) {
+              setConfirmResetUsageOpen(false)
+            }
+          }}
+        >
+          <div
+            className={styles.modalDialog}
+            style={{ maxWidth: 440 }}
+            role="alertdialog"
+            aria-modal="true"
+            aria-label={isZh ? '确认清零统计' : 'Confirm Reset Usage'}
+          >
+            <div className={styles.modalHeader}>
+              <h3 className={styles.modalTitle}>
+                {isZh ? '确认清零全局使用量统计？' : 'Reset Global Usage Statistics?'}
+              </h3>
+              <button
+                type="button"
+                className={styles.modalClose}
+                aria-label={t.app.close}
+                disabled={resettingUsage}
+                onClick={() => setConfirmResetUsageOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <div className={styles.modalBody}>
+              <p
+                style={{ margin: 0, fontSize: 13.5, lineHeight: 1.6, color: 'var(--text-primary)' }}
+              >
+                {isZh
+                  ? '此操作将永久清空所有模型已累计的请求次数、成功/失败计数与 Token 消耗记录，且无法恢复。'
+                  : 'This permanently clears cumulative requests, success/failure counts, and token usage across all models. This action cannot be undone.'}
+              </p>
+            </div>
+            <div className={styles.modalFooter}>
+              <button
+                type="button"
+                className={styles.btn}
+                disabled={resettingUsage}
+                onClick={() => setConfirmResetUsageOpen(false)}
+              >
+                {t.app.cancel}
+              </button>
+              <button
+                type="button"
+                className={`${styles.btn} ${styles.btnDanger}`}
+                disabled={resettingUsage}
+                onClick={async () => {
+                  setResettingUsage(true)
+                  try {
+                    await window.glossae.invoke('model:resetUsage', {})
+                    setModelUsage({})
+                    setConfirmResetUsageOpen(false)
+                    showToast(
+                      'success',
+                      isZh ? '已清零全局使用量统计' : 'Global usage statistics reset',
+                    )
+                  } catch (err) {
+                    const appErr = err as AppError
+                    showToast('error', appErr.message ?? (isZh ? '清零失败' : 'Reset failed'))
+                  } finally {
+                    setResettingUsage(false)
+                  }
+                }}
+              >
+                {resettingUsage
+                  ? isZh
+                    ? '清零中…'
+                    : 'Resetting…'
+                  : isZh
+                    ? '确认清零'
+                    : 'Confirm Reset'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {statusMessage && (

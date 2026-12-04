@@ -252,8 +252,8 @@ const ZH_CN: Messages = {
     draftsCount: '待审核草稿',
   },
   shortcuts: {
-    capture: '全局截图快捷键',
-    closePanel: '面板关闭键',
+    capture: '全局截图',
+    closePanel: '关闭面板',
   },
   about: {
     version: '当前版本',
@@ -388,8 +388,8 @@ const EN_US: Messages = {
     draftsCount: 'Pending Drafts',
   },
   shortcuts: {
-    capture: 'Global Capture Hotkey',
-    closePanel: 'Close Panel Key',
+    capture: 'Global Capture',
+    closePanel: 'Close Panel',
   },
   about: {
     version: 'Version',

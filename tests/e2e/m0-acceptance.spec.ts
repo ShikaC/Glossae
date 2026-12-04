@@ -115,9 +115,10 @@ test('M0 完整端到端真机验收', async () => {
     await dialog.getByRole('button', { name: /保存更改|Save Changes/ }).click()
     await expect(page.getByRole('status')).toContainText('E_MODEL_PROFILE_INVALID')
 
-    // 修正窗口为 8K 并写入测试密钥
+    // 修正窗口为 8K、显式填写模型 ID 并写入测试密钥
     await dialog.getByRole('combobox', { name: /^上下文窗口$|^Context Window$/ }).click()
     await page.getByRole('option', { name: /^8K/ }).click()
+    await dialog.getByLabel(/模型 ID|Model ID/).fill('gpt-4o-mini')
     const testSecret = 'sk-e2e-demo-9876'
     await dialog.locator('input[type="password"]').fill(testSecret)
     await dialog.getByRole('button', { name: /保存更改|Save Changes/ }).click()

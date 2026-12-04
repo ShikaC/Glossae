@@ -1,6 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { validateModelProfileInput } from '@contracts/facade'
-import type { ModelProfileInput, ModelProfileView, ResolvedUiLanguage } from '@contracts/types'
+import type {
+  AppError,
+  ModelProfileInput,
+  ModelProfileView,
+  ResolvedUiLanguage,
+} from '@contracts/types'
 import { DropdownSelect } from '@renderer/components/DropdownSelect'
 import type { Messages } from '@renderer/i18n/index'
 import { CONTEXT_WINDOW_PRESETS, MAX_OUTPUT_PRESETS, PROVIDER_PRESETS } from './presets'
@@ -18,6 +23,7 @@ export interface ModelEditorModalProps {
     apiKey?: string
     clearApiKey?: boolean
   }) => Promise<boolean>
+  onModelsFetched?: (profileId: string, models: string[]) => void
   onClose: () => void
   onValidationError: (message: string) => void
 }
@@ -31,7 +37,7 @@ function isPresetNumber(list: readonly { value: number }[], val: number): boolea
  * - 支持服务商预设一键填入协议与默认地址
  * - 上下文窗口与最大输出使用常用档位下拉（支持切换自定义数值）
  * - 采样温度使用滑块调节
- * - 保留 API 密钥密码框、自定义服务地址与模型 ID（并支持已拉取可用模型下拉一键回填）
+ * - 支持填写服务地址与 API Key 后一键自动获取可用模型 ID 列表并快速筛选填入
  */
 export function ModelEditorModal({
   mode,
@@ -41,6 +47,7 @@ export function ModelEditorModal({
   t,
   saving,
   onSave,
+  onModelsFetched,
   onClose,
   onValidationError,
 }: ModelEditorModalProps) {
@@ -55,6 +62,87 @@ export function ModelEditorModal({
   const [customMaxOutput, setCustomMaxOutput] = useState(
     !isPresetNumber(MAX_OUTPUT_PRESETS, initialProfile.maxOutputTokens),
   )
+  const [localFetchedModels, setLocalFetchedModels] = useState<string[]>(fetchedModels)
+  const [fetchingModels, setFetchingModels] = useState(false)
+  const [fetchFeedback, setFetchFeedback] = useState<{
+    kind: 'ok' | 'error'
+    text: string
+  } | null>(null)
+  const [modelFilter, setModelFilter] = useState('')
+
+  const availableModels = useMemo(() => {
+    const merged = new Set<string>([...localFetchedModels, ...fetchedModels])
+    return Array.from(merged)
+  }, [fetchedModels, localFetchedModels])
+
+  const filteredModels = useMemo(() => {
+    const q = modelFilter.trim().toLowerCase()
+    if (!q) return availableModels
+    return availableModels.filter((id) => id.toLowerCase().includes(q))
+  }, [availableModels, modelFilter])
+
+  async function handleFetchAvailableModels(): Promise<void> {
+    const trimmedUrl = draft.baseUrl.trim()
+    if (!trimmedUrl) {
+      setFetchFeedback({
+        kind: 'error',
+        text: isZh ? '请先填写服务地址（Base URL）' : 'Please enter Base URL first',
+      })
+      return
+    }
+    const trimmedKey = apiKeyInput.trim()
+    const canReuseStoredKey =
+      mode === 'edit' && !clearApiKey && Boolean(draft.apiKeyLastFour) && !trimmedKey
+    if (!trimmedKey && !canReuseStoredKey) {
+      setFetchFeedback({
+        kind: 'error',
+        text: isZh ? '请先填写 API 密钥后再获取可用模型' : 'Please enter API Key first',
+      })
+      return
+    }
+
+    setFetchingModels(true)
+    setFetchFeedback(null)
+    try {
+      const models = await window.glossae.invoke('model:list', {
+        protocol: draft.protocol,
+        baseUrl: trimmedUrl,
+        ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+        ...(canReuseStoredKey ? { profileId: draft.id } : {}),
+      })
+      setLocalFetchedModels(models)
+      setModelFilter('')
+      onModelsFetched?.(draft.id, models)
+      if (models.length === 0) {
+        setFetchFeedback({
+          kind: 'error',
+          text: isZh
+            ? '服务端返回了空模型列表，请手动输入模型 ID'
+            : 'Provider returned an empty model list',
+        })
+      } else {
+        setFetchFeedback({
+          kind: 'ok',
+          text: isZh
+            ? `已自动发现 ${models.length} 个可用模型，可在下方下拉列表直接选择`
+            : `Found ${models.length} available models below`,
+        })
+        if (!draft.model.trim()) {
+          setDraft((prev) => ({ ...prev, model: models[0]! }))
+        }
+      }
+    } catch (err) {
+      const appErr = err as AppError
+      setFetchFeedback({
+        kind: 'error',
+        text:
+          appErr?.message ||
+          (isZh ? '获取模型列表失败，请检查地址与密钥' : 'Failed to fetch available models'),
+      })
+    } finally {
+      setFetchingModels(false)
+    }
+  }
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -77,7 +165,6 @@ export function ModelEditorModal({
       name: mode === 'create' ? (isZh ? preset.labelZh : preset.labelEn) : prev.name,
       protocol: preset.protocol,
       baseUrl: preset.baseUrl,
-      model: preset.defaultModel || prev.model,
       contextWindow: preset.contextWindow,
       maxOutputTokens: preset.maxOutputTokens,
     }))
@@ -115,13 +202,7 @@ export function ModelEditorModal({
   const effectiveLastFour = clearApiKey ? null : draft.apiKeyLastFour
 
   return (
-    <div
-      className={styles.modalOverlay}
-      role="presentation"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose()
-      }}
-    >
+    <div className={styles.modalOverlay} role="presentation">
       <div
         className={styles.modalDialog}
         role="dialog"
@@ -197,52 +278,23 @@ export function ModelEditorModal({
             </div>
           </div>
 
-          <div className={styles.fieldRow}>
-            <label className={styles.field}>
-              <span className={styles.label}>{t.model.baseUrl}</span>
-              <input
-                className={styles.input}
-                aria-label={t.model.baseUrl}
-                value={draft.baseUrl}
-                onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })}
-              />
-              <span className={styles.hint}>
-                {draft.protocol === 'openai'
-                  ? t.model.baseUrlHintOpenAI
-                  : t.model.baseUrlHintAnthropic}
-              </span>
-            </label>
-
-            <div className={styles.field}>
-              <span className={styles.label}>{t.model.modelName}</span>
-              <input
-                className={styles.input}
-                aria-label={t.model.modelName}
-                value={draft.model}
-                onChange={(e) => setDraft({ ...draft, model: e.target.value })}
-              />
-              {fetchedModels.length > 0 && (
-                <DropdownSelect
-                  ariaLabel={isZh ? '选择可用模型 ID' : 'Select available model ID'}
-                  value={fetchedModels.includes(draft.model.trim()) ? draft.model.trim() : ''}
-                  options={[
-                    {
-                      value: '',
-                      label: isZh
-                        ? `从已获取的 ${fetchedModels.length} 个模型 ID 中选择…`
-                        : `Choose from ${fetchedModels.length} fetched models…`,
-                    },
-                    ...fetchedModels.map((modelId) => ({ value: modelId, label: modelId })),
-                  ]}
-                  onChange={(val) => {
-                    if (val) {
-                      setDraft({ ...draft, model: val })
-                    }
-                  }}
-                />
-              )}
-            </div>
-          </div>
+          <label className={styles.field}>
+            <span className={styles.label}>{t.model.baseUrl}</span>
+            <input
+              className={styles.input}
+              aria-label={t.model.baseUrl}
+              value={draft.baseUrl}
+              onChange={(e) => {
+                setDraft({ ...draft, baseUrl: e.target.value })
+                setFetchFeedback(null)
+              }}
+            />
+            <span className={styles.hint}>
+              {draft.protocol === 'openai'
+                ? t.model.baseUrlHintOpenAI
+                : t.model.baseUrlHintAnthropic}
+            </span>
+          </label>
 
           <div className={styles.field}>
             <span className={styles.label}>
@@ -262,6 +314,7 @@ export function ModelEditorModal({
                 onChange={(e) => {
                   setApiKeyInput(e.target.value)
                   if (e.target.value.trim()) setClearApiKey(false)
+                  setFetchFeedback(null)
                 }}
               />
               {effectiveLastFour && (
@@ -278,6 +331,106 @@ export function ModelEditorModal({
                 </button>
               )}
             </div>
+          </div>
+
+          <div className={styles.field}>
+            <span className={styles.label}>{t.model.modelName}</span>
+            <div className={styles.inlineRow}>
+              <input
+                className={styles.input}
+                aria-label={t.model.modelName}
+                placeholder={
+                  isZh
+                    ? '填写模型 ID，或点击右侧「查找可用模型」自动获取'
+                    : 'Enter model ID or click Fetch Models'
+                }
+                style={{ flex: 1 }}
+                value={draft.model}
+                onChange={(e) => setDraft({ ...draft, model: e.target.value })}
+              />
+              <button
+                type="button"
+                className={styles.btn}
+                disabled={saving || fetchingModels || !draft.baseUrl.trim()}
+                onClick={() => void handleFetchAvailableModels()}
+              >
+                {fetchingModels
+                  ? isZh
+                    ? '查找中…'
+                    : 'Fetching…'
+                  : isZh
+                    ? '查找可用模型'
+                    : 'Fetch Models'}
+              </button>
+            </div>
+            {fetchFeedback && (
+              <span
+                className={styles.hint}
+                style={{
+                  color: fetchFeedback.kind === 'error' ? 'var(--danger)' : 'var(--success)',
+                }}
+              >
+                {fetchFeedback.text}
+              </span>
+            )}
+            {availableModels.length > 0 && (
+              <div
+                className={styles.modelPickerBox}
+                aria-label={isZh ? '可用模型列表' : 'Available models'}
+              >
+                {availableModels.length > 5 && (
+                  <div className={styles.modelPickerHeader}>
+                    <input
+                      type="search"
+                      className={styles.modelPickerSearch}
+                      aria-label={isZh ? '筛选可用模型' : 'Filter available models'}
+                      placeholder={
+                        isZh
+                          ? '输入关键词实时筛选（如 deepseek / claude / gpt）…'
+                          : 'Type keyword to filter models live…'
+                      }
+                      value={modelFilter}
+                      onChange={(e) => setModelFilter(e.target.value)}
+                    />
+                    <span className={styles.modelPickerCount}>
+                      {modelFilter.trim()
+                        ? isZh
+                          ? `${filteredModels.length} / ${availableModels.length}`
+                          : `${filteredModels.length} / ${availableModels.length}`
+                        : isZh
+                          ? `共 ${availableModels.length} 个`
+                          : `${availableModels.length} total`}
+                    </span>
+                  </div>
+                )}
+                <div className={styles.modelPickerList} role="listbox">
+                  {filteredModels.length === 0 ? (
+                    <div className={styles.modelPickerEmpty}>
+                      {isZh
+                        ? `未找到包含「${modelFilter.trim()}」的模型`
+                        : `No models matching "${modelFilter.trim()}"`}
+                    </div>
+                  ) : (
+                    filteredModels.map((modelId) => {
+                      const selected = draft.model.trim() === modelId
+                      return (
+                        <button
+                          key={modelId}
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          className={`${styles.modelPickerItem} ${selected ? styles.modelPickerItemActive : ''}`}
+                          onClick={() => setDraft({ ...draft, model: modelId })}
+                        >
+                          <code className={styles.modelPickerCode}>{modelId}</code>
+                          {selected && <span className={styles.modelPickerCheck}>✓</span>}
+                        </button>
+                      )
+                    })
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className={styles.fieldRow}>
