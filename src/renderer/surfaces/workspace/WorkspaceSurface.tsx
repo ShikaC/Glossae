@@ -80,6 +80,7 @@ export function WorkspaceSurface() {
   const [streamingState, setStreamingState] = useState<WorkspaceStreamingState | null>(null)
   const selectedIdRef = useRef<string | null>(null)
   const detailLoadSeqRef = useRef(0)
+  const hasExplicitNavigationRef = useRef(false)
 
   const selectConversationId = useCallback((nextId: string | null) => {
     // 同步更新 ref，避免同一事件循环内立即触发的 loadConversationDetail 读到旧 selectedId 而误丢弃详情
@@ -119,11 +120,13 @@ export function WorkspaceSurface() {
         applyDocumentTheme(viewData.theme)
         setSummaries(convList)
 
-        const needsSetup = !viewData.onboardingCompleted || !viewData.activeProfileId
-        setView(needsSetup ? 'settings' : 'conversations')
-        if (!needsSetup && convList.length > 0 && convList[0]) {
-          selectConversationId(convList[0].id)
-          void loadConversationDetail(convList[0].id)
+        if (!hasExplicitNavigationRef.current) {
+          const needsSetup = !viewData.onboardingCompleted || !viewData.activeProfileId
+          setView(needsSetup ? 'settings' : 'conversations')
+          if (!needsSetup && convList.length > 0 && convList[0]) {
+            selectConversationId(convList[0].id)
+            void loadConversationDetail(convList[0].id)
+          }
         }
       } catch {
         // 初始化失败时保持设置页可见以展示错误提示
@@ -132,11 +135,13 @@ export function WorkspaceSurface() {
     void init()
 
     const unsubNavSettings = window.glossae.on('settings:navigate', ({ section }) => {
+      hasExplicitNavigationRef.current = true
       setSettingsSection(section)
       setView('settings')
     })
 
     const unsubNavWorkspace = window.glossae.on('workspace:navigate', (payload) => {
+      hasExplicitNavigationRef.current = true
       setView(payload.view)
       if (payload.section) {
         setSettingsSection(payload.section)
@@ -241,8 +246,8 @@ export function WorkspaceSurface() {
     void loadConversationDetail(conversationId)
   }
 
-  async function handleDeleteConversation(conversationId: string): Promise<void> {
-    await window.glossae.invoke('conversations:delete', { conversationId })
+  async function handleArchiveConversation(conversationId: string): Promise<void> {
+    await window.glossae.invoke('conversations:archive', { conversationId })
     if (selectedId === conversationId) {
       const next = summaries.find((s) => s.id !== conversationId) ?? null
       selectConversationId(next?.id ?? null)
@@ -330,14 +335,29 @@ export function WorkspaceSurface() {
         <span className={styles.convTime}>{formatRelativeTime(item.updatedAt, isZh)}</span>
         <button
           type="button"
-          className={styles.convDeleteBtn}
-          aria-label={isZh ? `删除会话 ${item.title}` : `Delete ${item.title}`}
+          className={styles.convArchiveBtn}
+          title={isZh ? '归档会话' : 'Archive conversation'}
+          aria-label={isZh ? `归档会话 ${item.title}` : `Archive ${item.title}`}
           onClick={(e) => {
             e.stopPropagation()
-            void handleDeleteConversation(item.id)
+            void handleArchiveConversation(item.id)
           }}
         >
-          ×
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="2" y="2.5" width="12" height="3" rx="0.8" />
+            <path d="M3.2 5.5v7.2a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V5.5" />
+            <path d="M6.5 8.8h3" />
+          </svg>
         </button>
       </div>
     )
@@ -347,19 +367,6 @@ export function WorkspaceSurface() {
     <div className={styles.workspace}>
       <aside className={styles.sidebar} aria-label={isZh ? '主工作台侧边栏' : 'Workspace Sidebar'}>
         <div className={styles.topActions}>
-          <button
-            type="button"
-            className={`${styles.primaryNavBtn} ${styles.newChatBtn}`}
-            onClick={() => void handleNewConversation()}
-          >
-            <span className={styles.navBtnLeft}>
-              <span className={styles.navIcon} aria-hidden="true">
-                +
-              </span>
-              <span>{isZh ? '新建会话' : 'New Conversation'}</span>
-            </span>
-          </button>
-
           <a
             href="#knowledge"
             className={`${styles.primaryNavBtn} ${view === 'knowledge' ? styles.primaryNavBtnActive : ''}`}
@@ -396,6 +403,19 @@ export function WorkspaceSurface() {
         </div>
 
         <div className={styles.sidebarDivider} />
+
+        <button
+          type="button"
+          className={`${styles.primaryNavBtn} ${styles.newChatBtn}`}
+          onClick={() => void handleNewConversation()}
+        >
+          <span className={styles.navBtnLeft}>
+            <span className={styles.navIcon} aria-hidden="true">
+              +
+            </span>
+            <span>{isZh ? '新建会话' : 'New Conversation'}</span>
+          </span>
+        </button>
 
         <div className={styles.listHeader}>
           <span>{isZh ? '历史会话' : 'Conversations'}</span>
@@ -464,6 +484,7 @@ export function WorkspaceSurface() {
         {view === 'conversations' && (
           <ConversationThreadPane
             conversation={activeConversation}
+            recentConversations={summaries}
             hasActiveModel={Boolean(settings?.activeProfileId)}
             defaultWebSearchAuto={Boolean(
               settings &&
@@ -474,7 +495,7 @@ export function WorkspaceSurface() {
             isZh={isZh}
             onSendMessage={handleSendMessage}
             onCancelStreaming={handleCancelStreaming}
-            onDeleteConversation={(id) => void handleDeleteConversation(id)}
+            onArchiveConversation={(id) => void handleArchiveConversation(id)}
             onOpenModelSettings={() => {
               setSettingsSection('model')
               setView('settings')

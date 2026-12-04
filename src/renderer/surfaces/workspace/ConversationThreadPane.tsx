@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { extractStreamingAnswerPreview, formatReadableAnswerText } from '@contracts/facade'
 import type {
   AppError,
   ArchivedConversationOrigin,
   ArchivedConversationRecord,
+  ArchivedConversationSummary,
 } from '@contracts/types'
 import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
 import { DocumentAttachmentCard } from '@renderer/components/DocumentAttachmentCard'
@@ -20,6 +21,7 @@ export interface WorkspaceStreamingState {
 
 interface ConversationThreadPaneProps {
   conversation: ArchivedConversationRecord | null
+  recentConversations?: ArchivedConversationSummary[]
   hasActiveModel: boolean
   defaultWebSearchAuto: boolean
   streamingState: WorkspaceStreamingState | null
@@ -30,8 +32,18 @@ interface ConversationThreadPaneProps {
     enableWebSearch: boolean
   }) => Promise<boolean>
   onCancelStreaming: (requestId: string) => void
-  onDeleteConversation: (conversationId: string) => void
+  onArchiveConversation: (conversationId: string) => void
   onOpenModelSettings: () => void
+}
+
+function formatDurationMs(ms: number): string {
+  if (ms < 60_000) {
+    return `${Math.max(0.1, ms / 1000).toFixed(1)}s`
+  }
+  const totalSec = Math.round(ms / 1000)
+  const mins = Math.floor(totalSec / 60)
+  const secs = totalSec % 60
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`
 }
 
 function formatOriginLabel(origin: ArchivedConversationOrigin, isZh: boolean): string {
@@ -50,15 +62,82 @@ function formatOriginLabel(origin: ArchivedConversationOrigin, isZh: boolean): s
   }
 }
 
+function clipSuggestionTopic(raw: string, maxChars = 18): string {
+  const cleaned = raw.replace(/\s+/g, ' ').trim()
+  const chars = Array.from(cleaned)
+  return chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : cleaned
+}
+
+/**
+ * 基于用户近期真实会话历史派生个性化追问建议；无有效历史会话时返回空列表。
+ */
+function buildPersonalizedSuggestions(
+  recentConversations: readonly ArchivedConversationSummary[],
+  currentConvId: string | null,
+  isZh: boolean,
+): Array<{ label: string; prompt: string }> {
+  const topics: string[] = []
+  const seen = new Set<string>()
+  for (const item of recentConversations) {
+    if (item.id === currentConvId) continue
+    if (item.turnCount <= 0) continue
+    const title = item.title.replace(/\s+/g, ' ').trim()
+    if (!title || title === '新会话' || title === 'New Conversation') continue
+    const key = title.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    topics.push(title)
+    if (topics.length >= 3) break
+  }
+
+  if (topics.length === 0) return []
+
+  const suggestions: Array<{ label: string; prompt: string }> = []
+  const first = topics[0]!
+  suggestions.push({
+    label: isZh
+      ? `深入理解「${clipSuggestionTopic(first)}」`
+      : `Deep dive: "${clipSuggestionTopic(first, 24)}"`,
+    prompt: isZh
+      ? `结合常见应用场景，帮我进一步深入梳理「${first}」的核心原理、关键细节与容易忽略的注意事项。`
+      : `Give me a deeper dive into "${first}", covering core principles, practical nuances, and common pitfalls.`,
+  })
+
+  if (topics[1]) {
+    const second = topics[1]
+    suggestions.push({
+      label: isZh
+        ? `对比延伸「${clipSuggestionTopic(second)}」`
+        : `Compare & extend: "${clipSuggestionTopic(second, 20)}"`,
+      prompt: isZh
+        ? `围绕「${second}」，对比它与相关主流概念或方案的差异，并给出进一步阅读或使用建议。`
+        : `Compare "${second}" with closely related concepts or alternatives and suggest practical next steps.`,
+    })
+  }
+
+  if (topics.length >= 2) {
+    const summaryTopics = topics.slice(0, 3).map((item) => `「${item}」`)
+    suggestions.push({
+      label: isZh ? '串联回顾近期关注主题' : 'Connect my recent topics',
+      prompt: isZh
+        ? `请帮我串联回顾我最近关注过的主题（${summaryTopics.join('、')}），梳理它们之间的联系并提炼核心知识脉络。`
+        : `Synthesize and connect the recent topics I explored (${topics.slice(0, 3).join(', ')}), highlighting key relationships and takeaways.`,
+    })
+  }
+
+  return suggestions
+}
+
 export function ConversationThreadPane({
   conversation,
+  recentConversations = [],
   hasActiveModel,
   defaultWebSearchAuto,
   streamingState,
   isZh,
   onSendMessage,
   onCancelStreaming,
-  onDeleteConversation,
+  onArchiveConversation,
   onOpenModelSettings,
 }: ConversationThreadPaneProps) {
   const [draft, setDraft] = useState('')
@@ -71,6 +150,10 @@ export function ConversationThreadPane({
   const endRef = useRef<HTMLDivElement | null>(null)
 
   const currentConvId = conversation?.id ?? null
+  const personalizedSuggestions = useMemo(
+    () => buildPersonalizedSuggestions(recentConversations, currentConvId, isZh),
+    [recentConversations, currentConvId, isZh],
+  )
   const webSearchOn =
     webSearchOverride?.convId === currentConvId ? webSearchOverride.value : defaultWebSearchAuto
   const expandedImage = currentConvId !== null && expandedImageConvId === currentConvId
@@ -138,9 +221,9 @@ export function ConversationThreadPane({
           <button
             type="button"
             className={styles.btn}
-            onClick={() => onDeleteConversation(conversation.id)}
+            onClick={() => onArchiveConversation(conversation.id)}
           >
-            {isZh ? '删除会话' : 'Delete'}
+            {isZh ? '归档会话' : 'Archive'}
           </button>
         )}
       </header>
@@ -167,38 +250,20 @@ export function ConversationThreadPane({
                     {isZh ? '前往设置配置模型' : 'Configure Model in Settings'}
                   </button>
                 </div>
-              ) : (
+              ) : personalizedSuggestions.length > 0 ? (
                 <div className={styles.suggestionRow}>
-                  <button
-                    type="button"
-                    className={styles.suggestionBtn}
-                    onClick={() =>
-                      void handleSubmit(
-                        isZh
-                          ? '帮我梳理一下什么是分布式系统中的 Raft 共识算法？'
-                          : 'Explain the Raft consensus algorithm clearly.',
-                        false,
-                      )
-                    }
-                  >
-                    {isZh ? '解释 Raft 共识算法' : 'Explain Raft consensus'}
-                  </button>
-                  <button
-                    type="button"
-                    className={styles.suggestionBtn}
-                    onClick={() =>
-                      void handleSubmit(
-                        isZh
-                          ? '帮我联网查询 Electron 最新稳定版有哪些关键变化？'
-                          : 'Search the web for the latest Electron release highlights.',
-                        true,
-                      )
-                    }
-                  >
-                    {isZh ? '联网查询 Electron 最新动态' : 'Web search latest Electron updates'}
-                  </button>
+                  {personalizedSuggestions.map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      className={styles.suggestionBtn}
+                      onClick={() => void handleSubmit(item.prompt, false)}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
                 </div>
-              )}
+              ) : null}
             </div>
           )}
 
@@ -270,14 +335,30 @@ export function ConversationThreadPane({
                   {turn.answer && (
                     <>
                       <div>
-                        <div className={styles.sectionLabel}>
-                          {turn.requestKind === 'followUp'
-                            ? isZh
-                              ? '回复'
-                              : 'Answer'
-                            : isZh
-                              ? '核心含义'
-                              : 'Core Meaning'}
+                        <div className={styles.sectionLabelRow}>
+                          <div className={styles.sectionLabel}>
+                            {turn.requestKind === 'followUp'
+                              ? isZh
+                                ? '回复'
+                                : 'Answer'
+                              : isZh
+                                ? '核心含义'
+                                : 'Core Meaning'}
+                          </div>
+                          {turn.durationMs !== undefined && (
+                            <span
+                              className={styles.durationTag}
+                              title={isZh ? '本次模型推理耗时' : 'Model inference duration'}
+                            >
+                              {turn.reasoningDurationMs !== undefined
+                                ? isZh
+                                  ? `思考 ${formatDurationMs(turn.reasoningDurationMs)} · 耗时 ${formatDurationMs(turn.durationMs)}`
+                                  : `Think ${formatDurationMs(turn.reasoningDurationMs)} · ${formatDurationMs(turn.durationMs)}`
+                                : isZh
+                                  ? `耗时 ${formatDurationMs(turn.durationMs)}`
+                                  : formatDurationMs(turn.durationMs)}
+                            </span>
+                          )}
                         </div>
                         <div className={styles.coreText}>
                           {formatReadableAnswerText(turn.answer.coreMeaning)}
@@ -463,12 +544,21 @@ export function ConversationThreadPane({
             <div className={styles.composerToolsLeft}>
               <button
                 type="button"
-                className={`${styles.btn} ${webSearchOn ? styles.btnActive : ''}`}
+                className={`${styles.btn} ${webSearchOn ? styles.btnWebActive : styles.btnWebOff}`}
                 aria-pressed={webSearchOn}
                 disabled={!hasActiveModel || isBusy}
+                title={
+                  isZh
+                    ? webSearchOn
+                      ? '联网搜索已开启（点击关闭）'
+                      : '联网搜索已关闭（点击开启）'
+                    : webSearchOn
+                      ? 'Web search enabled (click to disable)'
+                      : 'Web search disabled (click to enable)'
+                }
                 onClick={() => setWebSearchOverride({ convId: currentConvId, value: !webSearchOn })}
               >
-                {isZh ? (webSearchOn ? '联网：开' : '联网') : webSearchOn ? 'Web: On' : 'Web'}
+                {isZh ? '联网' : 'Web'}
               </button>
               {canVerifyOnWeb && (
                 <button
@@ -477,8 +567,8 @@ export function ConversationThreadPane({
                   onClick={() =>
                     void handleSubmit(
                       isZh
-                        ? '请联网搜索并核验上述内容，补充准确背景与参考来源。'
-                        : 'Please search the web to verify and expand on the above with reference sources.',
+                        ? '请联网搜索并核验上述内容，严格结合上一轮提问所属的领域与场景，只聚焦最吻合的含义并补充准确背景与参考来源，过滤无关同名义项。'
+                        : 'Please search the web to verify the above within the exact domain of the previous context, focusing only on the matching meaning and filtering out unrelated homonyms.',
                       true,
                     )
                   }
