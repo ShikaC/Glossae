@@ -6,7 +6,6 @@ interface KnowledgeWorkspacePaneProps {
   settings: AppSettingsView | null
   isZh: boolean
   onOpenKnowledgeSettings: () => void
-  onStartChat: () => void
 }
 
 /**
@@ -16,7 +15,6 @@ export function KnowledgeWorkspacePane({
   mode,
   isZh,
   onOpenKnowledgeSettings,
-  onStartChat,
 }: KnowledgeWorkspacePaneProps) {
   return (
     <KnowledgeBrowser
@@ -24,7 +22,6 @@ export function KnowledgeWorkspacePane({
       initialTab={mode === 'review' ? 'drafts' : 'entries'}
       isZh={isZh}
       onOpenKnowledgeSettings={onOpenKnowledgeSettings}
-      onStartChat={onStartChat}
     />
   )
 }

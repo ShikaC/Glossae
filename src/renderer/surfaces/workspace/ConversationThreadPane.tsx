@@ -431,6 +431,11 @@ export function ConversationThreadPane({
                             {isZh ? '领域' : 'Domain'}: {turn.answer.domain}
                           </span>
                         )}
+                        {turn.answer.site && (
+                          <span className={styles.badge}>
+                            {isZh ? '站点' : 'Site'}: {turn.answer.site}
+                          </span>
+                        )}
                         {turn.answer.webSources && turn.answer.webSources.length > 0 && (
                           <span className={styles.badge}>
                             {isZh
@@ -542,59 +547,141 @@ export function ConversationThreadPane({
           />
           <div className={styles.composerToolbar}>
             <div className={styles.composerToolsLeft}>
-              <button
-                type="button"
-                className={`${styles.btn} ${webSearchOn ? styles.btnWebActive : styles.btnWebOff}`}
-                aria-pressed={webSearchOn}
-                disabled={!hasActiveModel || isBusy}
-                title={
-                  isZh
-                    ? webSearchOn
-                      ? '联网搜索已开启（点击关闭）'
-                      : '联网搜索已关闭（点击开启）'
-                    : webSearchOn
-                      ? 'Web search enabled (click to disable)'
-                      : 'Web search disabled (click to enable)'
-                }
-                onClick={() => setWebSearchOverride({ convId: currentConvId, value: !webSearchOn })}
-              >
-                {isZh ? '联网' : 'Web'}
-              </button>
-              {canVerifyOnWeb && (
+              <span className={styles.iconBtnWrap}>
                 <button
                   type="button"
-                  className={styles.btn}
+                  className={`${styles.iconBtn} ${webSearchOn ? styles.iconBtnWebActive : ''}`}
+                  aria-label={isZh ? '联网' : 'Web'}
+                  aria-pressed={webSearchOn}
+                  aria-describedby="workspace-web-toggle-tip"
+                  disabled={!hasActiveModel || isBusy}
                   onClick={() =>
-                    void handleSubmit(
-                      isZh
-                        ? '请联网搜索并核验上述内容，严格结合上一轮提问所属的领域与场景，只聚焦最吻合的含义并补充准确背景与参考来源，过滤无关同名义项。'
-                        : 'Please search the web to verify the above within the exact domain of the previous context, focusing only on the matching meaning and filtering out unrelated homonyms.',
-                      true,
-                    )
+                    setWebSearchOverride({ convId: currentConvId, value: !webSearchOn })
                   }
                 >
-                  {isZh ? '联网查证' : 'Verify on Web'}
+                  <svg
+                    width="17"
+                    height="17"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <circle cx="12" cy="12" r="9.5" />
+                    <path d="M2.5 12h19" />
+                    <path d="M12 2.5a14.5 14.5 0 0 1 0 19 14.5 14.5 0 0 1 0-19Z" />
+                  </svg>
                 </button>
+                <span id="workspace-web-toggle-tip" role="tooltip" className={styles.iconTooltip}>
+                  {webSearchOn
+                    ? isZh
+                      ? '关闭联网'
+                      : 'Disable Web'
+                    : isZh
+                      ? '联网搜索'
+                      : 'Web Search'}
+                </span>
+              </span>
+              {canVerifyOnWeb && (
+                <span className={styles.iconBtnWrap}>
+                  <button
+                    type="button"
+                    className={styles.iconBtn}
+                    aria-label={isZh ? '联网查证' : 'Verify on Web'}
+                    aria-describedby="workspace-web-verify-tip"
+                    onClick={() =>
+                      void handleSubmit(
+                        isZh
+                          ? '请联网搜索并核验上述内容，严格结合上一轮提问所属的领域与场景，只聚焦最吻合的含义并补充准确背景与参考来源，过滤无关同名义项。'
+                          : 'Please search the web to verify the above within the exact domain of the previous context, focusing only on the matching meaning and filtering out unrelated homonyms.',
+                        true,
+                      )
+                    }
+                  >
+                    <svg
+                      width="17"
+                      height="17"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M20 11.5a8.5 8.5 0 1 0-8.5 8.5" />
+                      <path d="M3 11.5h17" />
+                      <path d="M11.5 3a12.5 12.5 0 0 0 0 17" />
+                      <path d="M11.5 3c2.2 2.2 3.5 5.2 3.7 8.5" />
+                      <circle cx="17.2" cy="17.2" r="3.2" />
+                      <path d="m19.6 19.6 2.2 2.2" />
+                    </svg>
+                  </button>
+                  <span id="workspace-web-verify-tip" role="tooltip" className={styles.iconTooltip}>
+                    {isZh ? '联网查证' : 'Verify on Web'}
+                  </span>
+                </span>
               )}
             </div>
             <div className={styles.composerToolsRight}>
               {isBusy && activeStreaming ? (
-                <button
-                  type="button"
-                  className={`${styles.btn} ${styles.btnDanger}`}
-                  onClick={() => onCancelStreaming(activeStreaming.requestId)}
-                >
-                  {isZh ? '停止' : 'Stop'}
-                </button>
+                <span className={styles.iconBtnWrap}>
+                  <button
+                    type="button"
+                    className={`${styles.iconBtn} ${styles.iconBtnPause}`}
+                    aria-label={isZh ? '暂停' : 'Pause'}
+                    aria-describedby="workspace-pause-tip"
+                    onClick={() => onCancelStreaming(activeStreaming.requestId)}
+                  >
+                    <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true">
+                      <rect x="6.5" y="5" width="3.5" height="14" rx="1" fill="currentColor" />
+                      <rect x="14" y="5" width="3.5" height="14" rx="1" fill="currentColor" />
+                    </svg>
+                  </button>
+                  <span
+                    id="workspace-pause-tip"
+                    role="tooltip"
+                    className={`${styles.iconTooltip} ${styles.iconTooltipRight}`}
+                  >
+                    {isZh ? '暂停' : 'Pause'}
+                  </span>
+                </span>
               ) : (
-                <button
-                  type="button"
-                  className={`${styles.btn} ${styles.btnPrimary}`}
-                  disabled={!hasActiveModel || (!draft.trim() && !attachedLongText)}
-                  onClick={() => void handleSubmit()}
-                >
-                  {isZh ? '发送' : 'Send'}
-                </button>
+                <span className={styles.iconBtnWrap}>
+                  <button
+                    type="button"
+                    className={`${styles.iconBtn} ${styles.iconBtnSend}`}
+                    aria-label={isZh ? '发送' : 'Send'}
+                    aria-describedby="workspace-send-tip"
+                    disabled={!hasActiveModel || (!draft.trim() && !attachedLongText)}
+                    onClick={() => void handleSubmit()}
+                  >
+                    <svg
+                      width="18"
+                      height="18"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.1"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M12 19V5" />
+                      <path d="m6 11 6-6 6 6" />
+                    </svg>
+                  </button>
+                  <span
+                    id="workspace-send-tip"
+                    role="tooltip"
+                    className={`${styles.iconTooltip} ${styles.iconTooltipRight}`}
+                  >
+                    {isZh ? '发送' : 'Send'}
+                  </span>
+                </span>
               )}
             </div>
           </div>

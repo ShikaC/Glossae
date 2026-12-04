@@ -9,6 +9,7 @@ import type {
   WorkspaceView,
 } from '@contracts/types'
 import { getMessages } from '@renderer/i18n/index'
+import { applyDocumentTheme, useDocumentTheme } from '@renderer/theme'
 import { SettingsSurface } from '@renderer/surfaces/settings/SettingsSurface'
 import { ConversationThreadPane, type WorkspaceStreamingState } from './ConversationThreadPane'
 import { KnowledgeWorkspacePane } from './KnowledgeWorkspacePane'
@@ -20,15 +21,6 @@ import styles from './WorkspaceSurface.module.css'
  * - 右侧主区域：展示所选历史会话详情并支持继续追问/联网查证，或切换至知识库 / 完整设置面板
  * - 首次启动未完成引导或未配置模型时默认落到设置视图，确保新用户引导与自动化测试流畅衔接
  */
-
-function applyDocumentTheme(theme: AppSettingsView['theme']): void {
-  const prefersDark =
-    typeof window !== 'undefined' &&
-    window.matchMedia &&
-    window.matchMedia('(prefers-color-scheme: dark)').matches
-  document.documentElement.dataset.theme =
-    theme === 'system' ? (prefersDark ? 'dark' : 'light') : theme
-}
 
 function formatRelativeTime(iso: string, isZh: boolean): string {
   const ms = Date.now() - Date.parse(iso)
@@ -155,8 +147,14 @@ export function WorkspaceSurface() {
     const unsubConversations = window.glossae.on('conversations:changed', (nextSummaries) => {
       setSummaries(nextSummaries)
       const currentId = selectedIdRef.current
-      if (currentId && nextSummaries.some((item) => item.id === currentId)) {
+      if (!currentId) return
+      if (nextSummaries.some((item) => item.id === currentId)) {
         void loadConversationDetail(currentId)
+      } else {
+        // 当前选中会话已被清空或归档时立即清理右侧详情与流式状态，避免残留已删会话
+        selectConversationId(null)
+        setActiveConversation(null)
+        setStreamingState((prev) => (prev?.conversationId === currentId ? null : prev))
       }
     })
 
@@ -199,12 +197,23 @@ export function WorkspaceSurface() {
     }
   }, [loadConversationDetail, selectConversationId])
 
+  const effectiveTheme = useDocumentTheme(settings?.theme)
+
   useEffect(() => {
     document.documentElement.lang = locale
-    if (settings) {
-      applyDocumentTheme(settings.theme)
+  }, [locale])
+
+  async function handleToggleTheme(): Promise<void> {
+    const nextTheme: AppSettingsView['theme'] = effectiveTheme === 'dark' ? 'light' : 'dark'
+    applyDocumentTheme(nextTheme)
+    setSettings((prev) => (prev ? { ...prev, theme: nextTheme } : prev))
+    try {
+      const updated = await window.glossae.invoke('settings:update', { theme: nextTheme })
+      setSettings(updated)
+    } catch {
+      // 保存异常时保留本地状态，下一次同步兜底
     }
-  }, [locale, settings])
+  }
 
   const filteredSummaries = useMemo(() => {
     const q = filterText.trim().toLowerCase()
@@ -332,33 +341,35 @@ export function WorkspaceSurface() {
             {item.sourceApp && <span>{item.sourceApp}</span>}
           </span>
         </div>
-        <span className={styles.convTime}>{formatRelativeTime(item.updatedAt, isZh)}</span>
-        <button
-          type="button"
-          className={styles.convArchiveBtn}
-          title={isZh ? '归档会话' : 'Archive conversation'}
-          aria-label={isZh ? `归档会话 ${item.title}` : `Archive ${item.title}`}
-          onClick={(e) => {
-            e.stopPropagation()
-            void handleArchiveConversation(item.id)
-          }}
-        >
-          <svg
-            width="13"
-            height="13"
-            viewBox="0 0 16 16"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.4"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
+        <div className={styles.convTrail}>
+          <span className={styles.convTime}>{formatRelativeTime(item.updatedAt, isZh)}</span>
+          <button
+            type="button"
+            className={styles.convArchiveBtn}
+            title={isZh ? '归档会话' : 'Archive conversation'}
+            aria-label={isZh ? `归档会话 ${item.title}` : `Archive ${item.title}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              void handleArchiveConversation(item.id)
+            }}
           >
-            <rect x="2" y="2.5" width="12" height="3" rx="0.8" />
-            <path d="M3.2 5.5v7.2a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V5.5" />
-            <path d="M6.5 8.8h3" />
-          </svg>
-        </button>
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="2" y="2.5" width="12" height="3" rx="0.8" />
+              <path d="M3.2 5.5v7.2a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V5.5" />
+              <path d="M6.5 8.8h3" />
+            </svg>
+          </button>
+        </div>
       </div>
     )
   }
@@ -472,11 +483,91 @@ export function WorkspaceSurface() {
           >
             <span className={styles.navBtnLeft}>
               <span className={styles.navIcon} aria-hidden="true">
-                ⚙
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <circle cx="12" cy="12" r="3" />
+                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+                </svg>
               </span>
               <span>{isZh ? '设置' : 'Settings'}</span>
             </span>
           </a>
+          <span className={styles.iconBtnWrap}>
+            <button
+              type="button"
+              className={styles.themeToggleBtn}
+              aria-label={
+                effectiveTheme === 'dark'
+                  ? isZh
+                    ? '切换为浅色模式'
+                    : 'Switch to Light Mode'
+                  : isZh
+                    ? '切换为深色模式'
+                    : 'Switch to Dark Mode'
+              }
+              aria-describedby="workspace-theme-toggle-tip"
+              onClick={() => void handleToggleTheme()}
+            >
+              {effectiveTheme === 'dark' ? (
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2" />
+                  <path d="M12 20v2" />
+                  <path d="m4.93 4.93 1.41 1.41" />
+                  <path d="m17.66 17.66 1.41 1.41" />
+                  <path d="M2 12h2" />
+                  <path d="M20 12h2" />
+                  <path d="m6.34 17.66-1.41 1.41" />
+                  <path d="m19.07 4.93-1.41 1.41" />
+                </svg>
+              ) : (
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z" />
+                </svg>
+              )}
+            </button>
+            <span
+              id="workspace-theme-toggle-tip"
+              role="tooltip"
+              className={`${styles.iconTooltip} ${styles.iconTooltipRight}`}
+            >
+              {effectiveTheme === 'dark'
+                ? isZh
+                  ? '切换浅色'
+                  : 'Light Mode'
+                : isZh
+                  ? '切换深色'
+                  : 'Dark Mode'}
+            </span>
+          </span>
         </div>
       </aside>
 
@@ -512,7 +603,6 @@ export function WorkspaceSurface() {
               setSettingsSection('knowledge')
               setView('settings')
             }}
-            onStartChat={() => setView('conversations')}
           />
         )}
 
@@ -520,6 +610,7 @@ export function WorkspaceSurface() {
           <SettingsSurface
             embedded
             requestedSection={settingsSection}
+            externalTheme={settings?.theme}
             onSectionChange={setSettingsSection}
             onSettingsChanged={(next) => setSettings(next)}
           />
