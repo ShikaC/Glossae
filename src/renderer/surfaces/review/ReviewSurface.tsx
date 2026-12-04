@@ -20,8 +20,10 @@ import type {
   SinkTarget,
 } from '@contracts/types'
 import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
+import { ConfirmDialog } from '@renderer/components/ConfirmDialog'
 import { DomainTagInput, parseDomainTags } from '@renderer/components/DomainTagInput'
 import { getMessages } from '@renderer/i18n/index'
+import { useDocumentTheme } from '@renderer/theme'
 import styles from './ReviewSurface.module.css'
 
 /**
@@ -80,6 +82,7 @@ export function ReviewSurface() {
   const [sinkReport, setSinkReport] = useState<SinkReport | null>(null)
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [confirmRejectOpen, setConfirmRejectOpen] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [fieldError, setFieldError] = useState<ReviewFieldError | null>(null)
   const [toast, setToast] = useState<string | null>(null)
@@ -160,8 +163,9 @@ export function ReviewSurface() {
 
   const loadDraft = useCallback(
     async (draftId: string) => {
-      // 打开新草稿时取消上一条审核完成触发的延迟自动关闭，避免误关新打开的审核窗
+      // 打开新草稿时取消上一条审核完成触发的延迟自动关闭，并关闭残留的丢弃确认框，避免误操作新草稿
       clearAutoCloseTimer()
+      setConfirmRejectOpen(false)
       // 切换至另一草稿前先刷盘当前未保存改动，避免丢失编辑
       if (activeDraftIdRef.current && activeDraftIdRef.current !== draftId) {
         if (pendingSaveRef.current) {
@@ -256,17 +260,11 @@ export function ReviewSurface() {
     }
   }, [clearAutoCloseTimer, loadDraft])
 
+  useDocumentTheme(config?.theme)
+
   useEffect(() => {
     document.documentElement.lang = locale
-    if (config) {
-      const prefersDark =
-        typeof window !== 'undefined' &&
-        window.matchMedia &&
-        window.matchMedia('(prefers-color-scheme: dark)').matches
-      document.documentElement.dataset.theme =
-        config.theme === 'system' ? (prefersDark ? 'dark' : 'light') : config.theme
-    }
-  }, [locale, config])
+  }, [locale])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -411,8 +409,8 @@ export function ReviewSurface() {
                 ? '已保存修改'
                 : 'Changes saved'
               : isZh
-                ? `已成功写入知识库（${okCount}/${total}）`
-                : `Saved to knowledge base (${okCount}/${total})`
+                ? '已成功写入知识库'
+                : 'Saved to knowledge base'
             : isZh
               ? `部分目标未完成（已写入 ${okCount}/${total}），请查看下方状态`
               : `Partial write (${okCount}/${total})`,
@@ -991,7 +989,7 @@ export function ReviewSurface() {
                   type="button"
                   className={`${styles.btn} ${styles.btnDanger}`}
                   disabled={busy}
-                  onClick={() => void handleReject()}
+                  onClick={() => setConfirmRejectOpen(true)}
                 >
                   {canFinishPartial
                     ? isZh
@@ -1049,6 +1047,63 @@ export function ReviewSurface() {
           </footer>
         </>
       )}
+
+      <ConfirmDialog
+        open={confirmRejectOpen}
+        title={
+          canFinishPartial
+            ? isZh
+              ? '确认结束处理该词条？'
+              : 'Finish Processing Draft?'
+            : isEntryEdit
+              ? isZh
+                ? '确认放弃本次编辑？'
+                : 'Discard Current Edit?'
+              : isZh
+                ? '确认丢弃该待审核词条？'
+                : 'Discard Pending Draft?'
+        }
+        description={
+          canFinishPartial
+            ? isZh
+              ? '将结束本次部分写入记录的后续处理并关闭当前窗口。'
+              : 'Marks this partial-write draft as finished and closes the window.'
+            : isEntryEdit
+              ? isZh
+                ? '将放弃本次尚未保存的修改并关闭窗口，原已收录词条保持不变。'
+                : 'Discards unsaved edits and closes the window. The existing glossary entry stays unchanged.'
+              : isZh
+                ? `将丢弃词条「${term.trim() || draft?.review.term || ''}」并移入已放弃历史，不再写入知识库。`
+                : `Discards "${term.trim() || draft?.review.term || ''}" without saving it to the glossary.`
+        }
+        confirmLabel={
+          busy
+            ? isZh
+              ? '处理中…'
+              : 'Working…'
+            : canFinishPartial
+              ? isZh
+                ? '确认结束'
+                : 'Confirm Finish'
+              : isEntryEdit
+                ? isZh
+                  ? '确认放弃'
+                  : 'Discard Edit'
+                : isZh
+                  ? '确认丢弃'
+                  : 'Confirm Discard'
+        }
+        cancelLabel={isZh ? '取消' : 'Cancel'}
+        busy={busy}
+        onCancel={() => {
+          if (!busy) setConfirmRejectOpen(false)
+        }}
+        onConfirm={() => {
+          void handleReject().finally(() => {
+            setConfirmRejectOpen(false)
+          })
+        }}
+      />
 
       {toast && (
         <div className={styles.toast} role="status">

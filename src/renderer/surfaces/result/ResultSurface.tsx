@@ -13,6 +13,7 @@ import type {
 import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
 import { DocumentAttachmentCard } from '@renderer/components/DocumentAttachmentCard'
 import { getMessages } from '@renderer/i18n/index'
+import { useDocumentTheme } from '@renderer/theme'
 import styles from './ResultSurface.module.css'
 
 /**
@@ -173,6 +174,7 @@ export function ResultSurface() {
   const [activeDraft, setActiveDraft] = useState<DraftEntryView | null>(null)
   const [draftError, setDraftError] = useState<AppError | null>(null)
   const [sinkReport, setSinkReport] = useState<SinkReport | null>(null)
+  const [autoSavedInResult, setAutoSavedInResult] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
 
   const currentRequestIdRef = useRef<string | null>(null)
@@ -183,6 +185,8 @@ export function ResultSurface() {
   const threadEndRef = useRef<HTMLDivElement | null>(null)
   const configRef = useRef<RuntimeConfigView | null>(null)
   const pinnedRef = useRef(false)
+  const userOpenedReviewRef = useRef(false)
+  const creatingRevisionRef = useRef(false)
   const savedAutoCloseTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
@@ -235,8 +239,10 @@ export function ResultSurface() {
         setFollowUpText('')
         setActiveDraft(null)
         activeDraftIdRef.current = null
+        userOpenedReviewRef.current = false
         setDraftError(null)
         setSinkReport(null)
+        setAutoSavedInResult(false)
         const curCfg = configRef.current
         setFollowUpWebSearch(
           Boolean(curCfg?.search.webSearch.enabled && curCfg.search.webSearch.trigger === 'auto'),
@@ -263,6 +269,15 @@ export function ResultSurface() {
         conversationRequestIdsRef.current.add(payload.requestId)
         const promptText = pendingFollowUpTextRef.current?.trim() || ''
         pendingFollowUpTextRef.current = null
+        // 进入新一轮追问时清理上一轮的入库提示与自动关闭状态，防止上一轮徽章串到新回复
+        if (savedAutoCloseTimerRef.current !== null) {
+          window.clearTimeout(savedAutoCloseTimerRef.current)
+          savedAutoCloseTimerRef.current = null
+        }
+        userOpenedReviewRef.current = false
+        setSinkReport(null)
+        setAutoSavedInResult(false)
+        setDraftError(null)
         setTurns((prev) => {
           const existingIndex = prev.findIndex((item) => item.requestId === payload.requestId)
           if (existingIndex >= 0) {
@@ -429,9 +444,17 @@ export function ResultSurface() {
     const unsubSinkStatus = window.glossae.on('knowledge:sinkStatus', (report) => {
       if (activeDraftIdRef.current && report.draftId === activeDraftIdRef.current) {
         setSinkReport(report)
+        const isAutoApproved = Boolean(report.autoApproved)
+        setAutoSavedInResult(isAutoApproved)
         const allOk = report.results.length > 0 && report.results.every((r) => r.status === 'ok')
-        // 术语成功写入全部目标且结果面板未置顶时，自动收起当前悬浮详情页，回归阅读流
-        if (allOk && !pinnedRef.current && currentRequestIdRef.current) {
+        // 仅在用户主动打开审核窗确认写入且结果面板未置顶时自动收起；高置信度自动写入保持面板停留以便阅读
+        if (
+          allOk &&
+          !isAutoApproved &&
+          userOpenedReviewRef.current &&
+          !pinnedRef.current &&
+          currentRequestIdRef.current
+        ) {
           const targetReqId = currentRequestIdRef.current
           if (savedAutoCloseTimerRef.current !== null) {
             window.clearTimeout(savedAutoCloseTimerRef.current)
@@ -466,17 +489,11 @@ export function ResultSurface() {
     }
   }, [])
 
+  useDocumentTheme(config?.theme)
+
   useEffect(() => {
     document.documentElement.lang = locale
-    if (config) {
-      const prefersDark =
-        typeof window !== 'undefined' &&
-        window.matchMedia &&
-        window.matchMedia('(prefers-color-scheme: dark)').matches
-      document.documentElement.dataset.theme =
-        config.theme === 'system' ? (prefersDark ? 'dark' : 'light') : config.theme
-    }
-  }, [locale, config])
+  }, [locale])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -581,6 +598,14 @@ export function ResultSurface() {
   async function handleRetry(options?: { enableWebSearch?: boolean }): Promise<void> {
     if (!openPayload) return
     const targetId = openPayload.requestId
+    if (savedAutoCloseTimerRef.current !== null) {
+      window.clearTimeout(savedAutoCloseTimerRef.current)
+      savedAutoCloseTimerRef.current = null
+    }
+    userOpenedReviewRef.current = false
+    setSinkReport(null)
+    setAutoSavedInResult(false)
+    setDraftError(null)
     setTurns((prev) =>
       prev.map((item) =>
         item.requestId === targetId
@@ -713,16 +738,21 @@ export function ResultSurface() {
 
   async function handleOpenReview(): Promise<void> {
     if (!activeDraft) return
+    userOpenedReviewRef.current = true
     try {
       await window.glossae.invoke('draft:open', { draftId: activeDraft.id })
     } catch (err) {
+      userOpenedReviewRef.current = false
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '打开审核窗口失败' : 'Failed to open review'))
     }
   }
 
   async function handleCreateRevisionAndReview(): Promise<void> {
-    if (!openPayload) return
+    if (!openPayload || creatingRevisionRef.current) return
+    creatingRevisionRef.current = true
+    const prevDraftId = activeDraftIdRef.current
+    userOpenedReviewRef.current = true
     try {
       const { draftId } = await window.glossae.invoke('draft:createRevision', {
         requestId: openPayload.requestId,
@@ -730,8 +760,12 @@ export function ResultSurface() {
       activeDraftIdRef.current = draftId
       await window.glossae.invoke('draft:open', { draftId })
     } catch (err) {
+      activeDraftIdRef.current = prevDraftId
+      userOpenedReviewRef.current = false
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '更新术语草稿失败' : 'Failed to update term draft'))
+    } finally {
+      creatingRevisionRef.current = false
     }
   }
 
@@ -812,29 +846,99 @@ export function ResultSurface() {
             )}
           </div>
           <div className={styles.headerRight}>
-            <button
-              type="button"
-              className={styles.pinBtn}
-              aria-label={isZh ? '在主窗打开会话' : 'Open in Main Workspace'}
-              title={isZh ? '在主窗口会话工作台中打开并留档查看' : 'Open in Main Workspace'}
-              onClick={() =>
-                void window.glossae.invoke('workspace:open', {
-                  view: 'conversations',
-                  ...(baseRequestId ? { conversationId: baseRequestId } : {}),
-                })
-              }
-            >
-              {isZh ? '在主窗打开' : 'Workspace'}
-            </button>
-            <button
-              type="button"
-              className={`${styles.pinBtn} ${pinned ? styles.pinBtnActive : ''}`}
-              aria-pressed={pinned}
-              aria-label={pinned ? (isZh ? '取消置顶' : 'Unpin') : isZh ? '置顶窗口' : 'Pin window'}
-              onClick={() => void handleTogglePin()}
-            >
-              {pinned ? (isZh ? '已置顶' : 'Pinned') : isZh ? '置顶' : 'Pin'}
-            </button>
+            <span className={styles.iconBtnWrap}>
+              <button
+                type="button"
+                className={styles.headerIconBtn}
+                aria-label={isZh ? '在主窗打开会话' : 'Open in Main Workspace'}
+                aria-describedby="result-open-workspace-tip"
+                onClick={() =>
+                  void window.glossae.invoke('workspace:open', {
+                    view: 'conversations',
+                    ...(baseRequestId ? { conversationId: baseRequestId } : {}),
+                  })
+                }
+              >
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                  <path d="M15 3h6v6" />
+                  <path d="M10 14 21 3" />
+                </svg>
+              </button>
+              <span
+                id="result-open-workspace-tip"
+                role="tooltip"
+                className={`${styles.iconTooltip} ${styles.iconTooltipBottom}`}
+              >
+                {isZh ? '在主窗中打开' : 'Open in Main Window'}
+              </span>
+            </span>
+            <span className={styles.iconBtnWrap}>
+              <button
+                type="button"
+                className={`${styles.headerIconBtn} ${pinned ? styles.headerIconBtnActive : ''}`}
+                aria-pressed={pinned}
+                aria-label={
+                  pinned ? (isZh ? '取消置顶' : 'Unpin') : isZh ? '置顶窗口' : 'Pin window'
+                }
+                aria-describedby="result-pin-tip"
+                onClick={() => void handleTogglePin()}
+              >
+                {pinned ? (
+                  <svg
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M12 17v5" />
+                    <path
+                      d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1Z"
+                      fill="currentColor"
+                    />
+                  </svg>
+                ) : (
+                  <svg
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <g transform="rotate(42 12 12)">
+                      <path d="M12 17v5" />
+                      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1Z" />
+                    </g>
+                  </svg>
+                )}
+              </button>
+              <span
+                id="result-pin-tip"
+                role="tooltip"
+                className={`${styles.iconTooltip} ${styles.iconTooltipBottom}`}
+              >
+                {pinned ? (isZh ? '取消置顶' : 'Unpin') : isZh ? '置顶' : 'Pin'}
+              </span>
+            </span>
             <button
               type="button"
               className={styles.closeBtn}
@@ -1230,12 +1334,38 @@ export function ResultSurface() {
 
                     {showCompletedMeta && turn.answer && (
                       <div className={styles.metaRow}>
+                        {turn.requestId === activeTurn.requestId &&
+                          sinkReport &&
+                          sinkReport.results.length > 0 &&
+                          sinkReport.results.every((r) => r.status === 'ok') && (
+                            <span
+                              className={`${styles.badge} ${styles.badgeSaved}`}
+                              title={
+                                isZh
+                                  ? '已同步写入本地术语库与检索索引'
+                                  : 'Synced to local glossary and search index'
+                              }
+                            >
+                              {autoSavedInResult
+                                ? isZh
+                                  ? '已自动收录至知识库'
+                                  : 'Auto-saved to Glossary'
+                                : isZh
+                                  ? '已写入知识库'
+                                  : 'Saved to Glossary'}
+                            </span>
+                          )}
                         <span className={styles.badge}>
                           {isZh ? '置信度' : 'Confidence'}: {turn.answer.confidence}
                         </span>
                         {turn.answer.domain && (
                           <span className={styles.badge}>
                             {isZh ? '领域' : 'Domain'}: {turn.answer.domain}
+                          </span>
+                        )}
+                        {turn.answer.site && (
+                          <span className={styles.badge}>
+                            {isZh ? '站点' : 'Site'}: {turn.answer.site}
                           </span>
                         )}
                         {isVisionFallback && (
@@ -1366,135 +1496,285 @@ export function ResultSurface() {
         </div>
 
         <div className={styles.followUpBar}>
-          <button
-            type="button"
-            className={`${styles.btn} ${followUpWebSearch ? styles.btnWebActive : styles.btnWebOff}`}
-            aria-pressed={followUpWebSearch}
-            disabled={!canFollowUp}
-            title={
-              isZh
-                ? followUpWebSearch
-                  ? '联网搜索已开启（点击关闭）'
-                  : '联网搜索已关闭（点击开启，追问前将先联网查证）'
-                : followUpWebSearch
-                  ? 'Web search enabled (click to disable)'
-                  : 'Web search disabled (click to enable)'
-            }
-            onClick={() => setFollowUpWebSearch((prev) => !prev)}
-          >
-            {isZh ? '联网' : 'Web'}
-          </button>
-          <AutoGrowTextarea
-            className={styles.followUpInput}
-            aria-label={isZh ? '追问输入框' : 'Follow-up input'}
-            maxHeight={140}
-            disabled={!canFollowUp || submittingFollowUp}
-            placeholder={
-              canFollowUp
-                ? isZh
-                  ? '输入消息继续对话（Enter 发送，Shift+Enter 换行）'
-                  : 'Ask a follow-up (Enter to send, Shift+Enter for newline)'
-                : isZh
-                  ? '回答生成完成后可继续对话…'
-                  : 'Wait for reply to continue chatting…'
-            }
-            value={followUpText}
-            onChange={(e) => setFollowUpText(e.target.value)}
-            onKeyDown={(e) => {
-              if (
-                e.key === 'Enter' &&
-                !e.shiftKey &&
-                !e.nativeEvent.isComposing &&
-                e.nativeEvent.keyCode !== 229
-              ) {
-                e.preventDefault()
-                void handleSendFollowUp()
+          <div className={styles.composerBox}>
+            <AutoGrowTextarea
+              className={styles.followUpInput}
+              aria-label={isZh ? '追问输入框' : 'Follow-up input'}
+              maxHeight={140}
+              disabled={!canFollowUp || submittingFollowUp}
+              placeholder={
+                canFollowUp
+                  ? isZh
+                    ? '输入消息继续对话（Enter 发送，Shift+Enter 换行）'
+                    : 'Ask a follow-up (Enter to send, Shift+Enter for newline)'
+                  : isZh
+                    ? '回答生成完成后可继续对话…'
+                    : 'Wait for reply to continue chatting…'
               }
-            }}
-          />
-          <button
-            type="button"
-            className={`${styles.btn} ${styles.btnPrimary}`}
-            disabled={!canFollowUp || submittingFollowUp || !followUpText.trim()}
-            onClick={() => void handleSendFollowUp()}
-          >
-            {isZh ? '发送' : 'Send'}
-          </button>
+              value={followUpText}
+              onChange={(e) => setFollowUpText(e.target.value)}
+              onKeyDown={(e) => {
+                if (
+                  e.key === 'Enter' &&
+                  !e.shiftKey &&
+                  !e.nativeEvent.isComposing &&
+                  e.nativeEvent.keyCode !== 229
+                ) {
+                  e.preventDefault()
+                  void handleSendFollowUp()
+                }
+              }}
+            />
+            <div className={styles.composerToolbar}>
+              <div className={styles.composerToolsLeft}>
+                <span className={styles.iconBtnWrap}>
+                  <button
+                    type="button"
+                    className={`${styles.iconBtn} ${followUpWebSearch ? styles.iconBtnWebActive : ''}`}
+                    aria-label={isZh ? '联网' : 'Web'}
+                    aria-pressed={followUpWebSearch}
+                    aria-describedby="result-web-toggle-tip"
+                    disabled={!canFollowUp}
+                    onClick={() => setFollowUpWebSearch((prev) => !prev)}
+                  >
+                    <svg
+                      width="17"
+                      height="17"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <circle cx="12" cy="12" r="9.5" />
+                      <path d="M2.5 12h19" />
+                      <path d="M12 2.5a14.5 14.5 0 0 1 0 19 14.5 14.5 0 0 1 0-19Z" />
+                    </svg>
+                  </button>
+                  <span id="result-web-toggle-tip" role="tooltip" className={styles.iconTooltip}>
+                    {followUpWebSearch
+                      ? isZh
+                        ? '关闭联网'
+                        : 'Disable Web'
+                      : isZh
+                        ? '联网搜索'
+                        : 'Web Search'}
+                  </span>
+                </span>
+                {!streaming && (canRetry || Boolean(activeAnswer)) && (
+                  <span className={styles.iconBtnWrap}>
+                    <button
+                      type="button"
+                      className={styles.iconBtn}
+                      aria-label={isZh ? '联网查证' : 'Verify on Web'}
+                      aria-describedby="result-web-verify-tip"
+                      onClick={() => void handleVerifyOnWeb()}
+                    >
+                      <svg
+                        width="17"
+                        height="17"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M20 11.5a8.5 8.5 0 1 0-8.5 8.5" />
+                        <path d="M3 11.5h17" />
+                        <path d="M11.5 3a12.5 12.5 0 0 0 0 17" />
+                        <path d="M11.5 3c2.2 2.2 3.5 5.2 3.7 8.5" />
+                        <circle cx="17.2" cy="17.2" r="3.2" />
+                        <path d="m19.6 19.6 2.2 2.2" />
+                      </svg>
+                    </button>
+                    <span id="result-web-verify-tip" role="tooltip" className={styles.iconTooltip}>
+                      {isZh ? '联网查证' : 'Verify on Web'}
+                    </span>
+                  </span>
+                )}
+                {!streaming && activeAnswer && (
+                  <span className={styles.iconBtnWrap}>
+                    <button
+                      type="button"
+                      className={styles.iconBtn}
+                      aria-label={isZh ? '查术语库' : 'Glossary'}
+                      aria-describedby="result-glossary-tip"
+                      onClick={() => void handleOpenKnowledge()}
+                    >
+                      <svg
+                        width="17"
+                        height="17"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H11v17H4.5A2.5 2.5 0 0 0 2 22.5V5.5Z" />
+                        <path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H13v17h6.5a2.5 2.5 0 0 1 2.5 2.5V5.5Z" />
+                      </svg>
+                    </button>
+                    <span id="result-glossary-tip" role="tooltip" className={styles.iconTooltip}>
+                      {isZh ? '查术语库' : 'Glossary'}
+                    </span>
+                  </span>
+                )}
+              </div>
+              <div className={styles.composerToolsRight}>
+                {streaming ? (
+                  <span className={styles.iconBtnWrap}>
+                    <button
+                      type="button"
+                      className={`${styles.iconBtn} ${styles.iconBtnPause}`}
+                      aria-label={isZh ? '暂停' : 'Pause'}
+                      aria-describedby="result-pause-tip"
+                      onClick={() => void handleCancel()}
+                    >
+                      <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true">
+                        <rect x="6.5" y="5" width="3.5" height="14" rx="1" fill="currentColor" />
+                        <rect x="14" y="5" width="3.5" height="14" rx="1" fill="currentColor" />
+                      </svg>
+                    </button>
+                    <span
+                      id="result-pause-tip"
+                      role="tooltip"
+                      className={`${styles.iconTooltip} ${styles.iconTooltipRight}`}
+                    >
+                      {isZh ? '暂停' : 'Pause'}
+                    </span>
+                  </span>
+                ) : (
+                  <span className={styles.iconBtnWrap}>
+                    <button
+                      type="button"
+                      className={`${styles.iconBtn} ${styles.iconBtnSend}`}
+                      aria-label={isZh ? '发送' : 'Send'}
+                      aria-describedby="result-send-tip"
+                      disabled={!canFollowUp || submittingFollowUp || !followUpText.trim()}
+                      onClick={() => void handleSendFollowUp()}
+                    >
+                      <svg
+                        width="18"
+                        height="18"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.1"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M12 19V5" />
+                        <path d="m6 11 6-6 6 6" />
+                      </svg>
+                    </button>
+                    <span
+                      id="result-send-tip"
+                      role="tooltip"
+                      className={`${styles.iconTooltip} ${styles.iconTooltipRight}`}
+                    >
+                      {isZh ? '发送' : 'Send'}
+                    </span>
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
         </div>
 
-        {(streaming || canRetry || Boolean(activeAnswer)) && (
-          <footer className={styles.footer}>
-            {sinkReport && (
-              <div className={styles.metaRow} style={{ marginBottom: 6 }}>
-                {(() => {
-                  const okCount = sinkReport.results.filter((r) => r.status === 'ok').length
-                  const total = sinkReport.results.length
-                  const failedNames = sinkReport.results
-                    .filter((r) => r.status === 'failed' || r.status === 'blocked')
-                    .map((r) => r.sink)
-                  const summaryText =
-                    okCount === total
-                      ? isZh
-                        ? `已写入知识库（${okCount}/${total}）`
-                        : `Saved (${okCount}/${total})`
-                      : isZh
-                        ? `已写入 ${okCount}/${total}，${failedNames.join('/')} 待处理`
-                        : `Saved ${okCount}/${total}, ${failedNames.join('/')} pending`
-                  const hasRetryable = sinkReport.results.some(
-                    (r) => r.status === 'failed' || r.status === 'blocked',
-                  )
-                  const hasPendingOrFailed = sinkReport.results.some(
-                    (r) => r.status === 'pending' || r.status === 'failed',
-                  )
-                  return (
-                    <>
-                      <span
-                        className={`${styles.badge} ${okCount < total ? styles.badgeWarn : ''}`}
-                      >
-                        {summaryText}
-                      </span>
-                      {hasRetryable && (
-                        <button
-                          type="button"
-                          className={styles.btn}
-                          onClick={() => void handleRetrySinkInResult()}
-                        >
-                          {isZh ? '重试写入' : 'Retry Write'}
-                        </button>
-                      )}
-                      {okCount > 0 && hasPendingOrFailed && (
-                        <button
-                          type="button"
-                          className={styles.btn}
-                          onClick={() => void handleStopRetryInResult()}
-                        >
-                          {isZh ? '停止重试' : 'Stop Retry'}
-                        </button>
-                      )}
-                    </>
-                  )
-                })()}
-              </div>
-            )}
-            {draftError && (
-              <div className={styles.metaRow} style={{ marginBottom: 6 }}>
-                <span className={`${styles.badge} ${styles.badgeWarn}`}>
-                  {draftError.code}: {draftError.message}
-                </span>
-              </div>
-            )}
-            <div className={styles.actions}>
-              {streaming ? (
-                <button
-                  type="button"
-                  className={`${styles.btn} ${styles.btnDanger}`}
-                  onClick={() => void handleCancel()}
-                >
-                  {isZh ? '取消' : 'Cancel'}
-                </button>
-              ) : (
-                <>
-                  {canRetry && (
+        {(() => {
+          const allSinksOk = Boolean(
+            sinkReport &&
+            sinkReport.results.length > 0 &&
+            sinkReport.results.every((r) => r.status === 'ok'),
+          )
+          const showIncompleteSinkBanner = Boolean(sinkReport && !allSinksOk)
+          const showReviewAndSave = Boolean(
+            !streaming &&
+            activeAnswer &&
+            !activeAnswer.interrupted &&
+            activeDraft &&
+            activeTurn.requestKind === 'first' &&
+            !(sinkReport && sinkReport.draftId === activeDraft.id && allSinksOk),
+          )
+          const showUpdateTerm = Boolean(
+            !streaming &&
+            activeAnswer &&
+            !activeAnswer.interrupted &&
+            activeTurn.requestKind === 'followUp' &&
+            !allSinksOk,
+          )
+          const showRetryAction = Boolean(!streaming && canRetry)
+          if (
+            !showIncompleteSinkBanner &&
+            !draftError &&
+            !showRetryAction &&
+            !showReviewAndSave &&
+            !showUpdateTerm
+          ) {
+            return null
+          }
+          return (
+            <footer className={styles.footer}>
+              {showIncompleteSinkBanner && sinkReport && (
+                <div className={styles.metaRow} style={{ marginBottom: 6 }}>
+                  {(() => {
+                    const okCount = sinkReport.results.filter((r) => r.status === 'ok').length
+                    const total = sinkReport.results.length
+                    const failedNames = sinkReport.results
+                      .filter((r) => r.status === 'failed' || r.status === 'blocked')
+                      .map((r) => r.sink)
+                    const summaryText = isZh
+                      ? `已写入 ${okCount}/${total}，${failedNames.join('/')} 待处理`
+                      : `Saved ${okCount}/${total}, ${failedNames.join('/')} pending`
+                    const hasRetryable = sinkReport.results.some(
+                      (r) => r.status === 'failed' || r.status === 'blocked',
+                    )
+                    const hasPendingOrFailed = sinkReport.results.some(
+                      (r) => r.status === 'pending' || r.status === 'failed',
+                    )
+                    return (
+                      <>
+                        <span className={`${styles.badge} ${styles.badgeWarn}`}>{summaryText}</span>
+                        {hasRetryable && (
+                          <button
+                            type="button"
+                            className={styles.btn}
+                            onClick={() => void handleRetrySinkInResult()}
+                          >
+                            {isZh ? '重试写入' : 'Retry Write'}
+                          </button>
+                        )}
+                        {okCount > 0 && hasPendingOrFailed && (
+                          <button
+                            type="button"
+                            className={styles.btn}
+                            onClick={() => void handleStopRetryInResult()}
+                          >
+                            {isZh ? '停止重试' : 'Stop Retry'}
+                          </button>
+                        )}
+                      </>
+                    )
+                  })()}
+                </div>
+              )}
+              {draftError && (
+                <div className={styles.metaRow} style={{ marginBottom: 6 }}>
+                  <span className={`${styles.badge} ${styles.badgeWarn}`}>
+                    {draftError.code}: {draftError.message}
+                  </span>
+                </div>
+              )}
+              {(showRetryAction || showReviewAndSave || showUpdateTerm) && (
+                <div className={styles.actions}>
+                  {showRetryAction && (
                     <button
                       type="button"
                       className={`${styles.btn} ${styles.btnPrimary}`}
@@ -1503,56 +1783,29 @@ export function ResultSurface() {
                       {isZh ? '重试' : 'Retry'}
                     </button>
                   )}
-                  {activeAnswer &&
-                    !activeAnswer.interrupted &&
-                    activeDraft &&
-                    activeTurn.requestKind === 'first' &&
-                    !(
-                      sinkReport &&
-                      sinkReport.draftId === activeDraft.id &&
-                      sinkReport.results.length > 0 &&
-                      sinkReport.results.every((r) => r.status === 'ok')
-                    ) && (
-                      <button
-                        type="button"
-                        className={`${styles.btn} ${styles.btnPrimary}`}
-                        onClick={() => void handleOpenReview()}
-                      >
-                        {isZh ? '审核并保存' : 'Review & Save'}
-                      </button>
-                    )}
-                  {activeAnswer &&
-                    !activeAnswer.interrupted &&
-                    activeTurn.requestKind === 'followUp' && (
-                      <button
-                        type="button"
-                        className={`${styles.btn} ${styles.btnPrimary}`}
-                        onClick={() => void handleCreateRevisionAndReview()}
-                      >
-                        {isZh ? '更新术语' : 'Update Term'}
-                      </button>
-                    )}
-                  <button
-                    type="button"
-                    className={styles.btn}
-                    onClick={() => void handleVerifyOnWeb()}
-                  >
-                    {isZh ? '联网查证' : 'Verify on Web'}
-                  </button>
-                  {activeAnswer && (
+                  {showReviewAndSave && (
                     <button
                       type="button"
-                      className={styles.btn}
-                      onClick={() => void handleOpenKnowledge()}
+                      className={`${styles.btn} ${styles.btnPrimary}`}
+                      onClick={() => void handleOpenReview()}
                     >
-                      {isZh ? '查术语库' : 'Glossary'}
+                      {isZh ? '审核并保存' : 'Review & Save'}
                     </button>
                   )}
-                </>
+                  {showUpdateTerm && (
+                    <button
+                      type="button"
+                      className={`${styles.btn} ${styles.btnPrimary}`}
+                      onClick={() => void handleCreateRevisionAndReview()}
+                    >
+                      {isZh ? '更新术语' : 'Update Term'}
+                    </button>
+                  )}
+                </div>
               )}
-            </div>
-          </footer>
-        )}
+            </footer>
+          )
+        })()}
       </div>
 
       {toast && (

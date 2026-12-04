@@ -9,6 +9,7 @@ import type {
   SinkReport,
 } from '@contracts/types'
 import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
+import { ConfirmDialog } from '@renderer/components/ConfirmDialog'
 import { DomainTagInput, parseDomainTags } from '@renderer/components/DomainTagInput'
 import { DropdownSelect } from '@renderer/components/DropdownSelect'
 import styles from './KnowledgeBrowser.module.css'
@@ -30,7 +31,6 @@ export interface KnowledgeBrowserProps {
   initialDomain?: string
   isZh: boolean
   onOpenKnowledgeSettings?: () => void
-  onStartChat?: () => void
 }
 
 function buildHighlightRegex(rawQuery: string): RegExp | null {
@@ -87,7 +87,6 @@ export function KnowledgeBrowser({
   initialDomain = '',
   isZh,
   onOpenKnowledgeSettings,
-  onStartChat,
 }: KnowledgeBrowserProps) {
   const [tab, setTab] = useState<KnowledgeBrowserTab>(initialTab)
   const [query, setQuery] = useState(initialQuery)
@@ -113,6 +112,12 @@ export function KnowledgeBrowser({
   const [batchMessage, setBatchMessage] = useState<string | null>(null)
   const [batchInvalids, setBatchInvalids] = useState<ReviewFieldError[]>([])
   const [busy, setBusy] = useState(false)
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    title: string
+    description: string
+    confirmLabel: string
+    onConfirm: () => Promise<void>
+  } | null>(null)
   const [toast, setToast] = useState<string | null>(null)
   const [manualModalOpen, setManualModalOpen] = useState(false)
   const [manualTerm, setManualTerm] = useState('')
@@ -853,12 +858,7 @@ export function KnowledgeBrowser({
           </button>
           {onOpenKnowledgeSettings && (
             <button type="button" className={styles.btn} onClick={onOpenKnowledgeSettings}>
-              {isZh ? '知识库设置' : 'KB Settings'}
-            </button>
-          )}
-          {onStartChat && (
-            <button type="button" className={styles.btn} onClick={onStartChat}>
-              {isZh ? '返回会话' : 'Back to Chats'}
+              {isZh ? '设置' : 'Settings'}
             </button>
           )}
         </div>
@@ -1014,9 +1014,23 @@ export function KnowledgeBrowser({
                       }`}
                       onClick={() => setSelectedEntryId(entry.id)}
                     >
-                      <span className={styles.entryTerm}>
-                        {renderHighlightedText(entry.term, highlightRegex)}
-                      </span>
+                      <div className={styles.entryTitleRow}>
+                        <span className={styles.entryTerm}>
+                          {renderHighlightedText(entry.term, highlightRegex)}
+                        </span>
+                        {entry.autoApproved && (
+                          <span
+                            className={`${styles.badge} ${styles.badgeAuto}`}
+                            title={
+                              isZh
+                                ? '由高置信度自动写入知识库'
+                                : 'Auto-saved via high-confidence rule'
+                            }
+                          >
+                            {isZh ? '自动收录' : 'Auto'}
+                          </span>
+                        )}
+                      </div>
                       {(domainTags.length > 0 || siteTags.length > 0) && (
                         <div className={styles.entryTagRow}>
                           {domainTags.map((tag) => (
@@ -1082,6 +1096,18 @@ export function KnowledgeBrowser({
                           <span className={styles.badge}>
                             {isZh ? '置信度' : 'Confidence'}: {selectedEntry.confidence}
                           </span>
+                          {selectedEntry.autoApproved && (
+                            <span
+                              className={`${styles.badge} ${styles.badgeAuto}`}
+                              title={
+                                isZh
+                                  ? '由高置信度自动写入知识库'
+                                  : 'Auto-saved via high-confidence rule'
+                              }
+                            >
+                              {isZh ? '自动收录' : 'Auto-saved'}
+                            </span>
+                          )}
                           <span>
                             {isZh ? '更新于 ' : 'Updated '}
                             {selectedEntry.updatedAt.slice(0, 19).replace('T', ' ')}
@@ -1222,7 +1248,18 @@ export function KnowledgeBrowser({
                 type="button"
                 className={`${styles.btn} ${styles.btnDanger}`}
                 disabled={busy || selectedDraftIds.length === 0}
-                onClick={() => void handleBatchReject()}
+                onClick={() =>
+                  setPendingConfirm({
+                    title: isZh
+                      ? `确认批量丢弃所选 ${selectedDraftIds.length} 条草稿？`
+                      : `Discard ${selectedDraftIds.length} Selected Drafts?`,
+                    description: isZh
+                      ? '丢弃后这些待审核词条将移入历史记录（标记为已放弃），不会写入知识库。'
+                      : 'Selected pending drafts will be marked as rejected and moved to history.',
+                    confirmLabel: isZh ? '确认丢弃' : 'Confirm Discard',
+                    onConfirm: handleBatchReject,
+                  })
+                }
               >
                 {isZh ? '批量丢弃' : 'Batch Discard'}
               </button>
@@ -1383,7 +1420,18 @@ export function KnowledgeBrowser({
                 type="button"
                 className={`${styles.btn} ${styles.btnDanger}`}
                 disabled={busy || selectedHistoryIds.length === 0}
-                onClick={() => void handlePurgeHistory()}
+                onClick={() =>
+                  setPendingConfirm({
+                    title: isZh
+                      ? `确认永久清理所选 ${selectedHistoryIds.length} 条历史草稿？`
+                      : `Purge ${selectedHistoryIds.length} Selected Drafts?`,
+                    description: isZh
+                      ? '此操作将永久删除选中的终态草稿记录，且无法恢复（已收录进知识库的词条本身会保留）。'
+                      : 'Permanently removes selected terminal draft records. Approved glossary entries remain intact.',
+                    confirmLabel: isZh ? '确认清理' : 'Confirm Purge',
+                    onConfirm: handlePurgeHistory,
+                  })
+                }
               >
                 {isZh ? '清理所选历史草稿' : 'Purge Selected'}
               </button>
@@ -1407,13 +1455,20 @@ export function KnowledgeBrowser({
                   <div className={styles.draftMain}>
                     <div className={styles.entryTitleRow}>
                       <span className={styles.entryTerm}>{draft.review.term}</span>
-                      <span
-                        className={`${styles.badge} ${
-                          draft.status === 'written' ? styles.badgeOk : ''
-                        }`}
-                      >
-                        {statusBadgeText(draft.status, isZh)}
-                      </span>
+                      <div className={styles.entryTagRow}>
+                        {draft.autoApproved && (
+                          <span className={`${styles.badge} ${styles.badgeAuto}`}>
+                            {isZh ? '自动收录' : 'Auto'}
+                          </span>
+                        )}
+                        <span
+                          className={`${styles.badge} ${
+                            draft.status === 'written' ? styles.badgeOk : ''
+                          }`}
+                        >
+                          {statusBadgeText(draft.status, isZh)}
+                        </span>
+                      </div>
                     </div>
                     <div className={styles.entrySnippet}>{draft.review.coreMeaning}</div>
                     <div className={styles.entryMeta}>
@@ -1596,6 +1651,31 @@ export function KnowledgeBrowser({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(pendingConfirm)}
+        title={pendingConfirm?.title ?? ''}
+        description={pendingConfirm?.description ?? ''}
+        confirmLabel={
+          busy
+            ? isZh
+              ? '处理中…'
+              : 'Working…'
+            : (pendingConfirm?.confirmLabel ?? (isZh ? '确认' : 'Confirm'))
+        }
+        cancelLabel={isZh ? '取消' : 'Cancel'}
+        busy={busy}
+        onCancel={() => {
+          if (!busy) setPendingConfirm(null)
+        }}
+        onConfirm={() => {
+          if (!pendingConfirm || busy) return
+          const action = pendingConfirm.onConfirm
+          void action().finally(() => {
+            setPendingConfirm(null)
+          })
+        }}
+      />
 
       {toast && (
         <div className={styles.toast} role="status">
