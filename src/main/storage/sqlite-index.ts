@@ -118,7 +118,7 @@ export class SqliteGlossaryIndex {
       let needsRebuild = false
 
       if (currentVersion !== SQLITE_INDEX_VERSION) {
-        // 6.7.7：索引版本升级时先删除并重建 entries_fts 及触发器，不删除 entries 与 JSONL
+        // 6.7.7：索引版本升级时先删除并重建 entries_fts 及触发器，保留原 user_version 直到 rebuild() 事务提交
         db.exec(`
           DROP TRIGGER IF EXISTS entries_ai;
           DROP TRIGGER IF EXISTS entries_ad;
@@ -126,7 +126,6 @@ export class SqliteGlossaryIndex {
           DROP TABLE IF EXISTS entries_fts;
         `)
         db.exec(FTS_SCHEMA_SQL)
-        db.pragma(`user_version = ${SQLITE_INDEX_VERSION}`)
         needsRebuild = true
       } else {
         db.exec(FTS_SCHEMA_SQL)
@@ -134,7 +133,7 @@ export class SqliteGlossaryIndex {
 
       this.db = db
       this.available = true
-      this.indexVersion = SQLITE_INDEX_VERSION
+      this.indexVersion = currentVersion
       return { ok: true, needsRebuild }
     } catch {
       this.close()
@@ -282,14 +281,17 @@ export class SqliteGlossaryIndex {
       return items.filter(matchesDomainFilter).slice(offset, offset + limit)
     }
 
+    const escapeLike = (raw: string): string => raw.replace(/[\\%_]/g, '\\$&')
+    const domainScanLimit = Math.min(Math.max((limit + offset) * 5, 500), 10_000)
+
     const tagWhereSql = filterTag
       ? filterKind === 'domain'
-        ? "AND LOWER(COALESCE(e.domain, '')) LIKE ?"
+        ? "AND LOWER(COALESCE(e.domain, '')) LIKE ? ESCAPE '\\'"
         : filterKind === 'site'
-          ? "AND LOWER(COALESCE(e.site, '')) LIKE ?"
-          : "AND (LOWER(COALESCE(e.domain, '')) LIKE ? OR LOWER(COALESCE(e.site, '')) LIKE ?)"
+          ? "AND LOWER(COALESCE(e.site, '')) LIKE ? ESCAPE '\\'"
+          : "AND (LOWER(COALESCE(e.domain, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(e.site, '')) LIKE ? ESCAPE '\\')"
       : ''
-    const tagLikeArg = `%${filterTag}%`
+    const tagLikeArg = `%${escapeLike(filterTag)}%`
     const tagBindArgs = filterTag
       ? filterKind === 'any'
         ? [tagLikeArg, tagLikeArg]
@@ -302,8 +304,10 @@ export class SqliteGlossaryIndex {
         const rows = this.db.prepare(sql).all(limit, offset) as Array<{ payload_json: string }>
         return this.parseRows(rows)
       }
-      const sql = `SELECT e.payload_json FROM entries e WHERE 1=1 ${tagWhereSql} ORDER BY e.updated_at DESC`
-      const rows = this.db.prepare(sql).all(...tagBindArgs) as Array<{ payload_json: string }>
+      const sql = `SELECT e.payload_json FROM entries e WHERE 1=1 ${tagWhereSql} ORDER BY e.updated_at DESC LIMIT ?`
+      const rows = this.db.prepare(sql).all(...tagBindArgs, domainScanLimit) as Array<{
+        payload_json: string
+      }>
       return applyDomainSlice(this.parseRows(rows))
     }
 
@@ -317,6 +321,7 @@ export class SqliteGlossaryIndex {
             JOIN entries e ON e.rowid = f.rowid
             WHERE entries_fts MATCH ? ${tagWhereSql}
             ORDER BY bm25(entries_fts), e.updated_at DESC
+            LIMIT ?
           `
           : `
             SELECT e.payload_json
@@ -328,7 +333,7 @@ export class SqliteGlossaryIndex {
           `
         const rows = (
           filterTag
-            ? this.db.prepare(sql).all(ftsQuery, ...tagBindArgs)
+            ? this.db.prepare(sql).all(ftsQuery, ...tagBindArgs, domainScanLimit)
             : this.db.prepare(sql).all(ftsQuery, limit, offset)
         ) as Array<{ payload_json: string }>
         const matched = applyDomainSlice(this.parseRows(rows))
@@ -341,17 +346,18 @@ export class SqliteGlossaryIndex {
     }
 
     // 针对 CJK 子串或带标点片段的精确子串回退查询
-    const likePattern = `%${trimmedQuery}%`
+    const likePattern = `%${escapeLike(trimmedQuery)}%`
     const likeSql = filterTag
       ? `
         SELECT e.payload_json FROM entries e
-        WHERE (e.term LIKE ? OR e.core_meaning LIKE ? OR COALESCE(e.domain, '') LIKE ? OR COALESCE(e.site, '') LIKE ?)
+        WHERE (e.term LIKE ? ESCAPE '\\' OR e.core_meaning LIKE ? ESCAPE '\\' OR COALESCE(e.domain, '') LIKE ? ESCAPE '\\' OR COALESCE(e.site, '') LIKE ? ESCAPE '\\')
         ${tagWhereSql}
         ORDER BY e.updated_at DESC
+        LIMIT ?
       `
       : `
         SELECT e.payload_json FROM entries e
-        WHERE e.term LIKE ? OR e.core_meaning LIKE ? OR COALESCE(e.domain, '') LIKE ? OR COALESCE(e.site, '') LIKE ?
+        WHERE e.term LIKE ? ESCAPE '\\' OR e.core_meaning LIKE ? ESCAPE '\\' OR COALESCE(e.domain, '') LIKE ? ESCAPE '\\' OR COALESCE(e.site, '') LIKE ? ESCAPE '\\'
         ORDER BY e.updated_at DESC
         LIMIT ? OFFSET ?
       `
@@ -359,7 +365,14 @@ export class SqliteGlossaryIndex {
       filterTag
         ? this.db
             .prepare(likeSql)
-            .all(likePattern, likePattern, likePattern, likePattern, ...tagBindArgs)
+            .all(
+              likePattern,
+              likePattern,
+              likePattern,
+              likePattern,
+              ...tagBindArgs,
+              domainScanLimit,
+            )
         : this.db
             .prepare(likeSql)
             .all(likePattern, likePattern, likePattern, likePattern, limit, offset)

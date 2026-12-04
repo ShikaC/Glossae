@@ -60,10 +60,16 @@ function assertNoSymlinkEscape(realVaultRoot: string, candidatePath: string): vo
   let current = realVaultRoot
   for (const part of parts) {
     current = path.join(current, part)
-    if (!fs.existsSync(current)) {
-      break
+    let stat: fs.Stats
+    try {
+      // 直接调用 lstatSync 以捕获悬空符号链接（existsSync 对悬空符号链接返回 false）
+      stat = fs.lstatSync(current)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        break
+      }
+      throw new ObsidianSinkError('E_SINK_BLOCKED', '无法验证 Obsidian 目标路径状态，已阻断写入')
     }
-    const stat = fs.lstatSync(current)
     if (stat.isSymbolicLink()) {
       throw new ObsidianSinkError(
         'E_SINK_BLOCKED',

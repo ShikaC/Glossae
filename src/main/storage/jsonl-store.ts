@@ -29,6 +29,14 @@ function renameWithWinRetrySync(fromPath: string, toPath: string): void {
   }
 }
 
+function isSymlinkPathSync(targetPath: string): boolean {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
 export function atomicWriteFileSync(
   filePath: string,
   content: string,
@@ -48,9 +56,8 @@ export function atomicWriteFileSync(
 
     if (options?.backupPath && fs.existsSync(filePath)) {
       try {
-        // 拒绝向符号链接路径写备份，防止覆盖 Vault/数据目录外部目标文件
-        const backupIsSymlink =
-          fs.existsSync(options.backupPath) && fs.lstatSync(options.backupPath).isSymbolicLink()
+        // 直接使用 lstatSync 检测符号链接（包括悬空符号链接），拒绝向符号链接路径写备份
+        const backupIsSymlink = isSymlinkPathSync(options.backupPath)
         if (!backupIsSymlink) {
           const backupTmp = `${options.backupPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`
           fs.copyFileSync(filePath, backupTmp)

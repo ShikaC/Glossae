@@ -258,14 +258,15 @@ export class SettingsService {
     const exists = this.state.search.engines.some((e) => e.id === engineId && e.enabled)
     if (!exists) return false
 
-    this.state = {
+    const nextState: PersistedSettings = {
       ...this.state,
       search: {
         ...this.state.search,
         activeEngineId: engineId,
       },
     }
-    this.persistAtomic(this.state)
+    this.persistAtomic(nextState)
+    this.state = nextState
     this.onRuntimeConfigChanged?.(this.getRuntimeConfigView())
     return true
   }
@@ -438,7 +439,12 @@ export class SettingsService {
       activeProfileId: nextActiveProfileId,
       context: patch.context ?? this.state.context,
       knowledge: nextKnowledge,
-      archive: patch.archive ?? this.state.archive,
+      archive: patch.archive
+        ? {
+            ...this.state.archive,
+            ...patch.archive,
+          }
+        : this.state.archive,
       shortcuts: patch.shortcuts ?? this.state.shortcuts,
       search: nextSearch,
       excludedApps: patch.excludedApps ?? this.state.excludedApps,
@@ -460,8 +466,9 @@ export class SettingsService {
     const shortcutsChanged =
       this.state.selectionTriggerMode !== validated.data.selectionTriggerMode ||
       JSON.stringify(this.state.shortcuts) !== JSON.stringify(validated.data.shortcuts)
+    // 先原子落盘，确认写盘成功后再提交内存状态，防止磁盘失败导致内存与磁盘状态分叉
+    this.persistAtomic(validated.data)
     this.state = validated.data
-    this.persistAtomic(this.state)
 
     if (launchAtLoginChanged) {
       this.onLaunchAtLoginChanged?.(this.state.launchAtLogin, this.state.silentLaunch)
@@ -539,6 +546,32 @@ export class SettingsService {
     try {
       const rawText = fs.readFileSync(this.settingsPath, 'utf8')
       const rawJson: unknown = JSON.parse(rawText)
+      const rawVersion =
+        typeof rawJson === 'object' &&
+        rawJson !== null &&
+        typeof (rawJson as Record<string, unknown>).configVersion === 'number'
+          ? ((rawJson as Record<string, unknown>).configVersion as number)
+          : null
+      if (rawVersion !== null && rawVersion > CURRENT_CONFIG_VERSION) {
+        // 遇到更高版本配置文件时先单独备份原文件，避免直接降级覆盖未来版本字段
+        try {
+          const ts = new Date().toISOString().replace(/[:.]/g, '-')
+          const backupPath = path.join(
+            this.userDataDir,
+            `settings.future-v${rawVersion}-${ts}.json`,
+          )
+          fs.copyFileSync(this.settingsPath, backupPath)
+        } catch {
+          // 忽略备份失败
+        }
+        this.logger?.warn('settings', {
+          code: 'E_STORE_CORRUPT',
+          message: `检测到更高版本的 settings.json (v${rawVersion} > v${CURRENT_CONFIG_VERSION})，已备份原文件并回退当前版本默认配置`,
+        })
+        const defaults = createDefaultPersistedSettings()
+        this.persistAtomic(defaults)
+        return defaults
+      }
       const migrated = migrateSettingsObject(rawJson)
       const parsed = persistedSettingsSchema.safeParse(migrated)
       if (parsed.success) {

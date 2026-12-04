@@ -34,11 +34,23 @@ function isValidUsageRecord(value: unknown): value is Partial<ModelUsageStats> {
     typeof rec.profileId === 'string' &&
     rec.profileId.length > 0 &&
     typeof rec.totalRequests === 'number' &&
+    Number.isFinite(rec.totalRequests) &&
+    rec.totalRequests >= 0 &&
     typeof rec.successRequests === 'number' &&
+    Number.isFinite(rec.successRequests) &&
+    rec.successRequests >= 0 &&
     typeof rec.failedRequests === 'number' &&
+    Number.isFinite(rec.failedRequests) &&
+    rec.failedRequests >= 0 &&
     typeof rec.promptTokens === 'number' &&
+    Number.isFinite(rec.promptTokens) &&
+    rec.promptTokens >= 0 &&
     typeof rec.completionTokens === 'number' &&
-    typeof rec.totalTokens === 'number'
+    Number.isFinite(rec.completionTokens) &&
+    rec.completionTokens >= 0 &&
+    typeof rec.totalTokens === 'number' &&
+    Number.isFinite(rec.totalTokens) &&
+    rec.totalTokens >= 0
   )
 }
 
@@ -145,8 +157,17 @@ export class ModelUsageService {
       }
       this.byProfile = loaded
     } catch {
+      try {
+        const ts = new Date().toISOString().replace(/[:.]/g, '-')
+        const backupPath = path.join(path.dirname(this.filePath), `model-usage.corrupt-${ts}.json`)
+        fs.copyFileSync(this.filePath, backupPath)
+      } catch {
+        // 忽略备份失败
+      }
       this.byProfile = {}
-      this.logger?.warn('usage', { message: 'model-usage.json 解析失败，已回退为空统计' })
+      this.logger?.warn('usage', {
+        message: 'model-usage.json 解析失败，已备份原文件并回退为空统计',
+      })
     }
   }
 

@@ -218,6 +218,11 @@ export const archiveSettingsSchema: z.ZodType<ArchiveSettings> = z.object({
   saveCaptureImages: z.boolean().default(DEFAULT_ARCHIVE_SETTINGS.saveCaptureImages),
 })
 
+export const archiveSettingsPatchSchema = z.object({
+  enabled: z.boolean().optional(),
+  saveCaptureImages: z.boolean().optional(),
+})
+
 export const shortcutSettingsSchema = z.object({
   triggerToolbar: z.string().trim().min(1),
   capture: z.string().trim().min(1),
@@ -243,6 +248,15 @@ const optionalHttpUrlSchema = z
     },
     { message: 'SearXNG 地址只允许 http 或 https 协议' },
   )
+
+export const webSearchSettingsPatchSchema: z.ZodType<Partial<WebSearchSettingsInput>> = z.object({
+  mode: webSearchModeSchema.optional(),
+  trigger: webSearchTriggerSchema.optional(),
+  provider: webSearchProviderSchema.optional(),
+  searxngBaseUrl: optionalHttpUrlSchema.optional(),
+  fallbackToBuiltin: z.boolean().optional(),
+  maxResults: z.number().int().min(1).max(8).optional(),
+})
 
 export const webSearchSettingsInputSchema: z.ZodType<WebSearchSettingsInput> = z.object({
   mode: webSearchModeSchema.default(DEFAULT_WEB_SEARCH_SETTINGS.mode),
@@ -289,7 +303,7 @@ export const searchSettingsSchema = z.object({
 export const searchSettingsInputSchema = z.object({
   engines: z.array(searchEngineSchema),
   activeEngineId: z.string().trim().min(1).nullable(),
-  webSearch: webSearchSettingsInputSchema.optional(),
+  webSearch: webSearchSettingsPatchSchema.optional(),
 })
 
 export const searchSettingsViewSchema = z.object({
@@ -429,7 +443,7 @@ export const settingsPatchSchema: z.ZodType<SettingsPatch> = z
     activeProfileId: z.string().trim().min(1).nullable().optional(),
     context: contextSettingsSchema.optional(),
     knowledge: knowledgeSettingsInputSchema.optional(),
-    archive: archiveSettingsSchema.optional(),
+    archive: archiveSettingsPatchSchema.optional(),
     shortcuts: shortcutSettingsSchema.optional(),
     search: searchSettingsInputSchema.optional(),
     excludedApps: z.array(z.string().trim().min(1)).optional(),

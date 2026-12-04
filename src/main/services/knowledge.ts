@@ -282,8 +282,21 @@ export class KnowledgeService {
       : initialReview
 
     const nowIso = this.now().toISOString()
+    // 若同一 sourceRequestId 已有未提交的 draft 状态自动草稿（如“联网查证”重跑首轮），原地刷新避免重复入队
+    let existingAutoDraft: DraftEntry | null = null
+    for (const candidate of this.drafts.values()) {
+      if (
+        candidate.sourceRequestId === input.sourceRequestId &&
+        candidate.draftKind === 'auto' &&
+        candidate.status === 'draft'
+      ) {
+        existingAutoDraft = candidate
+        break
+      }
+    }
+
     const draft: DraftEntry = {
-      id: randomUUID(),
+      id: existingAutoDraft ? existingAutoDraft.id : randomUUID(),
       status: 'draft',
       draftKind: 'auto',
       baseRequestId: input.baseRequestId,
@@ -296,7 +309,7 @@ export class KnowledgeService {
       sourceTitle: input.sourceTitle,
       sourceUrl: input.sourceUrl,
       capturedAt: input.capturedAt,
-      createdAt: nowIso,
+      createdAt: existingAutoDraft ? existingAutoDraft.createdAt : nowIso,
       updatedAt: nowIso,
       model: input.model,
       duplicateOf: duplicate ? duplicate.id : null,
@@ -592,11 +605,9 @@ export class KnowledgeService {
       nextMergeMode === 'merge' &&
       this.entries.has(existing.editingEntryId)
     ) {
-      // 原地编辑已有词条时，只要未与其他不同条目撞键，就保持指向原条目，允许修改术语名与领域标签
-      nextDuplicateOf =
-        matchedEntry && matchedEntry.id !== existing.editingEntryId
-          ? matchedEntry.id
-          : existing.editingEntryId
+      // 原地编辑已有词条时始终锚定原条目 ID，绝不因修改术语/领域撞键而静默改写其他词条；
+      // 真正撞键时由 validateDraftForApprove 明确拦截并提示修改领域标签。
+      nextDuplicateOf = existing.editingEntryId
     } else if (!matchedEntry) {
       nextMergeMode = 'create'
     } else if (!existing.duplicateOf && patch.mergeMode === undefined) {
@@ -844,10 +855,12 @@ export class KnowledgeService {
       const entryId = matchedEntry?.id ?? draft.duplicateOf ?? draft.id
       const targets: SinkTarget[] = draft.sinkTargets.length > 0 ? draft.sinkTargets : ['jsonl']
       const updatedAt = draft.reviewedAt ?? draft.updatedAt
+      const isAutoApproved = Boolean(draft.autoApproved || matchedEntry?.autoApproved)
       return {
         entryId,
         draftId: draft.id,
         updatedAt,
+        ...(isAutoApproved ? { autoApproved: true } : {}),
         results: targets.map((sink) => ({
           sink,
           status: 'ok',
@@ -932,6 +945,36 @@ export class KnowledgeService {
       )
       .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
       .slice(0, 3)
+  }
+
+  /**
+   * 响应设置中 SQLite 开关的热切换：开启时打开并在缺失/落后时同步重建索引，关闭时释放句柄并通知状态变更。
+   */
+  syncSqliteSetting(enabled: boolean): KnowledgeStatus {
+    this.ensureInitialized()
+    if (!enabled) {
+      this.sqliteIndex.close()
+      const status = this.getStatus()
+      this.onIndexStatus?.(status)
+      return status
+    }
+
+    const opened = this.sqliteIndex.open()
+    if (opened.ok) {
+      const countMismatch = this.sqliteIndex.count() !== this.entries.size
+      if (opened.needsRebuild || countMismatch) {
+        try {
+          this.sqliteIndex.rebuild(Array.from(this.entries.values()))
+          this.lastRebuiltAt = this.now().toISOString()
+        } catch {
+          this.sqliteIndex.close()
+        }
+      }
+    }
+
+    const status = this.getStatus()
+    this.onIndexStatus?.(status)
+    return status
   }
 
   /**
@@ -1239,12 +1282,18 @@ export class KnowledgeService {
     const activeMatch = this.findEntryByDedupeKey(finalKey)
 
     if (draft.mergeMode === 'merge') {
-      const isInPlaceEdit = Boolean(
-        draft.editingEntryId &&
-        draft.duplicateOf === draft.editingEntryId &&
-        this.entries.has(draft.editingEntryId),
+      const hasEditingTarget = Boolean(
+        draft.editingEntryId && this.entries.has(draft.editingEntryId),
       )
-      if (isInPlaceEdit) {
+      if (hasEditingTarget) {
+        if (draft.duplicateOf !== draft.editingEntryId) {
+          return {
+            draftId: draft.id,
+            code: 'E_REVIEW_INVALID',
+            field: 'domain',
+            message: '原地编辑草稿目标词条不一致，请刷新草稿后重试',
+          }
+        }
         if (activeMatch && activeMatch.id !== draft.editingEntryId) {
           return {
             draftId: draft.id,
@@ -1309,12 +1358,16 @@ export class KnowledgeService {
     // 1. 先将 approved 草稿（含冻结目标集合）持久化到 drafts.jsonl
     this.persistDraftAppend(approvedDraft)
 
-    // 2. 在首个目标写入前生成 sink-retry 意图；若替换同一 entryId 的旧未完成记录，先收敛旧草稿状态防止遗留僵尸 partial
+    // 2. 在首个目标写入前生成 sink-retry 意图；若存在同一 entryId 的旧未完成记录，
+    // 仅在新快照成功写入 JSONL 真相源后再收敛旧草稿状态，避免新 JSONL 失败时过早把旧草稿标成 written。
     const supersededRetry = this.retryRecords.get(snapshot.id)
-    if (supersededRetry && supersededRetry.draftId !== approvedDraft.id) {
-      const oldJsonlOk = supersededRetry.targets.find((t) => t.sink === 'jsonl')?.status === 'ok'
-      this.transitionDraftAfterSinks(supersededRetry.draftId, oldJsonlOk ? 'written' : 'failed')
-    }
+    const supersededDraft =
+      supersededRetry && supersededRetry.draftId !== approvedDraft.id
+        ? {
+            draftId: supersededRetry.draftId,
+            oldJsonlOk: supersededRetry.targets.find((t) => t.sink === 'jsonl')?.status === 'ok',
+          }
+        : undefined
     const retryRecord: SinkRetryRecord = {
       entryId: snapshot.id,
       draftId: approvedDraft.id,
@@ -1331,12 +1384,18 @@ export class KnowledgeService {
     this.persistSinkRetryAtomically()
 
     // 3. 按 jsonl → obsidian → sqlite 严格顺序执行写入
-    return this.executeSinkPipeline(retryRecord, { includeBlocked: false })
+    return this.executeSinkPipeline(retryRecord, {
+      includeBlocked: false,
+      supersededDraft,
+    })
   }
 
   private executeSinkPipeline(
     record: SinkRetryRecord,
-    options: { includeBlocked: boolean },
+    options: {
+      includeBlocked: boolean
+      supersededDraft?: { draftId: string; oldJsonlOk: boolean }
+    },
   ): SinkReport {
     const { entryId } = record
     this.writeLocks.add(entryId)
@@ -1377,6 +1436,12 @@ export class KnowledgeService {
         }
         record.updatedAt = this.now().toISOString()
         this.persistSinkRetryAtomically()
+        if (options.supersededDraft) {
+          this.transitionDraftAfterSinks(
+            options.supersededDraft.draftId,
+            options.supersededDraft.oldJsonlOk ? 'written' : 'failed',
+          )
+        }
       }
 
       // === 门禁 2：仅当 JSONL 为 ok 时才执行 Obsidian 与 SQLite 派生目标 ===

@@ -241,8 +241,13 @@ export class ConversationArchiveService {
       }
     }
 
-    this.pruneOverflow()
-    this.persistAtomic()
+    const overflowAssets = this.pruneOverflow()
+    const persisted = this.persistAtomic()
+    if (persisted) {
+      for (const asset of overflowAssets) {
+        this.removeAsset(asset)
+      }
+    }
     this.emitChanged()
     return this.getById(existing.id)
   }
@@ -274,11 +279,16 @@ export class ConversationArchiveService {
   deleteConversation(id: string): boolean {
     const idx = this.records.findIndex((r) => r.id === id)
     if (idx < 0) return false
+    const previousRecords = [...this.records]
     const [removed] = this.records.splice(idx, 1)
+    // 先原子落盘索引，确认落盘成功后再物理删除截图资产，避免写盘失败留下失联资产引用
+    if (!this.persistAtomic()) {
+      this.records = previousRecords
+      return false
+    }
     if (removed?.captureImageAsset) {
       this.removeAsset(removed.captureImageAsset)
     }
-    this.persistAtomic()
     this.emitChanged()
     return true
   }
@@ -360,15 +370,23 @@ export class ConversationArchiveService {
     this.onChanged?.(this.listSummaries())
   }
 
-  private pruneOverflow(): void {
-    if (this.records.length <= MAX_ARCHIVED_CONVERSATIONS) return
-    this.records.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  private pruneOverflow(): string[] {
+    if (this.records.length <= MAX_ARCHIVED_CONVERSATIONS) return []
+    // 容量淘汰优先保护已归档会话：先按更新时间从旧到新淘汰未归档活跃会话，确需继续淘汰时再处理归档会话
+    this.records.sort((a, b) => {
+      const aArchived = a.archivedAt ? 1 : 0
+      const bArchived = b.archivedAt ? 1 : 0
+      if (aArchived !== bArchived) return bArchived - aArchived
+      return b.updatedAt.localeCompare(a.updatedAt)
+    })
     const dropped = this.records.splice(MAX_ARCHIVED_CONVERSATIONS)
+    const assetsToRemove: string[] = []
     for (const item of dropped) {
       if (item.captureImageAsset) {
-        this.removeAsset(item.captureImageAsset)
+        assetsToRemove.push(item.captureImageAsset)
       }
     }
+    return assetsToRemove
   }
 
   private writeAssetFromDataUrl(conversationId: string, dataUrl: string): string | undefined {
@@ -452,8 +470,19 @@ export class ConversationArchiveService {
           }
         })
     } catch (err) {
+      // 损坏时先备份原文件再初始化为空列表，防止后续写入直接覆盖用户的历史会话
+      try {
+        const ts = new Date().toISOString().replace(/[:.]/g, '-')
+        const backupPath = path.join(
+          path.dirname(this.filePath),
+          `conversations.corrupt-${ts}.json`,
+        )
+        fs.copyFileSync(this.filePath, backupPath)
+      } catch {
+        // 忽略备份失败
+      }
       this.logger?.warn('conversations', {
-        message: `读取 conversations.json 失败，已初始化为空列表: ${err instanceof Error ? err.message : String(err)}`,
+        message: `读取 conversations.json 失败，已备份原文件并初始化为空列表: ${err instanceof Error ? err.message : String(err)}`,
       })
       return []
     }

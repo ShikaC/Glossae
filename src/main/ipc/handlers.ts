@@ -70,6 +70,10 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
     if (patch.profiles && deps.usageService) {
       deps.usageService.pruneUnknownProfiles(new Set(updated.profiles.map((p) => p.id)))
     }
+    if (patch.knowledge !== undefined && deps.knowledgeService) {
+      deps.knowledgeService.syncSqliteSetting(updated.knowledge.sqlite.enabled)
+      return deps.settingsService.getSettingsView()
+    }
     return updated
   })
 
@@ -222,6 +226,14 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
       }
       if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
         throw new GlossaeError('E_MODEL_PROFILE_INVALID', '服务地址仅支持 http 或 https 协议')
+      }
+      const hostLower = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+      if (
+        hostLower === 'metadata.google.internal' ||
+        hostLower.startsWith('169.254.') ||
+        /^fe[89ab][0-9a-f]:/i.test(hostLower)
+      ) {
+        throw new GlossaeError('E_MODEL_PROFILE_INVALID', '禁止指向云元数据或链路本地地址')
       }
 
       let apiKey = payload.apiKey?.trim() ?? ''

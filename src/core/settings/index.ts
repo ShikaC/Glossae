@@ -137,7 +137,7 @@ export interface SearchSettingsView {
 export interface SearchSettingsInput {
   engines: SearchEngine[]
   activeEngineId: string | null
-  webSearch?: WebSearchSettingsInput
+  webSearch?: Partial<WebSearchSettingsInput>
 }
 
 export interface SearchRuntimeView {
@@ -212,11 +212,12 @@ export interface ApiKeyWrite {
 
 export type SettingsPatch = Omit<
   Partial<AppSettings>,
-  'profiles' | 'search' | 'knowledge' | 'configVersion'
+  'profiles' | 'search' | 'knowledge' | 'archive' | 'configVersion'
 > & {
   profiles?: ModelProfileInput[]
   search?: SearchSettingsInput
   knowledge?: KnowledgeSettingsInput
+  archive?: Partial<ArchiveSettings>
   apiKeyWrites?: ApiKeyWrite[]
   webSearchApiKeyWrite?: { apiKey: string }
 }
