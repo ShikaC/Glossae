@@ -138,12 +138,12 @@ test('M1a 划词 -> 工具栏 -> 流式结果面板 -> 追问真机端到端验�
     const toolbarPage = await toolbarWindowPromise
     await toolbarPage.waitForLoadState('domcontentloaded')
 
-    // 验证工具栏按钮状态（总结、解释、翻译、润色、搜索、复制均可用，语境卡片 L0/L1 可展开）
+    // 验证工具栏按钮状态（总结、解释、翻译、润色、搜索、复制均可用，且不再展示冗余的“语境”按钮）
+    const toolbar = toolbarPage.getByRole('toolbar', { name: 'Glossae Actions' })
+    await expect(toolbar).toHaveAttribute('data-selection-text', '最近大家都在讨论用 muse 写代码')
     await expect(toolbarPage.getByRole('button', { name: /总结|Summarize/ })).toBeEnabled()
     await expect(toolbarPage.getByRole('button', { name: /^搜索$|^Search$/ })).toBeEnabled()
-    await toolbarPage.getByRole('button', { name: /语境|Context/ }).click()
-    await expect(toolbarPage.getByLabel('L0')).toHaveValue('最近大家都在讨论用 muse 写代码')
-    await expect(toolbarPage.getByLabel('L1 Window Title')).toHaveValue('Linux.do - AI 讨论区')
+    await expect(toolbarPage.getByRole('button', { name: /语境|Context/ })).toHaveCount(0)
 
     // 3. 点击“解释”，等待结果面板打开并流式渲染完成
     const resultWindowPromise = electronApp.waitForEvent('window', (win) =>

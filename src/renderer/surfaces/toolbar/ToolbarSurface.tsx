@@ -7,7 +7,6 @@ import type {
   RuntimeConfigView,
   SelectionSnapshot,
 } from '@contracts/types'
-import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
 import { getMessages } from '@renderer/i18n/index'
 import styles from './ToolbarSurface.module.css'
 
@@ -15,7 +14,7 @@ type SearchMenuMode = 'first-time' | 'switch' | null
 
 /**
  * 悬浮划词工具栏表面（M1a + M1b）：
- * - 展示解释、翻译、润色、搜索（含右侧引擎切换下拉箭头）、复制与语境预览；总结将在 M3 启用
+ * - 展示解释、翻译、润色、总结、搜索（含右侧引擎切换下拉箭头）与复制；语境相关选项统一在「设置 → 语境」调整
  * - 搜索与复制在未配置任何模型时仍可独立使用（AC-03 / AC-66）
  * - 搜索按钮遵循首次选引擎并持久化（AC-18）、临时切换引擎（AC-19）、全部停用跳转设置页（AC-20）与恢复搜索窗口（AC-48）
  * - 点击外部透明区域或按 Esc 发送 toolbar:dismiss；收到 toolbar:hide 清空临时展示状态
@@ -24,11 +23,27 @@ export function ToolbarSurface() {
   const [config, setConfig] = useState<RuntimeConfigView | null>(null)
   const [selection, setSelection] = useState<SelectionSnapshot | null>(null)
   const [context, setContext] = useState<ContextSnapshot | null>(null)
-  const [contextExpanded, setContextExpanded] = useState(false)
   const [searchMenuMode, setSearchMenuMode] = useState<SearchMenuMode>(null)
   const [copiedNotice, setCopiedNotice] = useState(false)
   const [errorText, setErrorText] = useState<string | null>(null)
   const selectionIdRef = useRef<string | null>(null)
+  const searchHoverCloseTimerRef = useRef<number | null>(null)
+  const hoverOpenedMenuAtRef = useRef<number>(0)
+
+  const cancelSearchHoverClose = () => {
+    if (searchHoverCloseTimerRef.current !== null) {
+      window.clearTimeout(searchHoverCloseTimerRef.current)
+      searchHoverCloseTimerRef.current = null
+    }
+  }
+
+  const scheduleSearchHoverClose = () => {
+    cancelSearchHoverClose()
+    searchHoverCloseTimerRef.current = window.setTimeout(() => {
+      searchHoverCloseTimerRef.current = null
+      setSearchMenuMode(null)
+    }, 220)
+  }
 
   useEffect(() => {
     document.documentElement.dataset.transparent = 'true'
@@ -48,7 +63,6 @@ export function ToolbarSurface() {
     const unsubSelection = window.glossae.on('selection:changed', (snap) => {
       selectionIdRef.current = snap.id
       setSelection(snap)
-      setContextExpanded(false)
       setSearchMenuMode(null)
       setCopiedNotice(false)
       setErrorText(null)
@@ -65,13 +79,16 @@ export function ToolbarSurface() {
       selectionIdRef.current = null
       setSelection((prev) => (prev?.id === selectionId ? null : prev))
       setContext(null)
-      setContextExpanded(false)
       setSearchMenuMode(null)
       setErrorText(null)
     })
 
     return () => {
       active = false
+      if (searchHoverCloseTimerRef.current !== null) {
+        window.clearTimeout(searchHoverCloseTimerRef.current)
+        searchHoverCloseTimerRef.current = null
+      }
       delete document.documentElement.dataset.transparent
       unsubConfig()
       unsubSelection()
@@ -168,7 +185,6 @@ export function ToolbarSurface() {
     }
     // 尚未选择过默认引擎时先展开首次选择浮层（AC-18）
     if (config && config.search.activeEngineId === null) {
-      setContextExpanded(false)
       setSearchMenuMode((prev) => (prev === 'first-time' ? null : 'first-time'))
       return
     }
@@ -176,8 +192,24 @@ export function ToolbarSurface() {
   }
 
   function handleSearchDropdownToggle(): void {
-    setContextExpanded(false)
-    setSearchMenuMode((prev) => (prev === 'switch' ? null : 'switch'))
+    cancelSearchHoverClose()
+    setSearchMenuMode((prev) => {
+      if (prev === null) return 'switch'
+      // 鼠标刚悬停展开菜单时若用户紧接着点击小三角，保持菜单开启而不立刻误关
+      if (Date.now() - hoverOpenedMenuAtRef.current < 450) {
+        return prev
+      }
+      return null
+    })
+  }
+
+  function handleSearchCaretMouseEnter(): void {
+    cancelSearchHoverClose()
+    setSearchMenuMode((prev) => {
+      if (prev !== null) return prev
+      hoverOpenedMenuAtRef.current = Date.now()
+      return config && config.search.activeEngineId === null ? 'first-time' : 'switch'
+    })
   }
 
   async function handleShowSearchWindow(): Promise<void> {
@@ -201,129 +233,6 @@ export function ToolbarSurface() {
     window.setTimeout(() => {
       void window.glossae.invoke('toolbar:dismiss', { selectionId: selection.id })
     }, 450)
-  }
-
-  async function handleUpdateL0(nextText: string): Promise<void> {
-    if (!selection) return
-    setContext((prev) => (prev ? { ...prev, selection: nextText } : prev))
-    try {
-      await window.glossae.invoke('context:update', {
-        selectionId: selection.id,
-        layer: 'l0',
-        text: nextText,
-      })
-    } catch (err) {
-      const appErr = err as AppError
-      setErrorText(appErr.message)
-    }
-  }
-
-  async function handleUpdateL1(patch: { enabled?: boolean; windowTitle?: string }): Promise<void> {
-    if (!selection) return
-    setContext((prev) =>
-      prev
-        ? {
-            ...prev,
-            ...(patch.windowTitle !== undefined ? { windowTitle: patch.windowTitle } : {}),
-            layers: {
-              ...prev.layers,
-              ...(patch.enabled !== undefined ? { l1: patch.enabled } : {}),
-            },
-          }
-        : prev,
-    )
-    try {
-      await window.glossae.invoke('context:update', {
-        selectionId: selection.id,
-        layer: 'l1',
-        ...patch,
-      })
-    } catch (err) {
-      const appErr = err as AppError
-      setErrorText(appErr.message)
-    }
-  }
-
-  async function handleUpdateL2(patch: { enabled?: boolean; surrounding?: string }): Promise<void> {
-    if (!selection) return
-    setContext((prev) =>
-      prev
-        ? {
-            ...prev,
-            ...(patch.surrounding !== undefined ? { surrounding: patch.surrounding } : {}),
-            layers: {
-              ...prev.layers,
-              ...(patch.enabled !== undefined ? { l2: patch.enabled } : {}),
-            },
-          }
-        : prev,
-    )
-    try {
-      await window.glossae.invoke('context:update', {
-        selectionId: selection.id,
-        layer: 'l2',
-        ...patch,
-      })
-    } catch (err) {
-      const appErr = err as AppError
-      setErrorText(appErr.message)
-    }
-  }
-
-  async function handleUpdateL3(patch: { enabled?: boolean; pageUrl?: string }): Promise<void> {
-    if (!selection) return
-    setContext((prev) =>
-      prev
-        ? {
-            ...prev,
-            ...(patch.pageUrl !== undefined ? { pageUrl: patch.pageUrl } : {}),
-            layers: {
-              ...prev.layers,
-              ...(patch.enabled !== undefined ? { l3: patch.enabled } : {}),
-            },
-          }
-        : prev,
-    )
-    try {
-      await window.glossae.invoke('context:update', {
-        selectionId: selection.id,
-        layer: 'l3',
-        ...patch,
-      })
-    } catch (err) {
-      const appErr = err as AppError
-      setErrorText(appErr.message)
-    }
-  }
-
-  async function handleUpdateL4(patch: {
-    enabled?: boolean
-    documentText?: string
-  }): Promise<void> {
-    if (!selection) return
-    // 立即函数式更新本地状态，避免受控文本框等待 IPC 往返导致吞字或打断中文 IME 组词
-    setContext((prev) =>
-      prev
-        ? {
-            ...prev,
-            ...(patch.documentText !== undefined ? { documentText: patch.documentText } : {}),
-            layers: {
-              ...prev.layers,
-              ...(patch.enabled !== undefined ? { l4: patch.enabled } : {}),
-            },
-          }
-        : prev,
-    )
-    try {
-      await window.glossae.invoke('context:update', {
-        selectionId: selection.id,
-        layer: 'l4',
-        ...patch,
-      })
-    } catch (err) {
-      const appErr = err as AppError
-      setErrorText(appErr.message)
-    }
   }
 
   if (!selection) {
@@ -353,7 +262,13 @@ export function ToolbarSurface() {
         }
       }}
     >
-      <div className={styles.bar} role="toolbar" aria-label="Glossae Actions">
+      <div
+        className={styles.bar}
+        role="toolbar"
+        aria-label="Glossae Actions"
+        data-selection-text={l0Text}
+        data-context-mode={context?.mode ?? 'selection'}
+      >
         <button
           type="button"
           className={styles.actionBtn}
@@ -411,8 +326,12 @@ export function ToolbarSurface() {
             aria-expanded={searchMenuMode !== null}
             aria-label={isZh ? '选择搜索引擎' : 'Choose search engine'}
             title={
-              isZh ? '切换搜索引擎或显示搜索窗口' : 'Switch search engine or show search window'
+              isZh
+                ? '悬停或点击切换搜索引擎 / 显示搜索窗口'
+                : 'Hover or click to switch search engine or show search window'
             }
+            onMouseEnter={handleSearchCaretMouseEnter}
+            onMouseLeave={scheduleSearchHoverClose}
             onClick={handleSearchDropdownToggle}
           >
             ▾
@@ -430,26 +349,17 @@ export function ToolbarSurface() {
           {isZh ? '复制' : 'Copy'}
         </button>
 
-        <button
-          type="button"
-          className={styles.actionBtn}
-          aria-expanded={contextExpanded}
-          aria-label={isZh ? '语境' : 'Context'}
-          onClick={() => {
-            setSearchMenuMode(null)
-            setContextExpanded((prev) => !prev)
-          }}
-        >
-          {isZh ? '语境' : 'Context'}
-        </button>
-
         {!hasModel && (
           <button
             type="button"
             className={styles.modelHint}
-            onClick={() => void window.glossae.invoke('settings:open', { section: 'model' })}
+            title={isZh ? '点击前往「设置 → 模型」配置模型' : 'Open Model settings'}
+            onClick={() => {
+              void window.glossae.invoke('settings:open', { section: 'model' })
+              void window.glossae.invoke('toolbar:dismiss', { selectionId: selection.id })
+            }}
           >
-            {isZh ? '配置模型后可用' : 'Configure model'}
+            {isZh ? '去配置模型 →' : 'Configure model →'}
           </button>
         )}
       </div>
@@ -461,6 +371,8 @@ export function ToolbarSurface() {
         <section
           className={styles.searchMenu}
           role="menu"
+          onMouseEnter={cancelSearchHoverClose}
+          onMouseLeave={scheduleSearchHoverClose}
           aria-label={
             searchMenuMode === 'first-time'
               ? isZh
@@ -532,116 +444,6 @@ export function ToolbarSurface() {
               </button>
             </>
           )}
-        </section>
-      )}
-
-      {contextExpanded && context && (
-        <section className={styles.contextCard} aria-label={isZh ? '语境卡片' : 'Context Preview'}>
-          <div className={styles.layerBlock}>
-            <div className={styles.layerHeader}>
-              <span>{isZh ? 'L0 选区主文本（始终启用）' : 'L0 Selection (Always On)'}</span>
-            </div>
-            <AutoGrowTextarea
-              className={styles.textarea}
-              aria-label="L0"
-              maxHeight={140}
-              value={context.selection}
-              onChange={(e) => void handleUpdateL0(e.target.value)}
-            />
-          </div>
-
-          <div className={styles.layerBlock}>
-            <label className={styles.layerHeader}>
-              <span>
-                <input
-                  type="checkbox"
-                  checked={context.layers.l1}
-                  onChange={(e) => void handleUpdateL1({ enabled: e.target.checked })}
-                />{' '}
-                {isZh ? 'L1 来源应用与窗口标题' : 'L1 Source App & Window Title'}
-              </span>
-              <span>{context.sourceApp ?? ''}</span>
-            </label>
-            <input
-              className={styles.input}
-              aria-label="L1 Window Title"
-              disabled={!context.layers.l1}
-              value={context.windowTitle ?? ''}
-              onChange={(e) => void handleUpdateL1({ windowTitle: e.target.value })}
-            />
-          </div>
-
-          <div className={styles.layerBlock}>
-            <label className={styles.layerHeader}>
-              <span>
-                <input
-                  type="checkbox"
-                  checked={context.layers.l2}
-                  onChange={(e) => void handleUpdateL2({ enabled: e.target.checked })}
-                />{' '}
-                {isZh ? 'L2 选区前后文' : 'L2 Surrounding Context'}
-              </span>
-            </label>
-            <AutoGrowTextarea
-              className={styles.textarea}
-              aria-label="L2 Surrounding"
-              maxHeight={140}
-              disabled={!context.layers.l2}
-              value={context.surrounding ?? ''}
-              placeholder={isZh ? '自动采集或手动补充前后文…' : 'Auto-captured or manual context…'}
-              onChange={(e) => void handleUpdateL2({ surrounding: e.target.value })}
-            />
-          </div>
-
-          <div className={styles.layerBlock}>
-            <label className={styles.layerHeader}>
-              <span>
-                <input
-                  type="checkbox"
-                  checked={context.layers.l3}
-                  onChange={(e) => void handleUpdateL3({ enabled: e.target.checked })}
-                />{' '}
-                {isZh ? 'L3 页面链接' : 'L3 Page URL'}
-              </span>
-            </label>
-            <input
-              className={styles.input}
-              aria-label="L3 Page URL"
-              disabled={!context.layers.l3}
-              value={context.pageUrl ?? ''}
-              placeholder="https://..."
-              onChange={(e) => void handleUpdateL3({ pageUrl: e.target.value })}
-            />
-          </div>
-
-          <div className={styles.layerBlock}>
-            <label className={styles.layerHeader}>
-              <span>
-                <input
-                  type="checkbox"
-                  checked={context.layers.l4}
-                  disabled={context.mode === 'document'}
-                  onChange={(e) => void handleUpdateL4({ enabled: e.target.checked })}
-                />{' '}
-                {context.mode === 'document'
-                  ? isZh
-                    ? 'L4 文档正文（文档模式已锁定）'
-                    : 'L4 Document (Locked in Document Mode)'
-                  : isZh
-                    ? 'L4 正文摘录'
-                    : 'L4 Document Text'}
-              </span>
-            </label>
-            <AutoGrowTextarea
-              className={styles.textarea}
-              aria-label="L4 Document"
-              maxHeight={140}
-              disabled={!context.layers.l4}
-              value={context.documentText ?? ''}
-              placeholder={isZh ? '长文或网页正文内容…' : 'Long text or extracted page body…'}
-              onChange={(e) => void handleUpdateL4({ documentText: e.target.value })}
-            />
-          </div>
         </section>
       )}
     </div>

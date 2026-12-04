@@ -342,12 +342,10 @@ test('M3 语境采集、页面抓取、长文分片与混合联网搜索真机�
 
     const summarizeFullBtn = toolbarPage.getByRole('button', { name: '总结全文' })
     await expect(summarizeFullBtn).toBeEnabled()
-
-    // 展开语境卡片确认 L4 文档正文处于锁定勾选状态
-    await toolbarPage.getByRole('button', { name: '语境' }).click()
-    await expect(toolbarPage.getByRole('region', { name: '语境卡片' })).toContainText('L4')
-    await expect(toolbarPage.getByRole('checkbox', { name: /L4 文档正文/ })).toBeDisabled()
-    await expect(toolbarPage.getByRole('checkbox', { name: /L4 文档正文/ })).toBeChecked()
+    await expect(toolbarPage.getByRole('toolbar', { name: 'Glossae Actions' })).toHaveAttribute(
+      'data-context-mode',
+      'document',
+    )
 
     await summarizeFullBtn.click()
     await expect(resultPage.getByRole('dialog', { name: 'Glossae Result' })).toContainText(

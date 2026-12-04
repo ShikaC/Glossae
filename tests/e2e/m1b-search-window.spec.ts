@@ -281,8 +281,10 @@ test('M1b 悬浮搜索窗口完整链路真机端到端验收', async () => {
       return hooks ? hooks.selectTextInSearchView('#detail-copy') : false
     })
     expect(selectedFromSearch).toBe(true)
-    await toolbarPage.getByRole('button', { name: /^语境$|^Context$/ }).click()
-    await expect(toolbarPage.getByLabel('L0')).toHaveValue('Glossae Isolated Search Detail Excerpt')
+    await expect(toolbarPage.getByRole('toolbar', { name: 'Glossae Actions' })).toHaveAttribute(
+      'data-selection-text',
+      'Glossae Isolated Search Detail Excerpt',
+    )
 
     // 6. 验证搜索窗口后退 / 前进与置顶切换（AC-44）
     await searchPage.getByRole('button', { name: /^后退$|^Back$/ }).click()

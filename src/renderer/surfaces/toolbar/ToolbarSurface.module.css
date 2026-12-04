@@ -30,6 +30,8 @@
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition:
     background 100ms ease,
     color 100ms ease;
@@ -72,13 +74,24 @@
 }
 
 .modelHint {
-  border: 0;
+  border: 1px solid var(--accent);
   background: var(--accent-soft);
   color: var(--accent);
   border-radius: var(--radius-sm);
-  padding: 4px 8px;
+  padding: 4px 9px;
   font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background 110ms ease,
+    color 110ms ease;
+}
+
+.modelHint:hover {
+  background: var(--accent-solid);
+  color: #ffffff;
 }
 
 .searchMenu {
@@ -147,54 +160,6 @@
   height: 1px;
   background: var(--border-subtle);
   margin: 3px 0;
-}
-
-.contextCard {
-  width: 100%;
-  max-width: 420px;
-  padding: 12px 14px;
-  border-radius: var(--radius-md);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-strong);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.layerBlock {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.layerHeader {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-secondary);
-}
-
-.textarea,
-.input {
-  width: 100%;
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong);
-  background: var(--bg-subtle);
-  color: var(--text-primary);
-  font-size: 12px;
-}
-
-.textarea {
-  resize: none;
-  line-height: 1.45;
-}
-
-.mutedRow {
-  font-size: 11px;
-  color: var(--text-muted);
 }
 
 .toast {
