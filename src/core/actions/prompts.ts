@@ -23,12 +23,22 @@ const JSON_CONTRACT_INSTRUCTION = [
   '  "title": "简短术语或标题",',
   '  "kind": "term" | "phrase" | "sentence" | "passage" | "document",',
   '  "confidence": "high" | "medium" | "low",',
-  '  "alternatives": ["备选含义或替代译法（可为空数组）"],',
+  '  "alternatives": ["1-3 个极简备选词义或替代译法（每项不超过 15 字，禁止整句解释；无则为空数组）"],',
   '  "domain": "1-3 个简洁的领域或站点标签，多个标签用英文逗号分隔（如 \\"AI, Agent\\" 或 \\"linux.do, 编程\\"），禁止用斜杠合并；无法判断时为 null"',
   '}',
   '严格要求：evidenceSpan 必须逐字取自提供的语境文本，不得自行改写或编造。',
   '可读性要求：当 coreMeaning 中包含 1、2、3 或 ①、②、③ 等分点列举时，务必在每个分点前使用换行符 \\n 独立成行，便于阅读。',
-  '知识库自包含要求：coreMeaning 与 keyPoints 必须脱离阅读现场也可独立理解，禁止使用“当前语境”“该语境”“此语境”“此处”“本页”“文中”“上述内容”等依赖现场的模糊指代词；请直接写明具体领域、技术方向或产品名称（例如直接写“在 Agent 推理与 ReAct 讨论中……”）。',
+  '知识库自包含与领域抽象要求（必须严格遵守）：',
+  '- coreMeaning 与 keyPoints 必须写成可长期收录进知识库的通用释义，避免出现“当前语境”“该语境”“此处”“本页”“文中”“上述内容”等现场指代词。',
+  '- 严禁在 coreMeaning 与 keyPoints 中照搬、引用或复述具体的窗口标题、论坛名、版块名或帖子标题。',
+  '- ❌ 错误示例（严禁模仿）：「在 LINUX DO 论坛帖子“muse+甲骨文云的新玩法”中，Muse 是……」「在《xxx》这篇文章标题里，……」「在 LINUX DO 等论坛的外设讨论中……」',
+  '- ✅ 正确示例（请遵循此风格）：「在 AI 智能体与云服务应用领域，Muse 是 Meta 推出的个人 AI 智能体，用于……」「在游戏外设领域，GPW 是 Logitech G PRO Wireless 的缩写，指罗技推出的无线游戏鼠标……」',
+  '- 来源窗口标题仅用于辅助判断所属领域及填写 evidenceSpan，直接抽象为稳定领域名称写入 coreMeaning 与 keyPoints。',
+  '表达风格要求（必须严格遵守）：',
+  '- 优先使用正面、直接陈述，直接说明目标词条在所属领域中的定义、用途与事实。',
+  '- 禁止在回答中使用“不是 A，而是 B”这类对比否定句式（除非确有绝对必要）。',
+  '- 禁止使用“不能”“不等于”“不把”“不是”“不能看作”这类表达做边界限定，除非用户明确追问边界。',
+  '严格按语境消歧要求：当术语存在多个同名实体或多重含义时，先结合上下文及对话历史所属领域判断最吻合的义项，在 coreMeaning 与 keyPoints 中仅解释该目标义项；直接忽略与该领域无关的同名检索结果，不要在正文或补充要点中提及或解释无关同名项（例如严禁写“检索到的 xxx 与本话题无关，属于同名缩写”）；若确有需要备注的次要词义，仅可极简放入 alternatives 数组。',
 ].join('\n')
 
 function getActionInstruction(
@@ -42,7 +52,7 @@ function getActionInstruction(
       if (isCaptureOrigin && instruction?.trim()) {
         return '任务：结合所给截图与语境，直接、准确、简洁地回答用户基于图片提出的具体问题。'
       }
-      return '任务：结合所给背景信息，准确、客观地解释选中文本在该具体领域中的含义，并直接写明所属领域或主题，避免出现“当前语境”“此处”等脱离上下文后无法理解的指代词。'
+      return '任务：结合所给背景信息与对话历史，先归类选中文本所属的稳定领域（不照搬具体帖子或窗口标题），再准确、客观地解释它在该领域中的核心含义，并过滤掉与该领域无关的其他同名义项。'
     case 'translate': {
       const target = instruction?.trim() || translationTargetLanguage
       return `任务：将选中文本准确自然地翻译为 ${target}，保留原文语气与专业术语准确性。`
@@ -103,7 +113,7 @@ export function buildActionPrompt(params: {
     : ''
   const webHint =
     params.webSources && params.webSources.length > 0
-      ? '下方附带了实时互联网检索结果（[互联网参考来源]）。请优先依据权威官网与检索摘要确认实体/网站身份与事实，并在核心结论中明确说明，不编造未出现的信息。'
+      ? '下方附带了实时互联网检索结果（[互联网参考来源]）。请结合原问题与对话历史所属领域筛选相关来源，只采纳并正面解释与该领域吻合的实体或概念，直接忽略跨领域同名结果且无需在回答中提及无关来源，严格基于已获取信息作答。'
       : ''
   const system = [
     '你是 Glossae 桌面阅读助手，专注于结合阅读现场语境提供准确、简洁、可查证的释义与文本处理。',
@@ -133,7 +143,9 @@ export function buildActionPrompt(params: {
   if (allocated.sourceApp || allocated.windowTitle) {
     const appPart = allocated.sourceApp ? `应用：${allocated.sourceApp}` : ''
     const titlePart = allocated.windowTitle ? `窗口标题：${allocated.windowTitle}` : ''
-    contextBlocks.push(`[来源信息 L1]\n${[appPart, titlePart].filter(Boolean).join('\n')}`)
+    contextBlocks.push(
+      `[来源参考 L1（仅用于推断所属领域与填写 evidenceSpan，严禁在 coreMeaning 或 keyPoints 中照搬下方窗口标题、站点或帖子名称）]\n${[appPart, titlePart].filter(Boolean).join('\n')}`,
+    )
   }
   if (allocated.pageUrl) {
     contextBlocks.push(`[页面链接 L3]\n${allocated.pageUrl}`)
