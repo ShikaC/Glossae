@@ -64,6 +64,7 @@ function toSummary(rec: ArchivedConversationRecord): ArchivedConversationSummary
     hasCaptureImage: Boolean(rec.captureImageAsset),
     createdAt: rec.createdAt,
     updatedAt: rec.updatedAt,
+    ...(rec.archivedAt ? { archivedAt: rec.archivedAt } : {}),
   }
 }
 
@@ -84,10 +85,18 @@ export class ConversationArchiveService {
     this.records = this.loadFromDisk()
   }
 
-  listSummaries(): ArchivedConversationSummary[] {
+  /**
+   * 列出本地会话摘要：默认返回未归档的活跃会话；传入 `{ archived: true }` 时返回已归档会话。
+   */
+  listSummaries(options?: { archived?: boolean }): ArchivedConversationSummary[] {
+    const wantArchived = options?.archived === true
     return this.records
-      .slice()
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .filter((r) => (wantArchived ? Boolean(r.archivedAt) : !r.archivedAt))
+      .sort((a, b) =>
+        wantArchived
+          ? (b.archivedAt ?? b.updatedAt).localeCompare(a.archivedAt ?? a.updatedAt)
+          : b.updatedAt.localeCompare(a.updatedAt),
+      )
       .map(toSummary)
   }
 
@@ -226,12 +235,40 @@ export class ConversationArchiveService {
       }
       existing.turnCount = existing.turns.length
       existing.updatedAt = now
+      // 已归档会话收到新一轮追问时自动恢复到活跃会话列表
+      if (existing.archivedAt) {
+        delete existing.archivedAt
+      }
     }
 
     this.pruneOverflow()
     this.persistAtomic()
     this.emitChanged()
     return this.getById(existing.id)
+  }
+
+  /**
+   * 将会话移入归档箱（保留完整轮次与截图资产，不再展示在左侧活跃列表，可在设置页恢复或永久删除）。
+   */
+  archiveConversation(id: string): boolean {
+    const target = this.records.find((r) => r.id === id)
+    if (!target || target.archivedAt) return false
+    target.archivedAt = new Date().toISOString()
+    this.persistAtomic()
+    this.emitChanged()
+    return true
+  }
+
+  /**
+   * 将已归档会话恢复至左侧活跃会话列表。
+   */
+  restoreConversation(id: string): boolean {
+    const target = this.records.find((r) => r.id === id)
+    if (!target || !target.archivedAt) return false
+    delete target.archivedAt
+    this.persistAtomic()
+    this.emitChanged()
+    return true
   }
 
   deleteConversation(id: string): boolean {

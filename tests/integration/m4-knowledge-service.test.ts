@@ -324,8 +324,28 @@ describe('M4 集成测试：草稿生命周期、多目标持久化、崩溃恢�
     // AC-60：Obsidian 与 SQLite 均停用时，目标集合只含 jsonl
     expect(batchRes.reports[0]?.results.map((r) => r.sink)).toEqual(['jsonl'])
 
-    // AC-42：从已收录条目创建修订草稿；改为新建但保留同领域应拒绝，修改领域后允许新建独立条目
+    // AC-42：原地编辑已有词条（可修改领域标签与核心含义）：不虚增出现次数、保留同一 entryId 并追加修订历史
     const entry1Id = batchRes.reports[0]!.entryId
+    const entry1Before = kb.getEntry(entry1Id)
+    const { draftId: editDraftId, draft: editDraftView } = kb.createDraftFromEntry(entry1Id)
+    expect(editDraftView.editingEntryId).toBe(entry1Id)
+    const afterInPlaceUpdate = kb.updateDraft(editDraftId, {
+      domain: 'edited-domain',
+      coreMeaning: '原地编辑后的释义内容',
+    })
+    expect(afterInPlaceUpdate.duplicateOf).toBe(entry1Id)
+    expect(afterInPlaceUpdate.mergeMode).toBe('merge')
+    const editApprove = kb.approveDrafts([editDraftId])
+    expect(editApprove.invalid).toHaveLength(0)
+    expect(editApprove.reports).toHaveLength(1)
+    expect(editApprove.reports[0]?.entryId).toBe(entry1Id)
+    const entry1After = kb.getEntry(entry1Id)
+    expect(entry1After.domain).toBe('edited-domain')
+    expect(entry1After.coreMeaning).toBe('原地编辑后的释义内容')
+    expect(entry1After.occurrences).toHaveLength(entry1Before.occurrences.length)
+    expect(entry1After.revisions).toHaveLength(entry1Before.revisions.length + 1)
+
+    // AC-42：从已收录条目切换为新建独立条目；保留同领域应拒绝，修改领域后允许新建独立条目
     const { draftId: fromEntryDraftId } = kb.createDraftFromEntry(entry1Id)
     kb.updateDraft(fromEntryDraftId, { mergeMode: 'create' })
     const badCreate = kb.approveDrafts([fromEntryDraftId])

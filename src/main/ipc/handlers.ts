@@ -41,6 +41,7 @@ export interface MainIpcDependencies {
     section?: SettingsSection
   }) => void
   openReviewWindow?: (draftId: string) => void
+  closeReviewWindow?: () => void
   openKnowledgeWindow?: (state?: KnowledgeOpenState) => void
   onReviewDraftFetched?: (draftId: string) => void
   onRevisionDraftUpdated?: (draftId: string) => void
@@ -194,13 +195,63 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
     return deps.providerPort.test(profile)
   })
 
-  router.register('model:list', async ({ profileId }) => {
-    const profile = deps.settingsService.getProfileById(profileId)
-    if (!profile) {
-      throw new GlossaeError('E_MODEL_PROFILE_INVALID', '指定的模型档案不存在')
-    }
+  router.register('model:list', async (payload) => {
     if (!deps.providerPort) {
       throw new GlossaeError('E_PROVIDER_BAD_REQUEST', '模型适配器尚未初始化')
+    }
+    if ('baseUrl' in payload) {
+      let parsedUrl: URL
+      try {
+        parsedUrl = new URL(payload.baseUrl.trim())
+      } catch {
+        throw new GlossaeError(
+          'E_MODEL_PROFILE_INVALID',
+          '服务地址格式无效，请填写完整的 http/https URL',
+        )
+      }
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        throw new GlossaeError('E_MODEL_PROFILE_INVALID', '服务地址仅支持 http 或 https 协议')
+      }
+
+      let apiKey = payload.apiKey?.trim() ?? ''
+      if (!apiKey && payload.profileId) {
+        const saved = deps.settingsService.getProfileById(payload.profileId)
+        if (saved && saved.protocol === payload.protocol) {
+          try {
+            const savedOrigin = new URL(saved.baseUrl).origin
+            if (savedOrigin === parsedUrl.origin) {
+              apiKey = deps.settingsService.getDecryptedApiKey(saved.id)?.trim() ?? ''
+            }
+          } catch (err) {
+            // 密钥解密失败直接透传 E_PROVIDER_AUTH 提示重新输入；仅忽略历史地址格式非法
+            if (err instanceof GlossaeError) throw err
+          }
+        }
+      }
+      if (!apiKey) {
+        throw new GlossaeError('E_PROVIDER_AUTH', '请先填写 API 密钥后再获取可用模型')
+      }
+
+      const tempProfile = {
+        id: payload.profileId ?? '__draft__',
+        name: 'Draft Discovery',
+        protocol: payload.protocol,
+        baseUrl: payload.baseUrl.trim(),
+        model: '__discovery__',
+        contextWindow: 16384,
+        maxOutputTokens: 2048,
+        vision: false,
+        jsonMode: false,
+        temperature: 0.2,
+        apiKeyRef: '',
+        apiKeyLastFour: null,
+      }
+      return deps.providerPort.listModels(tempProfile, apiKey)
+    }
+
+    const profile = deps.settingsService.getProfileById(payload.profileId)
+    if (!profile) {
+      throw new GlossaeError('E_MODEL_PROFILE_INVALID', '指定的模型档案不存在')
     }
     return deps.providerPort.listModels(profile)
   })
@@ -211,7 +262,14 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
     }
   })
 
-  router.register('model:resetUsage', ({ profileId }) => {
+  router.register('model:resetUsage', (payload) => {
+    const profileId = payload?.profileId
+    if (!profileId) {
+      const stats = deps.usageService
+        ? deps.usageService.resetAll()
+        : createEmptyModelUsageStats('__global__')
+      return { stats }
+    }
     const stats = deps.usageService
       ? deps.usageService.resetProfile(profileId)
       : createEmptyModelUsageStats(profileId)
@@ -432,8 +490,8 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
 
   // === 本地会话留档与主窗口工作台通道 ===
 
-  router.register('conversations:list', () => {
-    return deps.conversationArchive?.listSummaries() ?? []
+  router.register('conversations:list', (payload) => {
+    return deps.conversationArchive?.listSummaries(payload) ?? []
   })
 
   router.register('conversations:get', ({ conversationId }) => {
@@ -445,6 +503,17 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
       throw new GlossaeError('E_REQUEST_STATE', '会话留档服务尚未初始化')
     }
     return { conversation: deps.conversationArchive.createChat(payload?.title) }
+  })
+
+  router.register('conversations:archive', ({ conversationId }) => {
+    deps.requestPipeline?.cancelWorkspaceChat(conversationId)
+    deps.conversationArchive?.archiveConversation(conversationId)
+    return null
+  })
+
+  router.register('conversations:restore', ({ conversationId }) => {
+    deps.conversationArchive?.restoreConversation(conversationId)
+    return null
   })
 
   router.register('conversations:delete', ({ conversationId }) => {
@@ -537,6 +606,11 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
       throw new GlossaeError('E_DRAFT_NOT_FOUND', `未找到指定草稿：${draftId}`)
     }
     deps.openReviewWindow?.(draftId)
+    return null
+  })
+
+  router.register('review:close', () => {
+    deps.closeReviewWindow?.()
     return null
   })
 

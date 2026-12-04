@@ -359,6 +359,8 @@ export const aiDeltaPayloadSchema: z.ZodType<AiDeltaPayload> = z.discriminatedUn
 export const aiDonePayloadSchema: z.ZodType<AiDonePayload> = z.object({
   requestId: nonEmptyString,
   answer: answerPayloadSchema,
+  durationMs: z.number().int().nonnegative().optional(),
+  reasoningDurationMs: z.number().int().nonnegative().optional(),
 })
 
 export const aiErrorPayloadSchema: z.ZodType<AiErrorPayload> = z.object({
@@ -405,6 +407,7 @@ export const draftEntryViewSchema: z.ZodType<DraftEntryView> = z.object({
   updatedAt: nonEmptyString,
   model: z.string(),
   duplicateOf: nonEmptyString.nullable(),
+  editingEntryId: nonEmptyString.nullable().optional(),
   mergeMode: z.enum(['merge', 'create']),
   reviewedAt: nonEmptyString.nullable(),
 })
@@ -533,9 +536,19 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
   'settings:get': voidPayloadSchema,
   'settings:update': settingsPatchSchema,
   'model:test': z.object({ profileId: nonEmptyString }).strict(),
-  'model:list': z.object({ profileId: nonEmptyString }).strict(),
+  'model:list': z.union([
+    z.object({ profileId: nonEmptyString }).strict(),
+    z
+      .object({
+        protocol: z.enum(['openai', 'anthropic']),
+        baseUrl: nonEmptyString,
+        apiKey: z.string().optional(),
+        profileId: nonEmptyString.optional(),
+      })
+      .strict(),
+  ]),
   'model:getUsage': voidPayloadSchema,
-  'model:resetUsage': z.object({ profileId: nonEmptyString }).strict(),
+  'model:resetUsage': z.object({ profileId: nonEmptyString.optional() }).strict().optional(),
   'draft:list': z.object({ status: draftStatusSchema.optional() }).strict().optional(),
   'draft:get': z.object({ draftId: nonEmptyString }).strict(),
   'draft:update': z.object({ draftId: nonEmptyString, patch: draftPatchSchema }).strict(),
@@ -555,6 +568,7 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
     .strict(),
   'draft:purge': z.object({ draftIds: draftIdsSchema }).strict(),
   'draft:open': z.object({ draftId: nonEmptyString }).strict(),
+  'review:close': voidPayloadSchema,
   'knowledge:approve': z.object({ draftIds: draftIdsSchema }).strict(),
   'knowledge:open': knowledgeOpenStateSchema.optional(),
   'knowledge:search': z.object({ query: z.string(), domain: z.string().optional() }).strict(),
@@ -578,12 +592,14 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
   'system:openPath': z.object({ kind: z.enum(['userData', 'logs', 'glossary']) }).strict(),
   'shell:openExternal': z.object({ url: httpOrHttpsUrlSchema }).strict(),
   'app:getRuntimeConfig': voidPayloadSchema,
-  'conversations:list': voidPayloadSchema,
+  'conversations:list': z.object({ archived: z.boolean().optional() }).strict().optional(),
   'conversations:get': z.object({ conversationId: nonEmptyString }).strict(),
   'conversations:create': z
     .object({ title: z.string().trim().max(80).optional() })
     .strict()
     .optional(),
+  'conversations:archive': z.object({ conversationId: nonEmptyString }).strict(),
+  'conversations:restore': z.object({ conversationId: nonEmptyString }).strict(),
   'conversations:delete': z.object({ conversationId: nonEmptyString }).strict(),
   'conversations:clear': voidPayloadSchema,
   'conversations:sendMessage': z
@@ -659,6 +675,7 @@ export const IPC_SEND_PAYLOAD_SCHEMAS: Readonly<Record<SendChannel, z.ZodTypeAny
       hasCaptureImage: z.boolean(),
       createdAt: z.string(),
       updatedAt: z.string(),
+      archivedAt: z.string().optional(),
     }),
   ),
   'workspace:navigate': z
@@ -694,6 +711,8 @@ export const IPC_SEND_PAYLOAD_SCHEMAS: Readonly<Record<SendChannel, z.ZodTypeAny
         answer: answerPayloadSchema.optional(),
         error: appErrorSchema.optional(),
         enableWebSearch: z.boolean().optional(),
+        durationMs: z.number().int().nonnegative().optional(),
+        reasoningDurationMs: z.number().int().nonnegative().optional(),
         createdAt: z.string(),
       }),
       conversation: z.object({
@@ -707,6 +726,7 @@ export const IPC_SEND_PAYLOAD_SCHEMAS: Readonly<Record<SendChannel, z.ZodTypeAny
         hasCaptureImage: z.boolean(),
         createdAt: z.string(),
         updatedAt: z.string(),
+        archivedAt: z.string().optional(),
         selectionText: z.string().optional(),
         documentText: z.string().optional(),
         ocrText: z.string().optional(),
@@ -787,9 +807,19 @@ export interface IpcInvokeMap {
   'settings:get': { req: undefined; res: AppSettingsView }
   'settings:update': { req: SettingsPatch; res: AppSettingsView }
   'model:test': { req: { profileId: string }; res: ProviderTestResult }
-  'model:list': { req: { profileId: string }; res: string[] }
+  'model:list': {
+    req:
+      | { profileId: string }
+      | {
+          protocol: 'openai' | 'anthropic'
+          baseUrl: string
+          apiKey?: string
+          profileId?: string
+        }
+    res: string[]
+  }
   'model:getUsage': { req: undefined; res: { byProfile: Record<string, ModelUsageStats> } }
-  'model:resetUsage': { req: { profileId: string }; res: { stats: ModelUsageStats } }
+  'model:resetUsage': { req: { profileId?: string } | undefined; res: { stats: ModelUsageStats } }
   'draft:list': { req: { status?: DraftStatus } | undefined; res: DraftEntryView[] }
   'draft:get': { req: { draftId: string }; res: DraftEntryView }
   'draft:update': { req: { draftId: string; patch: DraftPatch }; res: DraftEntryView }
@@ -813,6 +843,7 @@ export interface IpcInvokeMap {
     res: { purged: number; skipped: number; skips: DraftSkipReason[] }
   }
   'draft:open': { req: { draftId: string }; res: null }
+  'review:close': { req: undefined; res: null }
   'knowledge:approve': {
     req: { draftIds: string[] }
     res: { reports: SinkReport[]; skipped: number; invalid: ReviewFieldError[] }
@@ -838,7 +869,10 @@ export interface IpcInvokeMap {
   'system:openPath': { req: { kind: 'userData' | 'logs' | 'glossary' }; res: null }
   'shell:openExternal': { req: { url: string }; res: null }
   'app:getRuntimeConfig': { req: undefined; res: RuntimeConfigView }
-  'conversations:list': { req: undefined; res: ArchivedConversationSummary[] }
+  'conversations:list': {
+    req: { archived?: boolean } | undefined
+    res: ArchivedConversationSummary[]
+  }
   'conversations:get': {
     req: { conversationId: string }
     res: { conversation: ArchivedConversationRecord | null }
@@ -847,6 +881,8 @@ export interface IpcInvokeMap {
     req: { title?: string } | undefined
     res: { conversation: ArchivedConversationRecord }
   }
+  'conversations:archive': { req: { conversationId: string }; res: null }
+  'conversations:restore': { req: { conversationId: string }; res: null }
   'conversations:delete': { req: { conversationId: string }; res: null }
   'conversations:clear': { req: undefined; res: null }
   'conversations:sendMessage': {
@@ -924,7 +960,7 @@ export interface IpcSendMap {
 export interface GlossaeBridgeApi {
   invoke<C extends InvokeChannel>(
     channel: C,
-    ...args: IpcInvokeMap[C]['req'] extends undefined
+    ...args: undefined extends IpcInvokeMap[C]['req']
       ? [payload?: IpcInvokeMap[C]['req']]
       : [payload: IpcInvokeMap[C]['req']]
   ): Promise<IpcInvokeMap[C]['res']>

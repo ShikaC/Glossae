@@ -423,6 +423,17 @@ export class WindowManager {
   }
 
   /**
+   * 隐藏独立审核窗口（保留单实例窗口状态，避免渲染进程直接调用 window.close 触发页面卸载）。
+   */
+  hideReviewWindow(): void {
+    this.clearReviewHandshakeTimer()
+    const entry = this.singleWindows.get('review')
+    if (entry && !entry.window.isDestroyed()) {
+      entry.window.hide()
+    }
+  }
+
+  /**
    * 审核窗口调用 draft:get 时调用，完成握手并取消 2 秒超时。
    */
   markReviewDraftFetched(draftId: string): void {
@@ -551,11 +562,26 @@ export class WindowManager {
     return Boolean(entry && !entry.window.isDestroyed() && entry.window.isFocused())
   }
 
+  isAnyNonToolbarWindowFocused(): boolean {
+    for (const [surface, entry] of this.singleWindows.entries()) {
+      if (surface === 'toolbar') continue
+      if (!entry.window.isDestroyed() && entry.window.isFocused()) {
+        return true
+      }
+    }
+    return false
+  }
+
   isPointInsideToolbar(pt: { x: number; y: number }): boolean {
     const entry = this.singleWindows.get('toolbar')
     if (!entry || entry.window.isDestroyed() || !entry.window.isVisible()) return false
     const b = entry.window.getBounds()
-    return pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y && pt.y <= b.y + b.height
+    const inPt = pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y && pt.y <= b.y + b.height
+    if (inPt) return true
+    const cursor = screen.getCursorScreenPoint()
+    return (
+      cursor.x >= b.x && cursor.x <= b.x + b.width && cursor.y >= b.y && cursor.y <= b.y + b.height
+    )
   }
 
   /**
@@ -1140,6 +1166,9 @@ export class WindowManager {
       alwaysOnTop: spec.alwaysOnTop ?? false,
       resizable: spec.resizable,
       show: false,
+      ...(surface === 'toolbar' || surface === 'result' || surface === 'search'
+        ? { acceptsFirstMouse: true }
+        : {}),
       title: `Glossae - ${surface}`,
       webPreferences: {
         preload: this.options.preloadPath,

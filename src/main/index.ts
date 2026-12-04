@@ -266,12 +266,13 @@ function bootstrapMainProcess(): void {
     if (isE2eHooksEnabled) return
 
     let initialToken: string | null = null
+    let ownAppToken: string | null = null
     let checking = false
 
-    void windowPort
-      .getFrontmostAppToken()
-      .then((token) => {
-        initialToken = token
+    void Promise.all([windowPort.getFrontmostAppToken(), windowPort.getOwnAppToken()])
+      .then(([frontToken, selfToken]) => {
+        initialToken = frontToken
+        ownAppToken = selfToken
       })
       .catch(() => undefined)
 
@@ -281,14 +282,26 @@ function bootstrapMainProcess(): void {
         stopToolbarAppWatch()
         return
       }
+      // 用户正在操作悬浮工具栏本身（例如展开搜索引擎下拉菜单或语境面板），不触发切应用自动隐藏
+      if (windowManager.isToolbarFocused()) {
+        return
+      }
       if (!initialToken) return
       checking = true
       void windowPort
         .getFrontmostAppToken()
         .then((currentToken) => {
-          if (currentToken && currentToken !== initialToken) {
-            selectionService.hideActiveToolbar({ force: true })
+          if (!currentToken || currentToken === initialToken) return
+          if (windowManager?.isToolbarFocused()) return
+          // 点击悬浮工具栏按钮时 macOS 会先将前台应用切换至 Glossae 自身；只要未聚焦到其他主窗口，继续保留工具栏
+          if (
+            ownAppToken &&
+            currentToken === ownAppToken &&
+            !windowManager?.isAnyNonToolbarWindowFocused()
+          ) {
+            return
           }
+          selectionService.hideActiveToolbar({ force: true })
         })
         .catch(() => undefined)
         .finally(() => {
@@ -697,6 +710,9 @@ function bootstrapMainProcess(): void {
     },
     openReviewWindow: (draftId) => {
       windowManager?.openReviewWindow(draftId)
+    },
+    closeReviewWindow: () => {
+      windowManager?.hideReviewWindow()
     },
     openKnowledgeWindow: (state) => {
       windowManager?.openKnowledgeWindow(state)

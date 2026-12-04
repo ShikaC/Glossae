@@ -223,6 +223,7 @@ describe('会话留档、本地截图资产清理与主窗工作台续聊集成�
     expect(restored).not.toBeNull()
     expect(restored?.turns).toHaveLength(2)
     expect(restored?.turns[0]?.answer?.coreMeaning).toBe('首轮回答内容')
+    expect(restored?.turns[0]?.durationMs).toBeGreaterThan(0)
     expect(restored?.turns[1]?.answer?.webSources?.[0]?.url).toBe('https://pebrel.com/')
     expect(restored?.captureImageDataUrl).toBe(TINY_PNG_DATA_URL)
 
@@ -235,6 +236,22 @@ describe('会话留档、本地截图资产清理与主窗工作台续聊集成�
     await waitUntil(() => workspaceDone.length === 1)
     expect(workspaceDone[0]?.conversation.turns).toHaveLength(3)
     expect(workspaceDone[0]?.turn.answer?.webSources?.length).toBe(1)
+
+    // 5.5. 归档会话、重启后仍在归档箱、恢复回活跃列表，再永久删除
+    expect(archive.archiveConversation(firstReqId)).toBe(true)
+    expect(archive.listSummaries()).toHaveLength(0)
+    expect(archive.listSummaries({ archived: true })).toHaveLength(1)
+    expect(archive.listSummaries({ archived: true })[0]?.archivedAt).toBeTruthy()
+    // 归档保留截图资产不提前销毁
+    expect(fs.readdirSync(assetsDir)).toHaveLength(1)
+
+    const reloadedArchived = new ConversationArchiveService({ userDataDir, settingsService })
+    expect(reloadedArchived.listSummaries()).toHaveLength(0)
+    expect(reloadedArchived.listSummaries({ archived: true })).toHaveLength(1)
+
+    expect(archive.restoreConversation(firstReqId)).toBe(true)
+    expect(archive.listSummaries()).toHaveLength(1)
+    expect(archive.listSummaries({ archived: true })).toHaveLength(0)
 
     // 6. 删除会话同步清理本地图片资产文件
     expect(archive.deleteConversation(firstReqId)).toBe(true)

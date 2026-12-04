@@ -22,6 +22,8 @@ export interface NativeWindowHandle {
  * active-win 9.0.0 为纯 ESM 模块，采用异步动态 import() 加载。
  */
 export class ElectronWindowAdapter implements WindowPort {
+  private ownAppTokenPromise: Promise<string | null> | null = null
+
   async getActiveWindow(): Promise<WindowInfo | null> {
     // macOS 直接使用轻量原生查询，避免 active-win 9.0.0 在 Node 24/arm64 触发 dlopen 失败或拉起辅助进程
     if (process.platform === 'darwin') {
@@ -66,6 +68,28 @@ export class ElectronWindowAdapter implements WindowPort {
     } catch {
       return null
     }
+  }
+
+  /**
+   * 获取 Glossae 当前进程自身的 macOS ASN 标识（缓存复用），用于区分“用户点击了工具栏自身”与“切换到了其他外部应用”。
+   */
+  getOwnAppToken(): Promise<string | null> {
+    if (this.ownAppTokenPromise) return this.ownAppTokenPromise
+    this.ownAppTokenPromise = (async () => {
+      if (process.platform === 'darwin') {
+        try {
+          const { stdout } = await execFileAsync('lsappinfo', ['find', `pid=${process.pid}`], {
+            timeout: 800,
+          })
+          const token = stdout.trim()
+          return token || null
+        } catch {
+          return null
+        }
+      }
+      return null
+    })()
+    return this.ownAppTokenPromise
   }
 
   /**

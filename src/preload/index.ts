@@ -63,7 +63,7 @@ for (const channel of SEND_CHANNELS) {
 const glossaeApi: GlossaeBridgeApi = {
   async invoke<C extends InvokeChannel>(
     channel: C,
-    ...args: IpcInvokeMap[C]['req'] extends undefined
+    ...args: undefined extends IpcInvokeMap[C]['req']
       ? [payload?: IpcInvokeMap[C]['req']]
       : [payload: IpcInvokeMap[C]['req']]
   ): Promise<IpcInvokeMap[C]['res']> {

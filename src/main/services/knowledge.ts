@@ -429,6 +429,7 @@ export class KnowledgeService {
       updatedAt: nowIso,
       model: entry.model,
       duplicateOf: entry.id,
+      editingEntryId: entry.id,
       mergeMode: 'merge',
       reviewedAt: null,
     }
@@ -571,7 +572,18 @@ export class KnowledgeService {
       : null
 
     let nextMergeMode: MergeMode = patch.mergeMode ?? existing.mergeMode
-    if (!matchedEntry) {
+    let nextDuplicateOf: string | null = matchedEntry ? matchedEntry.id : null
+    if (
+      existing.editingEntryId &&
+      nextMergeMode === 'merge' &&
+      this.entries.has(existing.editingEntryId)
+    ) {
+      // 原地编辑已有词条时，只要未与其他不同条目撞键，就保持指向原条目，允许修改术语名与领域标签
+      nextDuplicateOf =
+        matchedEntry && matchedEntry.id !== existing.editingEntryId
+          ? matchedEntry.id
+          : existing.editingEntryId
+    } else if (!matchedEntry) {
       nextMergeMode = 'create'
     } else if (!existing.duplicateOf && patch.mergeMode === undefined) {
       nextMergeMode = 'merge'
@@ -580,7 +592,7 @@ export class KnowledgeService {
     const updated: DraftEntry = {
       ...existing,
       review: nextReview,
-      duplicateOf: matchedEntry ? matchedEntry.id : null,
+      duplicateOf: nextDuplicateOf,
       mergeMode: nextMergeMode,
       updatedAt: this.now().toISOString(),
     }
@@ -1207,7 +1219,21 @@ export class KnowledgeService {
     const activeMatch = this.findEntryByDedupeKey(finalKey)
 
     if (draft.mergeMode === 'merge') {
-      if (!activeMatch || activeMatch.id !== draft.duplicateOf) {
+      const isInPlaceEdit = Boolean(
+        draft.editingEntryId &&
+        draft.duplicateOf === draft.editingEntryId &&
+        this.entries.has(draft.editingEntryId),
+      )
+      if (isInPlaceEdit) {
+        if (activeMatch && activeMatch.id !== draft.editingEntryId) {
+          return {
+            draftId: draft.id,
+            code: 'E_REVIEW_INVALID',
+            field: 'domain',
+            message: '该术语在相同领域已存在其他词条，请修改领域标签避免冲突',
+          }
+        }
+      } else if (!activeMatch || activeMatch.id !== draft.duplicateOf) {
         return {
           draftId: draft.id,
           code: 'E_REVIEW_INVALID',

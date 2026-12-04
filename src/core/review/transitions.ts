@@ -158,6 +158,8 @@ export function buildGlossaryEntryFromDraft(params: {
   }
 
   if (draft.mergeMode === 'merge' && existingEntry) {
+    // 原地编辑已有词条时只更新词条内容与修订历史，保持真实阅读“出现次数”不变
+    const isInPlaceEdit = Boolean(draft.editingEntryId && draft.editingEntryId === existingEntry.id)
     const meaningChanged =
       existingEntry.coreMeaning.trim() !== coreMeaning ||
       !areStringArraysEqual(
@@ -205,7 +207,9 @@ export function buildGlossaryEntryFromDraft(params: {
       confidence: draft.answer.confidence,
       alternatives: [...draft.answer.alternatives],
       updatedAt: reviewedAt,
-      occurrences: [...existingEntry.occurrences, newOccurrence],
+      occurrences: isInPlaceEdit
+        ? [...existingEntry.occurrences]
+        : [...existingEntry.occurrences, newOccurrence],
       revisions: nextRevisions,
     }
   }

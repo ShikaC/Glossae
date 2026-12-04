@@ -79,6 +79,8 @@ export interface DraftEntry {
   updatedAt: string
   model: string
   duplicateOf: string | null
+  /** 若由已收录术语触发原地编辑，记录被编辑的源条目 ID，避免误判重复写入或虚增出现次数 */
+  editingEntryId?: string | null
   mergeMode: MergeMode
   reviewedAt: string | null
 }
