@@ -7,6 +7,7 @@ import type {
 } from '@core/ports/index'
 import type { ModelProfile } from '@core/routing/index'
 import {
+  buildClientRoutingHeaders,
   DEFAULT_HTTP_OPTIONS,
   fetchWithRetryAndTimeout,
   mapHttpStatusToGlossaeError,
@@ -114,6 +115,7 @@ export class AnthropicMessagesProvider implements ProviderPort {
       init: {
         method: 'POST',
         headers: {
+          ...buildClientRoutingHeaders(request.profile.baseUrl, request.sessionId),
           'Content-Type': 'application/json',
           'x-api-key': apiKey,
           'anthropic-version': ANTHROPIC_VERSION,
@@ -252,14 +254,15 @@ export class AnthropicMessagesProvider implements ProviderPort {
     }
   }
 
-  async listModels(profile: ModelProfile): Promise<string[]> {
-    const apiKey = this.requireApiKey(profile)
+  async listModels(profile: ModelProfile, apiKeyOverride?: string): Promise<string[]> {
+    const apiKey = apiKeyOverride?.trim() || this.requireApiKey(profile)
     const url = `${stripTrailingSlashes(profile.baseUrl)}/v1/models`
     const { response, clearTotalTimeout } = await fetchWithRetryAndTimeout({
       url,
       init: {
         method: 'GET',
         headers: {
+          ...buildClientRoutingHeaders(profile.baseUrl),
           'x-api-key': apiKey,
           'anthropic-version': ANTHROPIC_VERSION,
         },
@@ -273,9 +276,16 @@ export class AnthropicMessagesProvider implements ProviderPort {
         throw mapHttpStatusToGlossaeError(response.status, text)
       }
       const json = (await response.json()) as { data?: Array<{ id?: string }> }
-      return (json.data ?? [])
-        .map((item) => item.id)
-        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      const seen = new Set<string>()
+      const ids: string[] = []
+      for (const item of json.data ?? []) {
+        const id = typeof item?.id === 'string' ? item.id.trim() : ''
+        if (id && !seen.has(id)) {
+          seen.add(id)
+          ids.push(id)
+        }
+      }
+      return ids.sort((a, b) => a.localeCompare(b))
     } finally {
       clearTotalTimeout()
     }

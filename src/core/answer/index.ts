@@ -116,6 +116,10 @@ export type AiDeltaPayload =
 export interface AiDonePayload {
   requestId: string
   answer: AnswerPayload
+  /** 本次模型请求总耗时（毫秒） */
+  durationMs?: number
+  /** 思考型模型推理阶段耗时（毫秒，仅输出 reasoning 时记录） */
+  reasoningDurationMs?: number
 }
 
 export interface AiErrorPayload {

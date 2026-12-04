@@ -25,6 +25,34 @@ export function stripTrailingSlashes(url: string): string {
   return url.trim().replace(/\/+$/, '')
 }
 
+const GLOSSAE_USER_AGENT = 'Glossae/0.1.0'
+
+/**
+ * 构造统一的客户端识别与会话路由请求头：
+ * - 诚实标识客户端（User-Agent: Glossae/0.1.0）
+ * - 面向 OpenCode（opencode.ai）时，按其控制台文档要求附带当前会话稳定的 x-opencode-session 路由头以支持 prompt cache 亲和路由
+ */
+export function buildClientRoutingHeaders(
+  baseUrl: string,
+  sessionId?: string,
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    'User-Agent': GLOSSAE_USER_AGENT,
+  }
+  const cleanSession = sessionId?.trim()
+  if (cleanSession) {
+    try {
+      const host = new URL(baseUrl.trim()).hostname.toLowerCase()
+      if (host === 'opencode.ai' || host.endsWith('.opencode.ai')) {
+        headers['x-opencode-session'] = cleanSession
+      }
+    } catch {
+      // 地址解析失败时保持基础请求头
+    }
+  }
+  return headers
+}
+
 export function parseRetryAfterMs(headerValue: string | null): number | null {
   if (!headerValue) return null
   const trimmed = headerValue.trim()

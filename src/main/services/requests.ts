@@ -162,7 +162,8 @@ export interface RequestPipelineCallbacks {
 }
 
 export interface RequestPipelineOptions {
-  settingsService: Pick<SettingsService, 'getSettingsView' | 'getActiveProfile'>
+  settingsService: Pick<SettingsService, 'getSettingsView' | 'getActiveProfile'> &
+    Partial<Pick<SettingsService, 'getFailoverProfiles'>>
   selectionService: SelectionContextService
   providerPort: ProviderPort
   windowPort: WindowPort
@@ -220,7 +221,7 @@ function buildResultContextView(
 }
 
 export class RequestPipelineService {
-  private readonly settingsService: Pick<SettingsService, 'getSettingsView' | 'getActiveProfile'>
+  private readonly settingsService: RequestPipelineOptions['settingsService']
   private readonly selectionService: SelectionContextService
   private readonly providerPort: ProviderPort
   private readonly windowPort: WindowPort
@@ -920,14 +921,21 @@ export class RequestPipelineService {
     const conv = this.conversation
     if (!conv || conv.currentRequestId !== record.requestId) return
 
-    const profile = this.settingsService.getActiveProfile()
-    if (!profile) {
+    const failoverChain =
+      typeof this.settingsService.getFailoverProfiles === 'function'
+        ? this.settingsService.getFailoverProfiles()
+        : (() => {
+            const active = this.settingsService.getActiveProfile()
+            return active ? [active] : []
+          })()
+    if (failoverChain.length === 0) {
       const err = createAppError('E_MODEL_PROFILE_INVALID', '当前没有可用的模型档案')
       record.error = err
       record.status = 'error'
       this.callbacks.sendAiError({ requestId: record.requestId, error: err })
       return
     }
+    let profile = failoverChain[0]!
 
     const settings = this.settingsService.getSettingsView()
     const abortController = new AbortController()
@@ -1200,6 +1208,8 @@ export class RequestPipelineService {
         let firstChunkMs: number | null = null
         let firstCoreMeaningMs: number | null = null
         let firstJsonKey: string | null = null
+        let reasoningStartedAt: number | null = null
+        let reasoningEndedAt: number | null = null
 
         record.status = 'streaming'
         for await (const delta of this.providerPort.stream(
@@ -1215,6 +1225,7 @@ export class RequestPipelineService {
             jsonMode: profile.jsonMode,
             stream: streamEnabled,
             ...(passParams.nativeWebSearch ? { enableNativeWebSearch: true } : {}),
+            sessionId: conv.session.baseRequestId,
           },
           abortController.signal,
         )) {
@@ -1224,6 +1235,9 @@ export class RequestPipelineService {
           if (delta.type === 'text') {
             textChunkCount += 1
             if (firstChunkMs === null) firstChunkMs = Date.now() - startedAt
+            if (reasoningStartedAt !== null && reasoningEndedAt === null) {
+              reasoningEndedAt = Date.now()
+            }
             record.rawStreamBuffer += delta.text
             if (firstJsonKey === null) {
               const keyMatch = /"([a-zA-Z0-9_]+)"\s*:/.exec(record.rawStreamBuffer)
@@ -1244,7 +1258,10 @@ export class RequestPipelineService {
             }
           } else if (delta.type === 'reasoning') {
             reasoningChunkCount += 1
-            if (firstChunkMs === null) firstChunkMs = Date.now() - startedAt
+            const nowTs = Date.now()
+            if (firstChunkMs === null) firstChunkMs = nowTs - startedAt
+            if (reasoningStartedAt === null) reasoningStartedAt = nowTs
+            reasoningEndedAt = nowTs
             reasoningChars += delta.text
             if (streamEnabled) {
               this.callbacks.sendAiDelta({
@@ -1274,6 +1291,11 @@ export class RequestPipelineService {
           return null
         }
 
+        const reasoningDurationMs =
+          reasoningStartedAt !== null && reasoningEndedAt !== null
+            ? Math.max(1, reasoningEndedAt - reasoningStartedAt)
+            : undefined
+
         return {
           prompt,
           usageAccumulator,
@@ -1283,6 +1305,7 @@ export class RequestPipelineService {
           firstChunkMs,
           firstCoreMeaningMs,
           firstJsonKey,
+          reasoningDurationMs,
         }
       }
 
@@ -1292,156 +1315,217 @@ export class RequestPipelineService {
         totalTokens: 0,
         estimated: false,
       }
-      let passResult: Awaited<ReturnType<typeof runSingleProviderPass>>
+      let passResult: Awaited<ReturnType<typeof runSingleProviderPass>> = null
+      const failedAttempts: Array<{ name: string; model: string; message: string }> = []
 
-      if (segments.length > 1) {
-        this.callbacks.sendAiStarted({
-          requestId: record.requestId,
-          actionId: record.actionId,
-          estimatedInputTokens: routeTokens,
-          segmentCount: segments.length,
-          degradedReasons,
-          ...(docText
-            ? {
-                documentText: docText,
-                documentTitle:
-                  snapshot.windowTitle?.trim() || sliceByCodePoints(snapshot.selection, 60),
-              }
-            : {}),
-        })
-        const segmentSummaries = await this.runSegmentedMapPhase({
-          record,
-          segments,
-          documentTitle: snapshot.selection,
-          profile,
-          translationTargetLanguage: settings.translationTargetLanguage,
-          signal: abortController.signal,
-          mapUsage,
-        })
-        if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
-          return
-        }
-        const reducePrompt = buildSegmentReducePrompt({
-          segmentSummaries,
-          context: snapshot,
-          actionId: record.actionId,
-          translationTargetLanguage: settings.translationTargetLanguage,
-          instruction: record.instruction,
-          ...(webSources.length > 0 ? { webSources } : {}),
-        })
-        passResult = await runSingleProviderPass({
-          passSnapshot: snapshot,
-          attachImage: false,
-          passDegradedReasons: degradedReasons,
-          nativeWebSearch: false,
-          passWebSources: webSources,
-          overridePrompt: reducePrompt,
-          segmentCount: segments.length,
-        })
-      } else {
+      // 按模型优先级顺序依次尝试：当前模型尚未输出正文前失败（非用户取消）自动故障转移至下一备选模型
+      for (let candidateIndex = 0; candidateIndex < failoverChain.length; candidateIndex += 1) {
+        profile = failoverChain[candidateIndex]!
+        shouldAttachImage = Boolean(
+          record.includeImage && profile.vision && Boolean(conv.captureImageDataUrl),
+        )
+        const hasNextCandidate = candidateIndex + 1 < failoverChain.length
+
         try {
-          passResult = await runSingleProviderPass({
-            passSnapshot: snapshot,
-            attachImage: shouldAttachImage,
-            passDegradedReasons: degradedReasons,
-            nativeWebSearch: useNativeWebSearch,
-            passWebSources: webSources,
-          })
-        } catch (primaryErr) {
-          // 1) M3 native 联网参数被上游拒绝（400/404/422）时，按 fallbackToBuiltin 回退内置搜索服务
-          const status =
-            primaryErr instanceof GlossaeError ? Number(primaryErr.appError.details?.status) : 0
-          const isNativeWebSearchReject =
-            useNativeWebSearch &&
-            primaryErr instanceof GlossaeError &&
-            primaryErr.appError.code === 'E_PROVIDER_BAD_REQUEST' &&
-            (status === 400 || status === 404 || status === 422)
-
-          if (isNativeWebSearchReject && !abortController.signal.aborted) {
-            useNativeWebSearch = false
-            if (webSearchCfg.fallbackToBuiltin) {
-              const fallbackSources = await runBuiltinWebSearch()
-              if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) return
-              if (fallbackSources.length > 0) {
-                webSources = fallbackSources
-              } else {
-                addDegradedReason('webSearchFailed')
-              }
-            } else {
-              addDegradedReason('webSearchFailed')
-            }
-            passResult = await runSingleProviderPass({
-              passSnapshot: snapshot,
-              attachImage: shouldAttachImage,
-              passDegradedReasons: degradedReasons,
-              nativeWebSearch: false,
-              passWebSources: webSources,
+          if (segments.length > 1) {
+            this.callbacks.sendAiStarted({
+              requestId: record.requestId,
+              actionId: record.actionId,
+              estimatedInputTokens: routeTokens,
+              segmentCount: segments.length,
+              degradedReasons,
+              ...(docText
+                ? {
+                    documentText: docText,
+                    documentTitle:
+                      snapshot.windowTitle?.trim() || sliceByCodePoints(snapshot.selection, 60),
+                  }
+                : {}),
             })
-          } else {
-            // 2) AC-05：视觉请求遇到 400/415 时，按“会话 OCR 副本 -> 即时 OCR”自动降级文字通道一次
-            const isVisionReject =
-              shouldAttachImage &&
-              primaryErr instanceof GlossaeError &&
-              primaryErr.appError.code === 'E_PROVIDER_BAD_REQUEST' &&
-              (status === 400 || status === 415)
-
-            if (!isVisionReject || abortController.signal.aborted) {
-              throw primaryErr
-            }
-
-            const existingOcr = conv.captureOcrText?.trim() || ''
-            let fallbackOcr: string | null = existingOcr || null
-            if (!fallbackOcr && conv.session.captureSessionId) {
-              fallbackOcr =
-                (await this.callbacks.resolveOcrForVisionFallback?.(
-                  conv.session.captureSessionId,
-                )) ?? null
-            }
-
+            const segmentSummaries = await this.runSegmentedMapPhase({
+              record,
+              segments,
+              documentTitle: snapshot.selection,
+              profile,
+              translationTargetLanguage: settings.translationTargetLanguage,
+              signal: abortController.signal,
+              mapUsage,
+            })
             if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
               return
             }
-
-            if (!fallbackOcr || !fallbackOcr.trim()) {
-              throw new GlossaeError(
-                'E_PROVIDER_BAD_REQUEST',
-                '当前模型拒绝图片输入且本地 OCR 未提取到有效文本，请切换支持视觉的模型后重试',
-                {
-                  retryable: true,
-                  details: {
-                    status: primaryErr.appError.details?.status,
-                    visionFallbackOcrEmpty: true,
-                  },
-                },
-              )
-            }
-
-            const normalizedFallback = fallbackOcr.trim()
-            conv.captureOcrText = normalizedFallback
-            if (!snapshot.selection.trim()) {
-              snapshot = {
-                ...snapshot,
-                selection: normalizedFallback,
-              }
-              conv.session.contextSnapshot = snapshot
-            }
-            shouldAttachImage = false
-            addDegradedReason('visionFallback')
-            this.logger?.warn('requests', {
-              requestId: record.requestId,
-              baseRequestId: record.baseRequestId,
-              code: 'E_PROVIDER_BAD_REQUEST',
-              message: '视觉请求返回 400/415，已自动降级为 OCR 文字通道重试',
+            const reducePrompt = buildSegmentReducePrompt({
+              segmentSummaries,
+              context: snapshot,
+              actionId: record.actionId,
+              translationTargetLanguage: settings.translationTargetLanguage,
+              instruction: record.instruction,
+              ...(webSources.length > 0 ? { webSources } : {}),
             })
-
             passResult = await runSingleProviderPass({
               passSnapshot: snapshot,
               attachImage: false,
               passDegradedReasons: degradedReasons,
               nativeWebSearch: false,
               passWebSources: webSources,
+              overridePrompt: reducePrompt,
+              segmentCount: segments.length,
             })
+          } else {
+            try {
+              passResult = await runSingleProviderPass({
+                passSnapshot: snapshot,
+                attachImage: shouldAttachImage,
+                passDegradedReasons: degradedReasons,
+                nativeWebSearch: useNativeWebSearch,
+                passWebSources: webSources,
+              })
+            } catch (primaryErr) {
+              // 1) M3 native 联网参数被上游拒绝（400/404/422）时，按 fallbackToBuiltin 回退内置搜索服务
+              const status =
+                primaryErr instanceof GlossaeError ? Number(primaryErr.appError.details?.status) : 0
+              const isNativeWebSearchReject =
+                useNativeWebSearch &&
+                primaryErr instanceof GlossaeError &&
+                primaryErr.appError.code === 'E_PROVIDER_BAD_REQUEST' &&
+                (status === 400 || status === 404 || status === 422)
+
+              if (isNativeWebSearchReject && !abortController.signal.aborted) {
+                useNativeWebSearch = false
+                if (webSearchCfg.fallbackToBuiltin) {
+                  const fallbackSources = await runBuiltinWebSearch()
+                  if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
+                    return
+                  }
+                  if (fallbackSources.length > 0) {
+                    webSources = fallbackSources
+                  } else {
+                    addDegradedReason('webSearchFailed')
+                  }
+                } else {
+                  addDegradedReason('webSearchFailed')
+                }
+                passResult = await runSingleProviderPass({
+                  passSnapshot: snapshot,
+                  attachImage: shouldAttachImage,
+                  passDegradedReasons: degradedReasons,
+                  nativeWebSearch: false,
+                  passWebSources: webSources,
+                })
+              } else {
+                // 2) AC-05：视觉请求遇到 400/415 时，按“会话 OCR 副本 -> 即时 OCR”自动降级文字通道一次
+                const isVisionReject =
+                  shouldAttachImage &&
+                  primaryErr instanceof GlossaeError &&
+                  primaryErr.appError.code === 'E_PROVIDER_BAD_REQUEST' &&
+                  (status === 400 || status === 415)
+
+                if (!isVisionReject || abortController.signal.aborted) {
+                  throw primaryErr
+                }
+
+                const existingOcr = conv.captureOcrText?.trim() || ''
+                let fallbackOcr: string | null = existingOcr || null
+                if (!fallbackOcr && conv.session.captureSessionId) {
+                  fallbackOcr =
+                    (await this.callbacks.resolveOcrForVisionFallback?.(
+                      conv.session.captureSessionId,
+                    )) ?? null
+                }
+
+                if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
+                  return
+                }
+
+                if (!fallbackOcr || !fallbackOcr.trim()) {
+                  throw new GlossaeError(
+                    'E_PROVIDER_BAD_REQUEST',
+                    '当前模型拒绝图片输入且本地 OCR 未提取到有效文本，请切换支持视觉的模型后重试',
+                    {
+                      retryable: true,
+                      details: {
+                        status: primaryErr.appError.details?.status,
+                        visionFallbackOcrEmpty: true,
+                      },
+                    },
+                  )
+                }
+
+                const normalizedFallback = fallbackOcr.trim()
+                conv.captureOcrText = normalizedFallback
+                if (!snapshot.selection.trim()) {
+                  snapshot = {
+                    ...snapshot,
+                    selection: normalizedFallback,
+                  }
+                  conv.session.contextSnapshot = snapshot
+                }
+                shouldAttachImage = false
+                addDegradedReason('visionFallback')
+                this.logger?.warn('requests', {
+                  requestId: record.requestId,
+                  baseRequestId: record.baseRequestId,
+                  code: 'E_PROVIDER_BAD_REQUEST',
+                  message: '视觉请求返回 400/415，已自动降级为 OCR 文字通道重试',
+                })
+
+                passResult = await runSingleProviderPass({
+                  passSnapshot: snapshot,
+                  attachImage: false,
+                  passDegradedReasons: degradedReasons,
+                  nativeWebSearch: false,
+                  passWebSources: webSources,
+                })
+              }
+            }
           }
+          break
+        } catch (candidateErr) {
+          const errMessage =
+            candidateErr instanceof GlossaeError
+              ? candidateErr.appError.message
+              : candidateErr instanceof Error
+                ? candidateErr.message
+                : '模型请求失败'
+          if (
+            abortController.signal.aborted ||
+            !this.isCurrentRequest(record.requestId) ||
+            record.rawStreamBuffer.length > 0 ||
+            !hasNextCandidate
+          ) {
+            if (!hasNextCandidate && failedAttempts.length > 0 && !abortController.signal.aborted) {
+              failedAttempts.push({ name: profile.name, model: profile.model, message: errMessage })
+              const finalCode =
+                candidateErr instanceof GlossaeError
+                  ? candidateErr.appError.code
+                  : 'E_PROVIDER_TIMEOUT'
+              const finalRetryable =
+                candidateErr instanceof GlossaeError ? candidateErr.appError.retryable : true
+              const summaryLines = failedAttempts.map(
+                (item, idx) => `${idx + 1}) ${item.name} (${item.model})：${item.message}`,
+              )
+              throw new GlossaeError(
+                finalCode,
+                `所有已配置模型均调用失败：\n${summaryLines.join('\n')}`,
+                { retryable: finalRetryable },
+              )
+            }
+            throw candidateErr
+          }
+          failedAttempts.push({ name: profile.name, model: profile.model, message: errMessage })
+          const nextCandidate = failoverChain[candidateIndex + 1]!
+          this.usageService?.recordFailure({ profileId: profile.id })
+          this.logger?.warn('requests', {
+            requestId: record.requestId,
+            baseRequestId: record.baseRequestId,
+            provider: profile.protocol,
+            model: profile.model,
+            code:
+              candidateErr instanceof GlossaeError
+                ? candidateErr.appError.code
+                : 'E_PROVIDER_NETWORK',
+            message: `模型 ${profile.name} (${profile.model}) 调用失败，自动切换至备选模型 ${nextCandidate.name} (${nextCandidate.model})`,
+          })
         }
       }
 
@@ -1458,6 +1542,7 @@ export class RequestPipelineService {
         firstChunkMs,
         firstCoreMeaningMs,
         firstJsonKey,
+        reasoningDurationMs,
       } = passResult
 
       // 若上游未上报 usage，使用本地字符估算兜底主请求的输入输出 Token
@@ -1555,13 +1640,15 @@ export class RequestPipelineService {
         estimated: estimatedUsage,
       })
 
+      const durationMs = Math.max(1, Date.now() - startedAt)
+
       this.logger?.info('requests', {
         requestId: record.requestId,
         baseRequestId: record.baseRequestId,
         provider: profile.protocol,
         model: profile.model,
         promptVersion: actionDef.promptVersion ?? undefined,
-        durationMs: Date.now() - startedAt,
+        durationMs,
         usage: { inputTokens: finalPromptTokens, outputTokens: finalCompletionTokens },
         message: `stream=${String(streamEnabled)} chunks=${textChunkCount} reasoning=${reasoningChunkCount} firstMs=${String(firstChunkMs)} coreMs=${String(firstCoreMeaningMs)} firstKey=${String(firstJsonKey)}`,
       })
@@ -1604,11 +1691,18 @@ export class RequestPipelineService {
           promptText: archivedPromptText,
           answer: archivedAnswer,
           ...(wantsWebSearch ? { enableWebSearch: true } : {}),
+          durationMs,
+          ...(reasoningDurationMs !== undefined ? { reasoningDurationMs } : {}),
           createdAt: new Date().toISOString(),
         },
       })
 
-      this.callbacks.sendAiDone({ requestId: record.requestId, answer: finalAnswer })
+      this.callbacks.sendAiDone({
+        requestId: record.requestId,
+        answer: finalAnswer,
+        durationMs,
+        ...(reasoningDurationMs !== undefined ? { reasoningDurationMs } : {}),
+      })
 
       // M4（AC-13 / AC-54 / AC-72）：仅首轮未中断模型动作自动创建 draftKind = 'auto' 草稿，追问不自动生成
       if (this.knowledgeService && record.requestKind === 'first' && !finalAnswer.interrupted) {
@@ -1728,6 +1822,7 @@ export class RequestPipelineService {
               temperature: Math.min(params.profile.temperature, 0.5),
               jsonMode: false,
               stream: false,
+              sessionId: params.record.baseRequestId,
             },
             params.signal,
             params.mapUsage,
@@ -1806,6 +1901,7 @@ export class RequestPipelineService {
           maxOutputTokens: profile.maxOutputTokens,
           temperature: 0,
           jsonMode: profile.jsonMode,
+          sessionId: record.baseRequestId,
         },
         signal,
         repairUsage,
@@ -1872,6 +1968,7 @@ export class RequestPipelineService {
           maxOutputTokens: profile.maxOutputTokens,
           temperature: 0,
           jsonMode: profile.jsonMode,
+          sessionId: record.baseRequestId,
         },
         signal,
         repairUsage,
@@ -2077,8 +2174,15 @@ export class RequestPipelineService {
     enableWebSearch?: boolean
     abortController: AbortController
   }): Promise<void> {
-    const profile = this.settingsService.getActiveProfile()
-    if (!profile || !this.conversationArchive) return
+    const failoverChain =
+      typeof this.settingsService.getFailoverProfiles === 'function'
+        ? this.settingsService.getFailoverProfiles()
+        : (() => {
+            const active = this.settingsService.getActiveProfile()
+            return active ? [active] : []
+          })()
+    if (failoverChain.length === 0 || !this.conversationArchive) return
+    let profile = failoverChain[0]!
 
     const settings = this.settingsService.getSettingsView()
     const streamEnabled = settings.streamOutput ?? true
@@ -2178,6 +2282,7 @@ export class RequestPipelineService {
         else addDegraded('webSearchFailed')
       }
 
+      let streamedAnyText = false
       const runPass = async (nativeFlag: boolean, sources: WebSourceRef[]) => {
         const prompt = buildActionPrompt({
           actionId: 'explain',
@@ -2191,6 +2296,8 @@ export class RequestPipelineService {
         })
 
         let rawBuffer = ''
+        let reasoningStartedAt: number | null = null
+        let reasoningEndedAt: number | null = null
         const usage = {
           promptTokens: 0,
           completionTokens: 0,
@@ -2208,11 +2315,16 @@ export class RequestPipelineService {
             jsonMode: profile.jsonMode,
             stream: streamEnabled,
             ...(nativeFlag ? { enableNativeWebSearch: true } : {}),
+            sessionId: conversationId,
           },
           abortController.signal,
         )) {
           if (abortController.signal.aborted) return null
           if (delta.type === 'text') {
+            streamedAnyText = true
+            if (reasoningStartedAt !== null && reasoningEndedAt === null) {
+              reasoningEndedAt = Date.now()
+            }
             rawBuffer += delta.text
             if (streamEnabled) {
               this.callbacks.sendWorkspaceAiDelta?.({
@@ -2223,6 +2335,9 @@ export class RequestPipelineService {
               })
             }
           } else if (delta.type === 'reasoning') {
+            const nowTs = Date.now()
+            if (reasoningStartedAt === null) reasoningStartedAt = nowTs
+            reasoningEndedAt = nowTs
             if (streamEnabled) {
               this.callbacks.sendWorkspaceAiDelta?.({
                 conversationId,
@@ -2241,30 +2356,94 @@ export class RequestPipelineService {
             )
           }
         }
-        return { rawBuffer, prompt, usage }
+        const reasoningDurationMs =
+          reasoningStartedAt !== null && reasoningEndedAt !== null
+            ? Math.max(1, reasoningEndedAt - reasoningStartedAt)
+            : undefined
+        return { rawBuffer, prompt, usage, reasoningDurationMs }
       }
 
-      let passResult: Awaited<ReturnType<typeof runPass>>
-      try {
-        passResult = await runPass(useNativeWebSearch, webSources)
-      } catch (err) {
-        const status = err instanceof GlossaeError ? Number(err.appError.details?.status) : 0
-        const isNativeReject =
-          useNativeWebSearch &&
-          err instanceof GlossaeError &&
-          err.appError.code === 'E_PROVIDER_BAD_REQUEST' &&
-          (status === 400 || status === 404 || status === 422)
-        if (!isNativeReject || abortController.signal.aborted) throw err
-        useNativeWebSearch = false
-        if (webSearchCfg.fallbackToBuiltin) {
-          const fallbackSources = await runBuiltinSearch()
-          if (abortController.signal.aborted) return
-          if (fallbackSources.length > 0) webSources = fallbackSources
-          else addDegraded('webSearchFailed')
-        } else {
-          addDegraded('webSearchFailed')
+      let passResult: Awaited<ReturnType<typeof runPass>> = null
+      const workspaceFailedAttempts: Array<{ name: string; model: string; message: string }> = []
+      for (let candidateIndex = 0; candidateIndex < failoverChain.length; candidateIndex += 1) {
+        profile = failoverChain[candidateIndex]!
+        const hasNextCandidate = candidateIndex + 1 < failoverChain.length
+        try {
+          try {
+            passResult = await runPass(useNativeWebSearch, webSources)
+          } catch (err) {
+            const status = err instanceof GlossaeError ? Number(err.appError.details?.status) : 0
+            const isNativeReject =
+              useNativeWebSearch &&
+              err instanceof GlossaeError &&
+              err.appError.code === 'E_PROVIDER_BAD_REQUEST' &&
+              (status === 400 || status === 404 || status === 422)
+            if (!isNativeReject || abortController.signal.aborted) throw err
+            useNativeWebSearch = false
+            if (webSearchCfg.fallbackToBuiltin) {
+              const fallbackSources = await runBuiltinSearch()
+              if (abortController.signal.aborted) return
+              if (fallbackSources.length > 0) webSources = fallbackSources
+              else addDegraded('webSearchFailed')
+            } else {
+              addDegraded('webSearchFailed')
+            }
+            passResult = await runPass(false, webSources)
+          }
+          break
+        } catch (candidateErr) {
+          const errMessage =
+            candidateErr instanceof GlossaeError
+              ? candidateErr.appError.message
+              : candidateErr instanceof Error
+                ? candidateErr.message
+                : '模型请求失败'
+          if (abortController.signal.aborted || streamedAnyText || !hasNextCandidate) {
+            if (
+              !hasNextCandidate &&
+              workspaceFailedAttempts.length > 0 &&
+              !abortController.signal.aborted
+            ) {
+              workspaceFailedAttempts.push({
+                name: profile.name,
+                model: profile.model,
+                message: errMessage,
+              })
+              const finalCode =
+                candidateErr instanceof GlossaeError
+                  ? candidateErr.appError.code
+                  : 'E_PROVIDER_TIMEOUT'
+              const finalRetryable =
+                candidateErr instanceof GlossaeError ? candidateErr.appError.retryable : true
+              const summaryLines = workspaceFailedAttempts.map(
+                (item, idx) => `${idx + 1}) ${item.name} (${item.model})：${item.message}`,
+              )
+              throw new GlossaeError(
+                finalCode,
+                `所有已配置模型均调用失败：\n${summaryLines.join('\n')}`,
+                { retryable: finalRetryable },
+              )
+            }
+            throw candidateErr
+          }
+          workspaceFailedAttempts.push({
+            name: profile.name,
+            model: profile.model,
+            message: errMessage,
+          })
+          const nextCandidate = failoverChain[candidateIndex + 1]!
+          this.usageService?.recordFailure({ profileId: profile.id })
+          this.logger?.warn('requests', {
+            requestId,
+            provider: profile.protocol,
+            model: profile.model,
+            code:
+              candidateErr instanceof GlossaeError
+                ? candidateErr.appError.code
+                : 'E_PROVIDER_NETWORK',
+            message: `工作台模型 ${profile.name} (${profile.model}) 调用失败，自动切换至备选模型 ${nextCandidate.name} (${nextCandidate.model})`,
+          })
         }
-        passResult = await runPass(false, webSources)
       }
 
       if (!passResult || abortController.signal.aborted) return
@@ -2302,6 +2481,7 @@ export class RequestPipelineService {
         estimated: estimatedUsage,
       })
 
+      const durationMs = Math.max(1, Date.now() - startedAt)
       const turn: ArchivedConversationTurn = {
         requestId,
         requestKind: isFirstTurn ? 'first' : 'followUp',
@@ -2309,6 +2489,10 @@ export class RequestPipelineService {
         promptText: instruction,
         answer,
         ...(wantsWebSearch ? { enableWebSearch: true } : {}),
+        durationMs,
+        ...(passResult.reasoningDurationMs !== undefined
+          ? { reasoningDurationMs: passResult.reasoningDurationMs }
+          : {}),
         createdAt: new Date().toISOString(),
       }
       const stillExists = Boolean(this.conversationArchive.getById(conversationId))

@@ -179,24 +179,50 @@ export class SettingsService {
 
   /**
    * 仅供主进程内部服务读取解密后的密钥明文，严禁透传至 IPC 或日志。
+   * 当系统钥匙串或运行环境（如开发版与打包版切换）导致密文无法解密时，
+   * 显式抛出 E_PROVIDER_AUTH 以便故障转移自动跳过当前模型或提示用户重新保存密钥。
    */
   getDecryptedApiKey(profileId: string): string | null {
     const profile = this.state.profiles.find((p) => p.id === profileId)
     if (!profile) return null
     const record = this.state.secrets[profile.apiKeyRef]
     if (!record) return null
-    return this.secretPort.decrypt(record.ciphertext)
+    try {
+      return this.secretPort.decrypt(record.ciphertext)
+    } catch (err) {
+      this.logger?.warn('settings', {
+        code: 'E_PROVIDER_AUTH',
+        message: `模型 ${profile.name} (${profile.id}) 密钥解密失败: ${err instanceof Error ? err.message : String(err)}`,
+      })
+      throw new GlossaeError(
+        'E_PROVIDER_AUTH',
+        `模型「${profile.name}」的 API 密钥无法解密（可能因切换开发版/打包版或系统钥匙串变化），请在「设置 → 模型」中重新填写并保存该模型密钥`,
+        {
+          retryable: false,
+          details: { profileId: profile.id, decryptFailed: true },
+        },
+      )
+    }
   }
 
   /**
    * 仅供主进程联网搜索适配器读取解密后的商业搜索 API Key（Tavily / Brave），严禁进入 IPC 或日志。
+   * 密文失效时降级返回 null 并记录告警，避免阻塞主 AI 问答流程。
    */
   getDecryptedWebSearchApiKey(): string | null {
     const ref = this.state.search.webSearch?.apiKeyRef
     if (!ref) return null
     const record = this.state.secrets[ref]
     if (!record) return null
-    return this.secretPort.decrypt(record.ciphertext)
+    try {
+      return this.secretPort.decrypt(record.ciphertext)
+    } catch (err) {
+      this.logger?.warn('settings', {
+        code: 'E_PROVIDER_AUTH',
+        message: `联网搜索 API 密钥解密失败，已降级为空密钥: ${err instanceof Error ? err.message : String(err)}`,
+      })
+      return null
+    }
   }
 
   /**
@@ -205,6 +231,18 @@ export class SettingsService {
   getActiveProfile(): ModelProfile | null {
     if (!this.state.activeProfileId) return null
     return this.state.profiles.find((p) => p.id === this.state.activeProfileId) ?? null
+  }
+
+  /**
+   * 返回按优先级排序的候选模型列表：首选 activeProfileId 排第 1，其余已配置模型按列表顺序依次作为故障转移备选。
+   */
+  getFailoverProfiles(): ModelProfile[] {
+    const activeId = this.state.activeProfileId
+    if (!activeId) return []
+    const primary = this.state.profiles.find((p) => p.id === activeId)
+    if (!primary) return []
+    const rest = this.state.profiles.filter((p) => p.id !== activeId)
+    return [primary, ...rest]
   }
 
   getProfileById(profileId: string): ModelProfile | null {

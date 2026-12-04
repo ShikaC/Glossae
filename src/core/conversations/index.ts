@@ -20,6 +20,10 @@ export interface ArchivedConversationTurn {
   answer?: AnswerPayload
   error?: AppError
   enableWebSearch?: boolean
+  /** 本轮模型请求总耗时（毫秒） */
+  durationMs?: number
+  /** 思考型模型推理阶段耗时（毫秒） */
+  reasoningDurationMs?: number
   createdAt: string
 }
 
@@ -34,6 +38,8 @@ export interface ArchivedConversationSummary {
   hasCaptureImage: boolean
   createdAt: string
   updatedAt: string
+  /** 存在时表示该会话已移入归档箱，仅在设置页中展示并支持恢复或永久删除 */
+  archivedAt?: string
 }
 
 export interface ArchivedConversationRecord extends ArchivedConversationSummary {

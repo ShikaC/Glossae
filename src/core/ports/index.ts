@@ -63,6 +63,8 @@ export interface ProviderRequest {
   stream?: boolean
   /** M3 混合联网：仅当用户选择 native 模式时向支持原生联网的模型端点透传搜索工具声明 */
   enableNativeWebSearch?: boolean
+  /** 稳定会话标识（baseRequestId / conversationId），供支持会话亲和路由的网关（如 OpenCode）使用 */
+  sessionId?: string
 }
 
 export interface ProviderTestResult {
@@ -80,7 +82,7 @@ export type ProviderDelta =
 
 export interface ProviderPort {
   stream(request: ProviderRequest, signal: AbortSignal): AsyncIterable<ProviderDelta>
-  listModels(profile: ModelProfile): Promise<string[]>
+  listModels(profile: ModelProfile, apiKeyOverride?: string): Promise<string[]>
   test(profile: ModelProfile): Promise<ProviderTestResult>
 }
 

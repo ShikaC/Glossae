@@ -51,6 +51,8 @@ export {
   validateDraftReview,
 } from '../core/review/index'
 export {
+  aggregateModelUsage,
+  buildOrderedModelFailoverChain,
   createEmptyModelUsageStats,
   decideTextRoute,
   extractUrlFromSelection,

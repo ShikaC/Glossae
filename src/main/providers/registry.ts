@@ -28,8 +28,8 @@ export class CompositeProviderAdapter implements ProviderPort {
     return this.select(request.profile).stream(request, signal)
   }
 
-  listModels(profile: ModelProfile): Promise<string[]> {
-    return this.select(profile).listModels(profile)
+  listModels(profile: ModelProfile, apiKeyOverride?: string): Promise<string[]> {
+    return this.select(profile).listModels(profile, apiKeyOverride)
   }
 
   test(profile: ModelProfile): Promise<ProviderTestResult> {

@@ -98,6 +98,12 @@ export class ModelUsageService {
     return { ...empty }
   }
 
+  resetAll(): ModelUsageStats {
+    this.byProfile = {}
+    this.saveToDisk()
+    return createEmptyModelUsageStats('__global__')
+  }
+
   pruneUnknownProfiles(validProfileIds: ReadonlySet<string>): void {
     let changed = false
     for (const id of Object.keys(this.byProfile)) {

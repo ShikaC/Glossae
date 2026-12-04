@@ -7,10 +7,12 @@ export {
   type DocumentSegment,
 } from './segmentation'
 export {
+  aggregateModelUsage,
   applyUsageFailure,
   applyUsageSuccess,
   createEmptyModelUsageStats,
   formatTokenCount,
+  type GlobalModelUsageSummary,
   type ModelUsageStats,
   type UsageFailureInput,
   type UsageSuccessInput,
@@ -164,4 +166,20 @@ export function decideTextRoute(
     availableWindow,
     segmentTargetTokens,
   }
+}
+
+/**
+ * 构建多模型顺序故障转移候选链：
+ * - 首选 activeProfileId 排在第 1 位
+ * - 其余已配置模型按列表原有顺序依次排在后面作为备选
+ */
+export function buildOrderedModelFailoverChain<T extends { id: string }>(
+  profiles: readonly T[],
+  activeProfileId: string | null,
+): T[] {
+  if (profiles.length === 0) return []
+  if (!activeProfileId) return [...profiles]
+  const primary = profiles.find((p) => p.id === activeProfileId)
+  if (!primary) return [...profiles]
+  return [primary, ...profiles.filter((p) => p.id !== activeProfileId)]
 }

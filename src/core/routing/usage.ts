@@ -82,6 +82,66 @@ export function applyUsageFailure(
   }
 }
 
+export interface GlobalModelUsageSummary extends ModelUsageStats {
+  activeModelCount: number
+  lastUsedProfileId: string | null
+}
+
+/**
+ * 汇总所有模型的全局累计使用量，按最新时间戳记录最近一次调用所属模型档案。
+ */
+export function aggregateModelUsage(
+  byProfile: Readonly<Record<string, ModelUsageStats>>,
+): GlobalModelUsageSummary {
+  let totalRequests = 0
+  let successRequests = 0
+  let failedRequests = 0
+  let promptTokens = 0
+  let completionTokens = 0
+  let totalTokens = 0
+  let hasEstimatedTokens = false
+  let lastUsedAt: string | null = null
+  let lastUsedMs = -1
+  let lastUsedProfileId: string | null = null
+  let activeModelCount = 0
+
+  for (const [id, stats] of Object.entries(byProfile)) {
+    if (!stats) continue
+    if (stats.totalRequests > 0) {
+      activeModelCount += 1
+    }
+    totalRequests += stats.totalRequests
+    successRequests += stats.successRequests
+    failedRequests += stats.failedRequests
+    promptTokens += stats.promptTokens
+    completionTokens += stats.completionTokens
+    totalTokens += stats.totalTokens
+    hasEstimatedTokens = hasEstimatedTokens || Boolean(stats.hasEstimatedTokens)
+    if (stats.lastUsedAt) {
+      const ts = Date.parse(stats.lastUsedAt)
+      if (Number.isFinite(ts) && ts > lastUsedMs) {
+        lastUsedMs = ts
+        lastUsedAt = stats.lastUsedAt
+        lastUsedProfileId = stats.profileId || id
+      }
+    }
+  }
+
+  return {
+    profileId: '__global__',
+    totalRequests,
+    successRequests,
+    failedRequests,
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    hasEstimatedTokens,
+    lastUsedAt,
+    activeModelCount,
+    lastUsedProfileId,
+  }
+}
+
 export function formatTokenCount(tokens: number): string {
   const safe = Math.max(0, Math.round(tokens))
   if (safe >= 1_000_000) {

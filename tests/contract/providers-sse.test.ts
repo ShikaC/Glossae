@@ -2,6 +2,7 @@ import http from 'node:http'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ModelProfile } from '@core/routing/index'
 import { AnthropicMessagesProvider } from '@main/providers/anthropic'
+import { buildClientRoutingHeaders } from '@main/providers/http'
 import { OpenAiCompatibleProvider } from '@main/providers/openai'
 
 /**
@@ -332,5 +333,18 @@ describe('Anthropic Messages 协议契约测试', () => {
       { type: 'text', text: '{"coreMeaning":"非流式结果"}' },
       { type: 'done' },
     ])
+  })
+
+  it('仅向 opencode.ai 域名附带稳定会话头 x-opencode-session，并始终发送 Glossae 客户端标识', () => {
+    const ocHeaders = buildClientRoutingHeaders('https://opencode.ai/zen/v1', 'conv-123')
+    expect(ocHeaders['User-Agent']).toMatch(/^Glossae\//)
+    expect(ocHeaders['x-opencode-session']).toBe('conv-123')
+
+    const subOcHeaders = buildClientRoutingHeaders('https://api.opencode.ai/v1', 'conv-456')
+    expect(subOcHeaders['x-opencode-session']).toBe('conv-456')
+
+    const otherHeaders = buildClientRoutingHeaders('https://api.openai.com/v1', 'conv-789')
+    expect(otherHeaders['User-Agent']).toMatch(/^Glossae\//)
+    expect(otherHeaders['x-opencode-session']).toBeUndefined()
   })
 })
