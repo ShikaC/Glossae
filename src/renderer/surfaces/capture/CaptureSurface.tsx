@@ -664,17 +664,21 @@ export function CaptureSurface() {
             </button>
             <button
               type="button"
-              className={`${styles.barBtn} ${webSearchOn ? styles.barBtnActive : ''}`}
+              className={`${styles.barBtn} ${webSearchOn ? styles.barBtnWebActive : styles.barBtnWebOff}`}
               aria-pressed={webSearchOn}
               disabled={busyAction !== null}
               title={
                 isZh
-                  ? '开启后将在回答前联网查证截图中出现的网站、术语或专有名词'
-                  : 'Search the web for sites or terms in this screenshot'
+                  ? webSearchOn
+                    ? '联网搜索已开启（点击关闭）'
+                    : '联网搜索已关闭（开启后将在回答前联网查证截图中出现的网站、术语或专有名词）'
+                  : webSearchOn
+                    ? 'Web search enabled (click to disable)'
+                    : 'Web search disabled (click to enable)'
               }
               onClick={() => setWebSearchOn((prev) => !prev)}
             >
-              {isZh ? (webSearchOn ? '联网：开' : '联网') : webSearchOn ? 'Web: On' : 'Web'}
+              {isZh ? '联网' : 'Web'}
             </button>
             <span className={styles.divider} />
             <button

@@ -36,8 +36,20 @@ interface ConversationTurnItem {
   hadStreamDeltas: boolean
   revealedChars: number
   answer: AnswerPayload | null
+  durationMs?: number
+  reasoningDurationMs?: number
   error: AppError | null
   streaming: boolean
+}
+
+function formatDurationMs(ms: number): string {
+  if (ms < 60_000) {
+    return `${Math.max(0.1, ms / 1000).toFixed(1)}s`
+  }
+  const totalSec = Math.round(ms / 1000)
+  const mins = Math.floor(totalSec / 60)
+  const secs = totalSec % 60
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`
 }
 
 function sliceProgressiveAnswer(params: {
@@ -170,10 +182,16 @@ export function ResultSurface() {
   const submittingFollowUpRef = useRef(false)
   const threadEndRef = useRef<HTMLDivElement | null>(null)
   const configRef = useRef<RuntimeConfigView | null>(null)
+  const pinnedRef = useRef(false)
+  const savedAutoCloseTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
     configRef.current = config
   }, [config])
+
+  useEffect(() => {
+    pinnedRef.current = pinned
+  }, [pinned])
 
   const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
   const isZh = locale === 'zh-CN'
@@ -201,6 +219,10 @@ export function ResultSurface() {
     })
 
     const unsubOpen = window.glossae.on('result:open', (payload) => {
+      if (savedAutoCloseTimerRef.current !== null) {
+        window.clearTimeout(savedAutoCloseTimerRef.current)
+        savedAutoCloseTimerRef.current = null
+      }
       currentRequestIdRef.current = payload.requestId
       submittingFollowUpRef.current = false
       setSubmittingFollowUp(false)
@@ -352,6 +374,10 @@ export function ResultSurface() {
             ? {
                 ...item,
                 answer: payload.answer,
+                ...(payload.durationMs !== undefined ? { durationMs: payload.durationMs } : {}),
+                ...(payload.reasoningDurationMs !== undefined
+                  ? { reasoningDurationMs: payload.reasoningDurationMs }
+                  : {}),
                 streaming: false,
                 error: null,
                 // 若在首帧 rAF 前已极速完成（revealedChars === 0）或非流式/中断，直接完整展示，绝不卡在空态
@@ -403,11 +429,31 @@ export function ResultSurface() {
     const unsubSinkStatus = window.glossae.on('knowledge:sinkStatus', (report) => {
       if (activeDraftIdRef.current && report.draftId === activeDraftIdRef.current) {
         setSinkReport(report)
+        const allOk = report.results.length > 0 && report.results.every((r) => r.status === 'ok')
+        // 术语成功写入全部目标且结果面板未置顶时，自动收起当前悬浮详情页，回归阅读流
+        if (allOk && !pinnedRef.current && currentRequestIdRef.current) {
+          const targetReqId = currentRequestIdRef.current
+          if (savedAutoCloseTimerRef.current !== null) {
+            window.clearTimeout(savedAutoCloseTimerRef.current)
+          }
+          savedAutoCloseTimerRef.current = window.setTimeout(() => {
+            savedAutoCloseTimerRef.current = null
+            if (!pinnedRef.current && currentRequestIdRef.current === targetReqId) {
+              void window.glossae
+                .invoke('result:close', { requestId: targetReqId })
+                .catch(() => undefined)
+            }
+          }, 320)
+        }
       }
     })
 
     return () => {
       active = false
+      if (savedAutoCloseTimerRef.current !== null) {
+        window.clearTimeout(savedAutoCloseTimerRef.current)
+        savedAutoCloseTimerRef.current = null
+      }
       delete document.documentElement.dataset.transparent
       unsubConfig()
       unsubOpen()
@@ -584,8 +630,8 @@ export function ResultSurface() {
     if (canFollowUp && baseRequestId) {
       const displayLabel = isZh ? '联网查证' : 'Verify on Web'
       const instruction = isZh
-        ? '请联网搜索并核验上述内容，补充准确背景与参考来源。'
-        : 'Please search the web to verify and expand on the above with reference sources.'
+        ? '请联网搜索并核验上述内容，严格结合上一轮提问所属的领域与场景，只聚焦最吻合的含义并补充准确背景与参考来源，过滤无关同名义项。'
+        : 'Please search the web to verify the above within the exact domain of the previous context, focusing only on the matching meaning and filtering out unrelated homonyms.'
       submittingFollowUpRef.current = true
       setSubmittingFollowUp(true)
       pendingFollowUpTextRef.current = displayLabel
@@ -1050,9 +1096,13 @@ export function ResultSurface() {
                             ? isZh
                               ? `模型思考中…（已输出 ${turn.reasoningBuffer.length} 字）`
                               : `Thinking… (${turn.reasoningBuffer.length} chars)`
-                            : isZh
-                              ? '模型推理过程'
-                              : 'Model Reasoning'}
+                            : turn.reasoningDurationMs !== undefined
+                              ? isZh
+                                ? `模型推理过程（思考 ${formatDurationMs(turn.reasoningDurationMs)}）`
+                                : `Model Reasoning (${formatDurationMs(turn.reasoningDurationMs)})`
+                              : isZh
+                                ? '模型推理过程'
+                                : 'Model Reasoning'}
                         </summary>
                         <div className={styles.reasoningContent}>{turn.reasoningBuffer}</div>
                       </details>
@@ -1066,12 +1116,28 @@ export function ResultSurface() {
 
                     {!turn.error && (
                       <div>
-                        <div className={styles.sectionLabel}>
-                          {turn.requestKind === 'followUp'
-                            ? isZh
-                              ? '回复'
-                              : 'Answer'
-                            : labels.primary}
+                        <div className={styles.sectionLabelRow}>
+                          <div className={styles.sectionLabel}>
+                            {turn.requestKind === 'followUp'
+                              ? isZh
+                                ? '回复'
+                                : 'Answer'
+                              : labels.primary}
+                          </div>
+                          {!turn.streaming && turn.durationMs !== undefined && (
+                            <span
+                              className={styles.durationTag}
+                              title={isZh ? '本次模型推理耗时' : 'Model inference duration'}
+                            >
+                              {turn.reasoningDurationMs !== undefined
+                                ? isZh
+                                  ? `思考 ${formatDurationMs(turn.reasoningDurationMs)} · 耗时 ${formatDurationMs(turn.durationMs)}`
+                                  : `Think ${formatDurationMs(turn.reasoningDurationMs)} · ${formatDurationMs(turn.durationMs)}`
+                                : isZh
+                                  ? `耗时 ${formatDurationMs(turn.durationMs)}`
+                                  : formatDurationMs(turn.durationMs)}
+                            </span>
+                          )}
                         </div>
                         <div className={styles.coreText}>
                           {hasStartedText ? (
@@ -1216,7 +1282,7 @@ export function ResultSurface() {
                           </span>
                         )}
                         {turn.answer.alternatives.length > 0 && (
-                          <span className={styles.badge}>
+                          <span className={`${styles.badge} ${styles.badgeWrap}`}>
                             {isZh ? '备选' : 'Alt'}: {turn.answer.alternatives.join(' / ')}
                           </span>
                         )}
@@ -1302,23 +1368,21 @@ export function ResultSurface() {
         <div className={styles.followUpBar}>
           <button
             type="button"
-            className={`${styles.btn} ${followUpWebSearch ? styles.btnWebActive : ''}`}
+            className={`${styles.btn} ${followUpWebSearch ? styles.btnWebActive : styles.btnWebOff}`}
             aria-pressed={followUpWebSearch}
             disabled={!canFollowUp}
             title={
               isZh
-                ? '开启后追问将先联网查证相关来源'
-                : 'Enable web search for this follow-up question'
+                ? followUpWebSearch
+                  ? '联网搜索已开启（点击关闭）'
+                  : '联网搜索已关闭（点击开启，追问前将先联网查证）'
+                : followUpWebSearch
+                  ? 'Web search enabled (click to disable)'
+                  : 'Web search disabled (click to enable)'
             }
             onClick={() => setFollowUpWebSearch((prev) => !prev)}
           >
-            {isZh
-              ? followUpWebSearch
-                ? '联网：开'
-                : '联网'
-              : followUpWebSearch
-                ? 'Web: On'
-                : 'Web'}
+            {isZh ? '联网' : 'Web'}
           </button>
           <AutoGrowTextarea
             className={styles.followUpInput}
@@ -1442,7 +1506,13 @@ export function ResultSurface() {
                   {activeAnswer &&
                     !activeAnswer.interrupted &&
                     activeDraft &&
-                    activeTurn.requestKind === 'first' && (
+                    activeTurn.requestKind === 'first' &&
+                    !(
+                      sinkReport &&
+                      sinkReport.draftId === activeDraft.id &&
+                      sinkReport.results.length > 0 &&
+                      sinkReport.results.every((r) => r.status === 'ok')
+                    ) && (
                       <button
                         type="button"
                         className={`${styles.btn} ${styles.btnPrimary}`}
