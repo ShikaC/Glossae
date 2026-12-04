@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { formatReadableAnswerText, parseSiteTags } from '@contracts/facade'
 import type {
   AppError,
@@ -22,6 +22,8 @@ import styles from './KnowledgeBrowser.module.css'
 
 export type KnowledgeBrowserTab = 'entries' | 'drafts' | 'history'
 
+type EntrySortMode = 'updated_desc' | 'occurrences_desc' | 'term_asc'
+
 export interface KnowledgeBrowserProps {
   initialTab?: KnowledgeBrowserTab
   initialQuery?: string
@@ -29,6 +31,37 @@ export interface KnowledgeBrowserProps {
   isZh: boolean
   onOpenKnowledgeSettings?: () => void
   onStartChat?: () => void
+}
+
+function buildHighlightRegex(rawQuery: string): RegExp | null {
+  const trimmed = rawQuery.trim()
+  if (!trimmed) return null
+  const tokens = trimmed
+    .split(/\s+/)
+    .map((token) => token.replace(/^[#@]+/, '').trim())
+    .filter(Boolean)
+  const unique = Array.from(new Set(tokens)).sort((a, b) => b.length - a.length)
+  if (unique.length === 0) return null
+  const escaped = unique.map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  return new RegExp(`(${escaped.join('|')})`, 'gi')
+}
+
+/**
+ * 将文本中命中当前检索词的片段包裹为 <mark> 高亮节点，保留原始大小写且避免 HTML 拼接。
+ */
+function renderHighlightedText(text: string, regex: RegExp | null): ReactNode {
+  if (!regex || !text) return text
+  const parts = text.split(regex)
+  if (parts.length <= 1) return text
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? (
+      <mark key={idx} className={styles.searchHighlight}>
+        {part}
+      </mark>
+    ) : (
+      part
+    ),
+  )
 }
 
 function statusBadgeText(status: DraftEntryView['status'], isZh: boolean): string {
@@ -59,9 +92,17 @@ export function KnowledgeBrowser({
   const [tab, setTab] = useState<KnowledgeBrowserTab>(initialTab)
   const [query, setQuery] = useState(initialQuery)
   const [domainFilter, setDomainFilter] = useState(initialDomain)
+  const [sortBy, setSortBy] = useState<EntrySortMode>('updated_desc')
   const [entries, setEntries] = useState<GlossaryEntry[]>([])
   const [allKnownDomains, setAllKnownDomains] = useState<string[]>([])
   const [allKnownSites, setAllKnownSites] = useState<string[]>([])
+  const [tagUsageCounts, setTagUsageCounts] = useState<Record<string, number>>({})
+  const [moreTagsOpen, setMoreTagsOpen] = useState(false)
+  const [moreTagsQuery, setMoreTagsQuery] = useState('')
+  const [morePopoverAlign, setMorePopoverAlign] = useState<'left' | 'right'>('right')
+  const [visibleTagTokens, setVisibleTagTokens] = useState<string[] | null>(null)
+  const tagBarRef = useRef<HTMLDivElement | null>(null)
+  const moreTagsRef = useRef<HTMLDivElement | null>(null)
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null)
   const [activeDrafts, setActiveDrafts] = useState<DraftEntryView[]>([])
   const [historyDrafts, setHistoryDrafts] = useState<DraftEntryView[]>([])
@@ -95,16 +136,22 @@ export function KnowledgeBrowser({
   const syncTagPools = useCallback((list: readonly GlossaryEntry[]) => {
     const domainTags = new Set<string>()
     const siteTags = new Set<string>()
+    const counts: Record<string, number> = {}
     for (const item of list) {
       for (const tag of parseDomainTags(item.domain)) {
         domainTags.add(tag)
+        const token = `domain:${tag}`
+        counts[token] = (counts[token] ?? 0) + 1
       }
       for (const tag of parseSiteTags(item.site)) {
         siteTags.add(tag)
+        const token = `site:${tag}`
+        counts[token] = (counts[token] ?? 0) + 1
       }
     }
     setAllKnownDomains(Array.from(domainTags).sort())
     setAllKnownSites(Array.from(siteTags).sort())
+    setTagUsageCounts(counts)
   }, [])
 
   const loadTagPools = useCallback(async () => {
@@ -269,10 +316,227 @@ export function KnowledgeBrowser({
     return Array.from(set).sort()
   }, [allKnownSites, entries])
 
-  const selectedEntry = useMemo(
-    () => entries.find((item) => item.id === selectedEntryId) ?? null,
-    [entries, selectedEntryId],
+  useEffect(() => {
+    if (!moreTagsOpen) return
+    const handleMouseDown = (e: MouseEvent) => {
+      if (moreTagsRef.current && !moreTagsRef.current.contains(e.target as Node)) {
+        setMoreTagsOpen(false)
+      }
+    }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMoreTagsOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handleMouseDown)
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown)
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [moreTagsOpen])
+
+  const rankedTags = useMemo(() => {
+    const list: Array<{ token: string; label: string; count: number }> = []
+    for (const tag of availableDomains) {
+      const token = `domain:${tag}`
+      list.push({ token, label: `#${tag}`, count: tagUsageCounts[token] ?? 0 })
+    }
+    for (const tag of availableSites) {
+      const token = `site:${tag}`
+      list.push({ token, label: `@${tag}`, count: tagUsageCounts[token] ?? 0 })
+    }
+    list.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, isZh ? 'zh-CN' : 'en'))
+    return list
+  }, [availableDomains, availableSites, isZh, tagUsageCounts])
+
+  const recomputeSingleRowTags = useCallback(() => {
+    const bar = tagBarRef.current
+    if (!bar || rankedTags.length === 0) return
+
+    const barStyle = window.getComputedStyle(bar)
+    const padLeft = parseFloat(barStyle.paddingLeft) || 0
+    const padRight = parseFloat(barStyle.paddingRight) || 0
+    const gap = parseFloat(barStyle.columnGap || barStyle.gap) || 6
+    const availableWidth = Math.floor(bar.clientWidth - padLeft - padRight)
+    if (availableWidth <= 0) return
+
+    // 使用瞬时离屏探针在同一渲染帧内精确测量实际像素宽度并立即销毁，避免在 DOM 留下重复隐藏文本节点
+    const probe = document.createElement('div')
+    probe.className = styles.tagMeasureGhost ?? ''
+    probe.setAttribute('aria-hidden', 'true')
+
+    const makeChip = (label: string, count?: number, active?: boolean): HTMLSpanElement => {
+      const chip = document.createElement('span')
+      chip.className =
+        `${styles.tagChip ?? ''} ${active ? (styles.tagChipActive ?? '') : ''}`.trim()
+      const textSpan = document.createElement('span')
+      textSpan.textContent = label
+      chip.appendChild(textSpan)
+      if (count && count > 0) {
+        const countSpan = document.createElement('span')
+        countSpan.className = styles.tagChipCount ?? ''
+        countSpan.textContent = String(count)
+        chip.appendChild(countSpan)
+      }
+      return chip
+    }
+
+    const allChip = makeChip(isZh ? '全部' : 'All', undefined, domainFilter === '')
+    probe.appendChild(allChip)
+    const tagChips = rankedTags.map((tag) => {
+      const chip = makeChip(tag.label, tag.count, domainFilter === tag.token)
+      probe.appendChild(chip)
+      return chip
+    })
+    const moreChip = makeChip(
+      isZh ? `+ 更多 (${rankedTags.length})` : `+ More (${rankedTags.length})`,
+    )
+    probe.appendChild(moreChip)
+
+    bar.appendChild(probe)
+    let allW: number
+    let moreW: number
+    let widths: number[]
+    try {
+      allW = Math.ceil(allChip.getBoundingClientRect().width)
+      // 预留 2px 容差防止亚像素舍入导致“+ 更多”被挤出单行
+      moreW = Math.ceil(moreChip.getBoundingClientRect().width) + 2
+      widths = tagChips.map((el) => Math.ceil(el.getBoundingClientRect().width))
+    } finally {
+      probe.remove()
+    }
+
+    // 优先判断整行是否能直接放下全部标签（无需显示“+ 更多”）
+    let totalAll = allW
+    for (const w of widths) {
+      totalAll += gap + w
+    }
+    let nextTokens: string[]
+    if (totalAll <= availableWidth) {
+      nextTokens = rankedTags.map((tag) => tag.token)
+      setMoreTagsOpen(false)
+    } else {
+      // 存在溢出时为行尾的“+ 更多 (N)”按钮预留固定位置，逐个填充可完整展示的标签
+      let used = allW + gap + moreW
+      const chosenIndices: number[] = []
+      for (let i = 0; i < widths.length; i++) {
+        const w = widths[i] ?? 0
+        if (used + gap + w <= availableWidth) {
+          used += gap + w
+          chosenIndices.push(i)
+        } else {
+          break
+        }
+      }
+      // 若当前选中的标签位于折叠池中，则在严格不超单行宽度的前提下置换到行内显示
+      if (domainFilter) {
+        const activeIdx = rankedTags.findIndex((tag) => tag.token === domainFilter)
+        if (activeIdx >= 0 && !chosenIndices.includes(activeIdx)) {
+          const activeW = widths[activeIdx] ?? 0
+          while (chosenIndices.length > 0 && used + gap + activeW > availableWidth) {
+            const removed = chosenIndices.pop()!
+            used -= gap + (widths[removed] ?? 0)
+          }
+          if (used + gap + activeW <= availableWidth) {
+            chosenIndices.push(activeIdx)
+          }
+        }
+      }
+      nextTokens = chosenIndices.map((idx) => rankedTags[idx]!.token)
+    }
+
+    setVisibleTagTokens((prev) => {
+      if (
+        prev &&
+        prev.length === nextTokens.length &&
+        prev.every((token, index) => token === nextTokens[index])
+      ) {
+        return prev
+      }
+      return nextTokens
+    })
+  }, [domainFilter, isZh, rankedTags])
+
+  useEffect(() => {
+    if (tab !== 'entries' || rankedTags.length === 0) return
+    const bar = tagBarRef.current
+    if (!bar) return
+
+    let rafId = window.requestAnimationFrame(() => {
+      recomputeSingleRowTags()
+    })
+
+    const schedule = () => {
+      window.cancelAnimationFrame(rafId)
+      rafId = window.requestAnimationFrame(() => {
+        recomputeSingleRowTags()
+      })
+    }
+
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null
+    observer?.observe(bar)
+    window.addEventListener('resize', schedule)
+
+    return () => {
+      window.cancelAnimationFrame(rafId)
+      observer?.disconnect()
+      window.removeEventListener('resize', schedule)
+    }
+  }, [tab, rankedTags, recomputeSingleRowTags])
+
+  const { inlineTags, overflowTags } = useMemo(() => {
+    if (rankedTags.length === 0) {
+      return { inlineTags: [] as typeof rankedTags, overflowTags: [] as typeof rankedTags }
+    }
+    if (!visibleTagTokens) {
+      return { inlineTags: rankedTags, overflowTags: [] as typeof rankedTags }
+    }
+    const visibleSet = new Set(visibleTagTokens)
+    const byToken = new Map(rankedTags.map((tag) => [tag.token, tag]))
+    const visible: typeof rankedTags = []
+    for (const token of visibleTagTokens) {
+      const tag = byToken.get(token)
+      if (tag) visible.push(tag)
+    }
+    const rest = rankedTags.filter((tag) => !visibleSet.has(tag.token))
+    return { inlineTags: visible, overflowTags: rest }
+  }, [rankedTags, visibleTagTokens])
+
+  const filteredOverflowTags = useMemo(() => {
+    const q = moreTagsQuery.trim().toLowerCase()
+    if (!q) return overflowTags
+    return overflowTags.filter((item) => item.label.toLowerCase().includes(q))
+  }, [moreTagsQuery, overflowTags])
+
+  const hasActiveOverflowTag = useMemo(
+    () => Boolean(domainFilter && overflowTags.some((tag) => tag.token === domainFilter)),
+    [domainFilter, overflowTags],
   )
+
+  const displayedEntries = useMemo(() => {
+    const copy = [...entries]
+    copy.sort((a, b) => {
+      if (sortBy === 'occurrences_desc') {
+        return (
+          b.occurrences.length - a.occurrences.length ||
+          Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+        )
+      }
+      if (sortBy === 'term_asc') {
+        return a.term.localeCompare(b.term, isZh ? 'zh-CN' : 'en')
+      }
+      return Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+    })
+    return copy
+  }, [entries, isZh, sortBy])
+
+  const selectedEntry = useMemo(
+    () => displayedEntries.find((item) => item.id === selectedEntryId) ?? null,
+    [displayedEntries, selectedEntryId],
+  )
+
+  const highlightRegex = useMemo(() => buildHighlightRegex(query), [query])
 
   function openManualModal(): void {
     manualDraftIdRef.current = null
@@ -615,30 +879,30 @@ export function KnowledgeBrowser({
               />
               <DropdownSelect
                 compact
-                ariaLabel={isZh ? '按领域筛选' : 'Filter by domain'}
-                value={domainFilter}
+                ariaLabel={isZh ? '排序方式' : 'Sort entries'}
+                value={sortBy}
                 options={[
-                  { value: '', label: isZh ? '全部标签' : 'All tags' },
-                  ...availableDomains.map((dom) => ({ value: `domain:${dom}`, label: `#${dom}` })),
-                  ...availableSites.map((siteTag) => ({
-                    value: `site:${siteTag}`,
-                    label: `@${siteTag}`,
-                  })),
+                  { value: 'updated_desc', label: isZh ? '最近更新' : 'Recently updated' },
+                  { value: 'occurrences_desc', label: isZh ? '出现次数最多' : 'Most frequent' },
+                  { value: 'term_asc', label: isZh ? '按术语名称 (A–Z)' : 'Term name (A–Z)' },
                 ]}
-                onChange={(val) => setDomainFilter(val)}
+                onChange={(val) => setSortBy(val as EntrySortMode)}
               />
             </div>
             <div className={styles.toolbarGroup}>
               <span className={styles.badge}>
-                {isZh ? `共 ${entries.length} 条结果` : `${entries.length} results`}
+                {isZh
+                  ? `共 ${displayedEntries.length} 条结果`
+                  : `${displayedEntries.length} results`}
               </span>
             </div>
           </div>
 
-          {(availableDomains.length > 0 || availableSites.length > 0) && (
+          {rankedTags.length > 0 && (
             <div
+              ref={tagBarRef}
               className={styles.tagFilterBar}
-              aria-label={isZh ? '领域与站点标签快速筛选' : 'Domain and site tag filters'}
+              aria-label={isZh ? '领域与站点标签筛选' : 'Domain and site tag filters'}
             >
               <button
                 type="button"
@@ -647,36 +911,79 @@ export function KnowledgeBrowser({
               >
                 {isZh ? '全部' : 'All'}
               </button>
-              {availableDomains.map((tag) => {
-                const token = `domain:${tag}`
-                return (
+              {inlineTags.map((tag) => (
+                <button
+                  key={tag.token}
+                  type="button"
+                  className={`${styles.tagChip} ${domainFilter === tag.token ? styles.tagChipActive : ''}`}
+                  onClick={() => setDomainFilter((prev) => (prev === tag.token ? '' : tag.token))}
+                >
+                  <span>{tag.label}</span>
+                  {tag.count > 0 && <span className={styles.tagChipCount}>{tag.count}</span>}
+                </button>
+              ))}
+              {overflowTags.length > 0 && (
+                <div className={styles.moreTagsWrap} ref={moreTagsRef}>
                   <button
-                    key={`dom-${tag}`}
                     type="button"
-                    className={`${styles.tagChip} ${domainFilter === token ? styles.tagChipActive : ''}`}
-                    onClick={() => setDomainFilter((prev) => (prev === token ? '' : token))}
+                    className={`${styles.tagChip} ${moreTagsOpen || hasActiveOverflowTag ? styles.tagChipActive : ''}`}
+                    aria-expanded={moreTagsOpen}
+                    onClick={() => {
+                      if (!moreTagsOpen && moreTagsRef.current) {
+                        const rect = moreTagsRef.current.getBoundingClientRect()
+                        setMorePopoverAlign(rect.right >= 276 ? 'right' : 'left')
+                      }
+                      setMoreTagsOpen((prev) => !prev)
+                      setMoreTagsQuery('')
+                    }}
                   >
-                    #{tag}
+                    {isZh ? `+ 更多 (${overflowTags.length})` : `+ More (${overflowTags.length})`}
                   </button>
-                )
-              })}
-              {availableSites.map((tag) => {
-                const token = `site:${tag}`
-                return (
-                  <button
-                    key={`site-${tag}`}
-                    type="button"
-                    className={`${styles.tagChip} ${domainFilter === token ? styles.tagChipActive : ''}`}
-                    onClick={() => setDomainFilter((prev) => (prev === token ? '' : token))}
-                  >
-                    @{tag}
-                  </button>
-                )
-              })}
+                  {moreTagsOpen && (
+                    <div
+                      className={`${styles.moreTagsPopover} ${morePopoverAlign === 'right' ? styles.moreTagsPopoverRight : ''}`}
+                      role="dialog"
+                      aria-label={isZh ? '更多标签' : 'More tags'}
+                    >
+                      <input
+                        type="search"
+                        className={styles.moreTagsSearch}
+                        placeholder={isZh ? '筛选标签…' : 'Filter tags…'}
+                        value={moreTagsQuery}
+                        onChange={(e) => setMoreTagsQuery(e.target.value)}
+                      />
+                      <div className={styles.moreTagsList}>
+                        {filteredOverflowTags.length === 0 ? (
+                          <span className={styles.moreTagsEmpty}>
+                            {isZh ? '无匹配标签' : 'No matching tags'}
+                          </span>
+                        ) : (
+                          filteredOverflowTags.map((tag) => (
+                            <button
+                              key={tag.token}
+                              type="button"
+                              className={`${styles.tagChip} ${domainFilter === tag.token ? styles.tagChipActive : ''}`}
+                              onClick={() => {
+                                setDomainFilter((prev) => (prev === tag.token ? '' : tag.token))
+                                setMoreTagsOpen(false)
+                              }}
+                            >
+                              <span>{tag.label}</span>
+                              {tag.count > 0 && (
+                                <span className={styles.tagChipCount}>{tag.count}</span>
+                              )}
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
-          {entries.length === 0 ? (
+          {displayedEntries.length === 0 ? (
             <div className={styles.emptyState}>
               <div>
                 {query || domainFilter
@@ -694,52 +1001,58 @@ export function KnowledgeBrowser({
                 className={styles.listPane}
                 aria-label={isZh ? '已收录术语列表' : 'Entries list'}
               >
-                {entries.map((entry) => (
-                  <button
-                    key={entry.id}
-                    type="button"
-                    className={`${styles.entryItem} ${
-                      selectedEntryId === entry.id ? styles.entryItemActive : ''
-                    }`}
-                    onClick={() => setSelectedEntryId(entry.id)}
-                  >
-                    <div className={styles.entryTitleRow}>
-                      <span className={styles.entryTerm}>{entry.term}</span>
-                      <div className={styles.toolbarGroup}>
-                        {parseDomainTags(entry.domain).map((tag) => (
-                          <span key={`d-${tag}`} className={styles.badge}>
-                            #{tag}
-                          </span>
-                        ))}
-                        {parseSiteTags(entry.site).map((tag) => (
-                          <span key={`s-${tag}`} className={styles.badge}>
-                            @{tag}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                    <div className={styles.entrySnippet}>{entry.coreMeaning}</div>
-                    <div className={styles.entryMeta}>
-                      <span>{entry.updatedAt.slice(0, 10)}</span>
-                      <span>·</span>
-                      <span>
-                        {isZh
-                          ? `${entry.occurrences.length} 次出现`
-                          : `${entry.occurrences.length} occ`}
+                {displayedEntries.map((entry) => {
+                  const domainTags = parseDomainTags(entry.domain)
+                  const siteTags = parseSiteTags(entry.site)
+                  return (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      title={entry.term}
+                      className={`${styles.entryItem} ${
+                        selectedEntryId === entry.id ? styles.entryItemActive : ''
+                      }`}
+                      onClick={() => setSelectedEntryId(entry.id)}
+                    >
+                      <span className={styles.entryTerm}>
+                        {renderHighlightedText(entry.term, highlightRegex)}
                       </span>
-                      {entry.revisions.length > 0 && (
-                        <>
-                          <span>·</span>
-                          <span>
-                            {isZh
-                              ? `${entry.revisions.length} 次修订`
-                              : `${entry.revisions.length} rev`}
-                          </span>
-                        </>
+                      {(domainTags.length > 0 || siteTags.length > 0) && (
+                        <div className={styles.entryTagRow}>
+                          {domainTags.map((tag) => (
+                            <span key={`d-${tag}`} className={styles.badge}>
+                              #{renderHighlightedText(tag, highlightRegex)}
+                            </span>
+                          ))}
+                          {siteTags.map((tag) => (
+                            <span key={`s-${tag}`} className={styles.badge}>
+                              @{renderHighlightedText(tag, highlightRegex)}
+                            </span>
+                          ))}
+                        </div>
                       )}
-                    </div>
-                  </button>
-                ))}
+                      <div className={styles.entryMeta}>
+                        <span>{entry.updatedAt.slice(0, 10)}</span>
+                        <span>·</span>
+                        <span>
+                          {isZh
+                            ? `${entry.occurrences.length} 次出现`
+                            : `${entry.occurrences.length} occ`}
+                        </span>
+                        {entry.revisions.length > 0 && (
+                          <>
+                            <span>·</span>
+                            <span>
+                              {isZh
+                                ? `${entry.revisions.length} 次修订`
+                                : `${entry.revisions.length} rev`}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </button>
+                  )
+                })}
               </div>
 
               <div className={styles.detailPane}>
@@ -747,12 +1060,14 @@ export function KnowledgeBrowser({
                   <>
                     <div className={styles.detailHeader}>
                       <div>
-                        <h2 className={styles.detailTitle}>{selectedEntry.term}</h2>
+                        <h2 className={styles.detailTitle}>
+                          {renderHighlightedText(selectedEntry.term, highlightRegex)}
+                        </h2>
                         <div className={styles.entryMeta} style={{ marginTop: 6 }}>
                           {parseDomainTags(selectedEntry.domain).length > 0 ? (
                             parseDomainTags(selectedEntry.domain).map((tag) => (
                               <span key={`d-${tag}`} className={styles.badge}>
-                                #{tag}
+                                #{renderHighlightedText(tag, highlightRegex)}
                               </span>
                             ))
                           ) : (
@@ -760,7 +1075,7 @@ export function KnowledgeBrowser({
                           )}
                           {parseSiteTags(selectedEntry.site).map((tag) => (
                             <span key={`s-${tag}`} className={styles.badge}>
-                              @{tag}
+                              @{renderHighlightedText(tag, highlightRegex)}
                             </span>
                           ))}
                           <span className={styles.badge}>{selectedEntry.kind}</span>
@@ -779,14 +1094,17 @@ export function KnowledgeBrowser({
                         disabled={busy}
                         onClick={() => void handleEditEntryAsDraft(selectedEntry.id)}
                       >
-                        {isZh ? '编辑后重新审核' : 'Edit & Re-review'}
+                        {isZh ? '编辑' : 'Edit'}
                       </button>
                     </div>
 
                     <section className={styles.card}>
                       <h3 className={styles.cardTitle}>{isZh ? '核心含义' : 'Core Meaning'}</h3>
                       <p className={styles.coreMeaning}>
-                        {formatReadableAnswerText(selectedEntry.coreMeaning)}
+                        {renderHighlightedText(
+                          formatReadableAnswerText(selectedEntry.coreMeaning),
+                          highlightRegex,
+                        )}
                       </p>
                     </section>
 
@@ -795,7 +1113,9 @@ export function KnowledgeBrowser({
                         <h3 className={styles.cardTitle}>{isZh ? '要点' : 'Key Points'}</h3>
                         <ul className={styles.bulletList}>
                           {selectedEntry.keyPoints.map((pt, idx) => (
-                            <li key={`${idx}-${pt.slice(0, 16)}`}>{pt}</li>
+                            <li key={`${idx}-${pt.slice(0, 16)}`}>
+                              {renderHighlightedText(pt, highlightRegex)}
+                            </li>
                           ))}
                         </ul>
                       </section>
@@ -810,13 +1130,23 @@ export function KnowledgeBrowser({
                       {selectedEntry.occurrences.map((occ) => (
                         <div key={occ.id} className={styles.occItem}>
                           <p className={styles.occQuote}>
-                            {occ.evidenceQuote || (isZh ? '（无原文摘录）' : '(No quote)')}
+                            {occ.evidenceQuote
+                              ? renderHighlightedText(occ.evidenceQuote, highlightRegex)
+                              : isZh
+                                ? '（无原文摘录）'
+                                : '(No quote)'}
                           </p>
                           <div className={styles.occMeta}>
                             <span>{occ.capturedAt.slice(0, 19).replace('T', ' ')}</span>
-                            {occ.sourceApp && <span>{occ.sourceApp}</span>}
-                            {occ.sourceTitle && <span>{occ.sourceTitle}</span>}
-                            {occ.sourceUrl && <span>{occ.sourceUrl}</span>}
+                            {occ.sourceApp && (
+                              <span>{renderHighlightedText(occ.sourceApp, highlightRegex)}</span>
+                            )}
+                            {occ.sourceTitle && (
+                              <span>{renderHighlightedText(occ.sourceTitle, highlightRegex)}</span>
+                            )}
+                            {occ.sourceUrl && (
+                              <span>{renderHighlightedText(occ.sourceUrl, highlightRegex)}</span>
+                            )}
                           </div>
                         </div>
                       ))}
@@ -836,11 +1166,11 @@ export function KnowledgeBrowser({
                             </div>
                             <div>
                               <strong>{isZh ? '修订前：' : 'Before: '}</strong>
-                              {rev.previousCoreMeaning}
+                              {renderHighlightedText(rev.previousCoreMeaning, highlightRegex)}
                             </div>
                             <div>
                               <strong>{isZh ? '修订后：' : 'After: '}</strong>
-                              {rev.newCoreMeaning}
+                              {renderHighlightedText(rev.newCoreMeaning, highlightRegex)}
                             </div>
                           </div>
                         ))}

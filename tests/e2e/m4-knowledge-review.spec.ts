@@ -176,7 +176,8 @@ test('M4 审核入库、Obsidian 保护、修订历史、术语库检索与术�
     expect(fs.existsSync(path.join(userDataDir, 'glossary.jsonl'))).toBe(false)
     expect(fs.readdirSync(managedSubdir)).toEqual(['muse.md'])
 
-    // 3. 点击“审核并保存”打开独立审核窗口 -> 修改核心含义 -> 确认写入
+    // 3. 置顶结果面板以便后续追问修订；点击“审核并保存”打开独立审核窗口 -> 修改核心含义 -> 确认写入
+    await resultPage.getByRole('button', { name: /置顶|Pin/ }).click()
     const reviewWindowPromise = electronApp.waitForEvent('window', (win) =>
       win.url().includes('surface=review'),
     )

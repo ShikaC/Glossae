@@ -50,6 +50,8 @@
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .tabBtnActive {
@@ -62,6 +64,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .toolbar {
@@ -84,24 +87,110 @@
 }
 
 .tagFilterBar {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   padding: 8px 20px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   flex-shrink: 0;
+  min-width: 0;
+}
+
+.tagMeasureGhost {
+  position: absolute;
+  left: 20px;
+  right: 20px;
+  top: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  visibility: hidden;
+  pointer-events: none;
+  overflow: hidden;
+  height: 0;
 }
 
 .tagChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
   color: var(--text-secondary);
   border-radius: 999px;
   padding: 2px 9px;
   font-size: 12px;
+  line-height: 1.5;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tagChipCount {
+  font-size: 10.5px;
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+
+.moreTagsWrap {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.moreTagsPopover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  width: 260px;
+  max-height: 280px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+}
+
+.moreTagsPopoverRight {
+  left: auto;
+  right: 0;
+}
+
+.moreTagsSearch {
+  width: 100%;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-app);
+  color: var(--text-primary);
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.moreTagsSearch:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.moreTagsList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  overflow-y: auto;
+  max-height: 200px;
+}
+
+.moreTagsEmpty {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 6px 2px;
 }
 
 .tagChip:hover {
@@ -159,6 +248,8 @@
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .btn:hover:not(:disabled) {
@@ -192,7 +283,7 @@
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(280px, 360px) 1fr;
+  grid-template-columns: minmax(250px, 320px) 1fr;
 }
 
 .listPane {
@@ -223,8 +314,13 @@
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  color: inherit;
+  align-items: stretch;
+  gap: 6px;
+  width: 100%;
+  color: var(--text-primary);
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
 }
 
 .entryItem:hover {
@@ -236,19 +332,47 @@
   background: var(--accent-soft);
 }
 
+.entryItemActive:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
 .entryTitleRow {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+}
+
+.entryTagRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
 }
 
 .entryTerm {
+  display: block;
+  min-width: 0;
   font-size: 14px;
   font-weight: 600;
+  line-height: 1.4;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.entryItem .entryTerm {
+  width: 100%;
+}
+
+.entryTitleRow .entryTerm {
+  flex: 1;
+}
+
+.entryItemActive .entryTerm {
+  color: var(--accent);
 }
 
 .entrySnippet {
@@ -279,6 +403,8 @@
   border: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .badgeOk {
@@ -312,6 +438,11 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+}
+
+.detailHeader > div {
+  flex: 1;
+  min-width: 0;
 }
 
 .detailTitle {
@@ -533,4 +664,18 @@
   padding: 12px 18px;
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-surface);
+}
+
+/* 术语库搜索命中高亮 */
+.searchHighlight {
+  background: #fef08a;
+  color: #713f12;
+  padding: 0 2px;
+  border-radius: 3px;
+  font-weight: inherit;
+}
+
+:global(:root[data-theme='dark']) .searchHighlight {
+  background: rgba(250, 204, 21, 0.28);
+  color: #fef08a;
 }

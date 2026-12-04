@@ -101,9 +101,28 @@ export function ReviewSurface() {
   const pendingSaveRef = useRef<Promise<DraftEntryView | null> | null>(null)
   const dirtyRef = useRef(false)
   const persistDraftEditsRef = useRef<(() => Promise<DraftEntryView | null>) | null>(null)
+  const autoCloseTimerRef = useRef<number | null>(null)
 
   const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
   const isZh = locale === 'zh-CN'
+
+  const clearAutoCloseTimer = useCallback(() => {
+    if (autoCloseTimerRef.current !== null) {
+      window.clearTimeout(autoCloseTimerRef.current)
+      autoCloseTimerRef.current = null
+    }
+  }, [])
+
+  const scheduleAutoClose = useCallback(
+    (delayMs = 650) => {
+      clearAutoCloseTimer()
+      autoCloseTimerRef.current = window.setTimeout(() => {
+        autoCloseTimerRef.current = null
+        void window.glossae.invoke('review:close')
+      }, delayMs)
+    },
+    [clearAutoCloseTimer],
+  )
 
   const showToast = useCallback((msg: string) => {
     setToast(msg)
@@ -141,6 +160,8 @@ export function ReviewSurface() {
 
   const loadDraft = useCallback(
     async (draftId: string) => {
+      // 打开新草稿时取消上一条审核完成触发的延迟自动关闭，避免误关新打开的审核窗
+      clearAutoCloseTimer()
       // 切换至另一草稿前先刷盘当前未保存改动，避免丢失编辑
       if (activeDraftIdRef.current && activeDraftIdRef.current !== draftId) {
         if (pendingSaveRef.current) {
@@ -173,7 +194,7 @@ export function ReviewSurface() {
         }
       }
     },
-    [applyDraftToForm, loadDuplicateEntry],
+    [applyDraftToForm, clearAutoCloseTimer, loadDuplicateEntry],
   )
 
   useEffect(() => {
@@ -228,11 +249,12 @@ export function ReviewSurface() {
 
     return () => {
       alive = false
+      clearAutoCloseTimer()
       unsubCfg()
       unsubInit()
       unsubSink()
     }
-  }, [loadDraft])
+  }, [clearAutoCloseTimer, loadDraft])
 
   useEffect(() => {
     document.documentElement.lang = locale
@@ -245,6 +267,17 @@ export function ReviewSurface() {
         config.theme === 'system' ? (prefersDark ? 'dark' : 'light') : config.theme
     }
   }, [locale, config])
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
+      if (e.key === 'Escape' && !busy) {
+        void window.glossae.invoke('review:close')
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [busy])
 
   const parsedKeyPoints = useMemo(
     () =>
@@ -369,15 +402,24 @@ export function ReviewSurface() {
         applyDraftToForm(refreshed)
         const okCount = report.results.filter((r) => r.status === 'ok').length
         const total = report.results.length
+        const allOk = okCount === total
+        const editingExisting = Boolean(refreshed.editingEntryId)
         showToast(
-          okCount === total
-            ? isZh
-              ? `已成功写入知识库（${okCount}/${total}）`
-              : `Saved to knowledge base (${okCount}/${total})`
+          allOk
+            ? editingExisting
+              ? isZh
+                ? '已保存修改'
+                : 'Changes saved'
+              : isZh
+                ? `已成功写入知识库（${okCount}/${total}）`
+                : `Saved to knowledge base (${okCount}/${total})`
             : isZh
               ? `部分目标未完成（已写入 ${okCount}/${total}），请查看下方状态`
               : `Partial write (${okCount}/${total})`,
         )
+        if (allOk) {
+          scheduleAutoClose(180)
+        }
       }
     } catch (err) {
       const appErr = err as AppError
@@ -394,7 +436,16 @@ export function ReviewSurface() {
       const updated = await window.glossae.invoke('draft:reject', { draftId: draft.id })
       applyDraftToForm(updated)
       setSinkReport(null)
-      showToast(isZh ? '已放弃该草稿' : 'Draft rejected')
+      showToast(
+        draft.editingEntryId
+          ? isZh
+            ? '已放弃本次编辑'
+            : 'Edit discarded'
+          : isZh
+            ? '已放弃该草稿'
+            : 'Draft rejected',
+      )
+      scheduleAutoClose(150)
     } catch (err) {
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '操作失败' : 'Action failed'))
@@ -415,7 +466,19 @@ export function ReviewSurface() {
         const latest = await window.glossae.invoke('draft:get', { draftId: draft.id })
         setDraft(latest)
       }
-      showToast(isZh ? '已执行重试写入' : 'Sink retry finished')
+      const allOk = report.results.every((r) => r.status === 'ok')
+      showToast(
+        allOk
+          ? isZh
+            ? '重试写入全部完成'
+            : 'All sinks saved'
+          : isZh
+            ? '已执行重试写入'
+            : 'Sink retry finished',
+      )
+      if (allOk) {
+        scheduleAutoClose(180)
+      }
     } catch (err) {
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '重试失败' : 'Retry failed'))
@@ -519,6 +582,11 @@ export function ReviewSurface() {
   }, [draft?.sourceUrl, existingSiteTags])
 
   const isEditable = draft?.status === 'draft'
+  const isEntryEdit = Boolean(draft?.editingEntryId)
+  // 原地编辑已有词条时，duplicateOf 指向自身属于正常编辑目标，仅在改名/改领域撞上其他词条时显示重复提示
+  const showDuplicateBanner = Boolean(
+    duplicateEntry && (!draft?.editingEntryId || duplicateEntry.id !== draft.editingEntryId),
+  )
   const canRetrySink = Boolean(
     sinkReport &&
     sinkReport.results.some(
@@ -548,7 +616,15 @@ export function ReviewSurface() {
     <div className={styles.page}>
       <header className={styles.header}>
         <div className={styles.headerLeft}>
-          <h1 className={styles.title}>{isZh ? '术语审核与收录' : 'Glossary Review'}</h1>
+          <h1 className={styles.title}>
+            {isEntryEdit
+              ? isZh
+                ? '编辑术语'
+                : 'Edit Term'
+              : isZh
+                ? '术语审核与收录'
+                : 'Glossary Review'}
+          </h1>
           {draft && (
             <>
               <span
@@ -562,17 +638,23 @@ export function ReviewSurface() {
                         : styles.badgePrimary
                 }`}
               >
-                {statusLabel(draft.status, isZh)}
-              </span>
-              <span className={styles.badge}>
-                {draft.draftKind === 'revision'
+                {isEntryEdit && draft.status === 'draft'
                   ? isZh
-                    ? '修订草稿'
-                    : 'Revision'
-                  : isZh
-                    ? '自动草稿'
-                    : 'Auto Draft'}
+                    ? '编辑中'
+                    : 'Editing'
+                  : statusLabel(draft.status, isZh)}
               </span>
+              {!isEntryEdit && (
+                <span className={styles.badge}>
+                  {draft.draftKind === 'revision'
+                    ? isZh
+                      ? '修订草稿'
+                      : 'Revision'
+                    : isZh
+                      ? '自动草稿'
+                      : 'Auto Draft'}
+                </span>
+              )}
               <span className={styles.badge}>{draft.answer.kind}</span>
             </>
           )}
@@ -598,7 +680,7 @@ export function ReviewSurface() {
       {!loading && draft && (
         <>
           <main className={styles.body}>
-            {duplicateEntry && (
+            {showDuplicateBanner && duplicateEntry && (
               <section
                 className={styles.dupBanner}
                 aria-label={isZh ? '重复词条提示' : 'Duplicate entry'}
@@ -911,7 +993,17 @@ export function ReviewSurface() {
                   disabled={busy}
                   onClick={() => void handleReject()}
                 >
-                  {canFinishPartial ? (isZh ? '结束处理' : 'Finish') : isZh ? '丢弃' : 'Discard'}
+                  {canFinishPartial
+                    ? isZh
+                      ? '结束处理'
+                      : 'Finish'
+                    : isEntryEdit
+                      ? isZh
+                        ? '放弃编辑'
+                        : 'Discard Edit'
+                      : isZh
+                        ? '丢弃'
+                        : 'Discard'}
                 </button>
               )}
               {canStopRetry && (
@@ -927,9 +1019,6 @@ export function ReviewSurface() {
             </div>
 
             <div className={styles.footerGroup}>
-              <button type="button" className={styles.btn} onClick={() => window.close()}>
-                {isZh ? '暂不保存' : 'Close'}
-              </button>
               {canRetrySink && (
                 <button
                   type="button"
@@ -947,7 +1036,13 @@ export function ReviewSurface() {
                   disabled={busy}
                   onClick={() => void handleApprove()}
                 >
-                  {isZh ? '确认写入' : 'Approve & Save'}
+                  {isEntryEdit
+                    ? isZh
+                      ? '保存修改'
+                      : 'Save Changes'
+                    : isZh
+                      ? '确认写入'
+                      : 'Approve & Save'}
                 </button>
               )}
             </div>
