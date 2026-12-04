@@ -726,4 +726,273 @@ describe('M4 集成测试：草稿生命周期、多目标持久化、崩溃恢�
 
     void ({} as ContextSnapshot)
   })
+
+  it('开启 autoApproveHighConfidence 后，high 置信度自动入库，medium 与未核验证据保留在待审核队列', async () => {
+    const userDataDir = makeTempDir('glossae-m4-auto-approve-')
+    const settingsService = new SettingsService({
+      userDataDir,
+      secretPort: new FakeSecretPort(),
+    })
+
+    settingsService.updateSettings({
+      profiles: [
+        {
+          id: 'p-auto',
+          name: 'AutoApprove Model',
+          protocol: 'openai',
+          baseUrl: 'https://api.example.com/v1',
+          model: 'mock-gpt',
+          contextWindow: 16384,
+          maxOutputTokens: 2048,
+          vision: false,
+          temperature: 0.2,
+          jsonMode: true,
+        },
+      ],
+      activeProfileId: 'p-auto',
+      apiKeyWrites: [{ profileId: 'p-auto', apiKey: 'sk-auto-approve-1234' }],
+      knowledge: {
+        draftRetentionDays: 7,
+        autoApproveHighConfidence: true,
+        obsidian: {
+          enabled: false,
+          vaultPath: null,
+          folder: 'Glossae',
+          fileNameTemplate: '{{term}}.md',
+        },
+        sqlite: { enabled: true },
+      },
+    })
+
+    const kb = new KnowledgeService({ userDataDir, settingsService })
+    servicesToClose.push(kb)
+    kb.initializeAndRecover()
+
+    const queuedAnswers: AnswerPayload[] = [
+      {
+        title: 'Muse',
+        kind: 'term',
+        coreMeaning: 'Muse 是 Meta 推出的个人 AI agent 产品。',
+        keyPoints: ['支持日常任务自动化'],
+        evidenceSpan: 'Muse',
+        confidence: 'high',
+        alternatives: [],
+        domain: 'LINUX DO, AI',
+        site: 'LINUX DO',
+      },
+      {
+        title: 'Nebula',
+        kind: 'term',
+        coreMeaning: 'Nebula 可能指某款内部测试代号。',
+        keyPoints: [],
+        evidenceSpan: 'Nebula',
+        confidence: 'medium',
+        alternatives: [],
+        domain: 'AI',
+      },
+      {
+        title: 'Phantom',
+        kind: 'term',
+        coreMeaning: 'Phantom 是一段未在原文中出现的幻觉释义。',
+        keyPoints: [],
+        evidenceSpan: '完全不存在于原文中的捏造证据片段',
+        confidence: 'high',
+        alternatives: [],
+        domain: 'AI',
+      },
+      {
+        title: 'TranslatedTerm',
+        kind: 'term',
+        coreMeaning: '翻译结果不应自动进入术语知识库。',
+        keyPoints: [],
+        evidenceSpan: 'TranslatedTerm',
+        confidence: 'high',
+        alternatives: [],
+        domain: 'AI',
+      },
+    ]
+    let answerIdx = 0
+
+    const providerPort: ProviderPort = {
+      async *stream() {
+        const next = queuedAnswers[answerIdx++]!
+        yield { type: 'text', text: JSON.stringify(next) }
+        yield { type: 'done' }
+      },
+      async listModels() {
+        return ['mock-gpt']
+      },
+      async test() {
+        return { ok: true, latencyMs: 5 }
+      },
+    }
+
+    const selectionService = new SelectionContextService({
+      settingsService,
+      onSelectionShow: () => undefined,
+      onContextChanged: () => undefined,
+      onToolbarHide: () => undefined,
+    })
+
+    const createdDrafts: string[] = []
+    let settleDone: (() => void) | null = null
+
+    const pipeline = new RequestPipelineService({
+      settingsService,
+      selectionService,
+      providerPort,
+      windowPort: new FakeWindowPort(),
+      knowledgeService: kb,
+      callbacks: {
+        openResultPanel: () => undefined,
+        closeResultPanel: () => undefined,
+        hideToolbar: () => undefined,
+        sendAiStarted: () => undefined,
+        sendAiDelta: () => undefined,
+        sendAiDone: () => {
+          settleDone?.()
+        },
+        sendAiError: () => {
+          settleDone?.()
+        },
+        sendDraftCreated: (payload) => {
+          if ('draft' in payload) {
+            createdDrafts.push(payload.draft.id)
+          }
+        },
+        writeClipboardText: () => undefined,
+        openExternalUrl: async () => undefined,
+      },
+    })
+
+    // 1. high 置信度 + 有效证据 -> 自动写入知识库（draft 状态变为 written）
+    selectionService.handleSelectionDetected({
+      id: 'sel-high',
+      text: 'Muse',
+      sourceApp: 'Chrome',
+      windowTitle: 'AI News',
+      surface: 'external',
+      capturedAt: new Date().toISOString(),
+    })
+    const wait1 = new Promise<void>((r) => {
+      settleDone = r
+    })
+    const req1 = pipeline.runToolbarAction({ actionId: 'explain', selectionId: 'sel-high' })
+    pipeline.handleResultReady(req1)
+    await wait1
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(createdDrafts).toHaveLength(1)
+    const autoDraftView = kb.getDraft(createdDrafts[0]!)
+    expect(autoDraftView.status).toBe('written')
+    expect(autoDraftView.autoApproved).toBe(true)
+    const museEntries = kb.searchEntries('Muse')
+    expect(museEntries).toHaveLength(1)
+    expect(museEntries[0]?.autoApproved).toBe(true)
+    expect(museEntries[0]?.site).toBe('linux.do')
+    expect(museEntries[0]?.domain).toBe('AI')
+
+    // 2. medium 置信度 -> 保留在待审核队列，不自动写入知识库
+    selectionService.handleSelectionDetected({
+      id: 'sel-med',
+      text: 'Nebula',
+      sourceApp: 'Chrome',
+      windowTitle: 'AI News',
+      surface: 'external',
+      capturedAt: new Date().toISOString(),
+    })
+    const wait2 = new Promise<void>((r) => {
+      settleDone = r
+    })
+    const req2 = pipeline.runToolbarAction({ actionId: 'explain', selectionId: 'sel-med' })
+    pipeline.handleResultReady(req2)
+    await wait2
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(createdDrafts).toHaveLength(2)
+    expect(kb.getDraft(createdDrafts[1]!).status).toBe('draft')
+    expect(kb.searchEntries('Nebula')).toHaveLength(0)
+
+    // 验证自动收录词条不直接进入术语回灌，避免未人工复核内容污染后续提示词
+    expect(kb.lookupFeedbackEntries('Muse')).toHaveLength(0)
+
+    // 3. high 置信度但证据未通过原文校验 -> 保留在待审核队列，不自动入库
+    selectionService.handleSelectionDetected({
+      id: 'sel-unverified',
+      text: 'Phantom',
+      sourceApp: 'Chrome',
+      windowTitle: 'AI News',
+      surface: 'external',
+      capturedAt: new Date().toISOString(),
+    })
+    const wait3 = new Promise<void>((r) => {
+      settleDone = r
+    })
+    const req3 = pipeline.runToolbarAction({ actionId: 'explain', selectionId: 'sel-unverified' })
+    pipeline.handleResultReady(req3)
+    await wait3
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(createdDrafts).toHaveLength(3)
+    expect(kb.getDraft(createdDrafts[2]!).status).toBe('draft')
+    expect(kb.searchEntries('Phantom')).toHaveLength(0)
+
+    // 4. 非 explain 动作（如 translate）即使 high 置信度也保留待审核，不自动写入知识库
+    selectionService.handleSelectionDetected({
+      id: 'sel-translate',
+      text: 'TranslatedTerm',
+      sourceApp: 'Chrome',
+      windowTitle: 'AI News',
+      surface: 'external',
+      capturedAt: new Date().toISOString(),
+    })
+    const wait4 = new Promise<void>((r) => {
+      settleDone = r
+    })
+    const req4 = pipeline.runToolbarAction({ actionId: 'translate', selectionId: 'sel-translate' })
+    pipeline.handleResultReady(req4)
+    await wait4
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(createdDrafts).toHaveLength(4)
+    expect(kb.getDraft(createdDrafts[3]!).status).toBe('draft')
+    expect(kb.searchEntries('TranslatedTerm')).toHaveLength(0)
+
+    // 5. 修订草稿二阶段查重：既有条目 domain="GitHub" + site="github.com" 且追问无 site 时保持 dedupeKey 一致并可正常合并入库
+    const manualSeed = kb.createManualDraft({
+      term: 'Actions',
+      domain: 'GitHub',
+      site: 'github.com',
+      coreMeaning: 'GitHub 提供的内置 CI/CD 工作流服务。',
+      keyPoints: ['通过 YAML 定义流水线'],
+      evidenceQuote: 'GitHub Actions',
+    })
+    const seedApprove = kb.approveDrafts([manualSeed.draftId])
+    expect(seedApprove.invalid).toHaveLength(0)
+
+    const revRes = kb.createOrUpdateRevisionDraft({
+      baseRequestId: 'req-rev-base',
+      sourceRequestId: 'req-rev-follow',
+      action: 'explain',
+      answer: {
+        title: 'Actions',
+        kind: 'term',
+        coreMeaning: 'GitHub 提供的内置自动化与 CI/CD 平台。',
+        keyPoints: ['支持矩阵构建与托管 Runner'],
+        evidenceSpan: 'Actions',
+        confidence: 'high',
+        alternatives: [],
+        domain: 'GitHub',
+      },
+      selectionFallbackTerm: 'Actions',
+      sourceApp: 'Chrome',
+      sourceTitle: 'CI Notes',
+      sourceUrl: null,
+      capturedAt: new Date().toISOString(),
+      model: 'mock-gpt',
+    })
+    const revApprove = kb.approveDrafts([revRes.draftId])
+    expect(revApprove.invalid).toHaveLength(0)
+    expect(revApprove.reports).toHaveLength(1)
+  })
 })

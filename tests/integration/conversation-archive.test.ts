@@ -277,5 +277,56 @@ describe('会话留档、本地截图资产清理与主窗工作台续聊集成�
     })
     expect(noImg?.hasCaptureImage).toBe(false)
     expect(fs.readdirSync(assetsDir)).toHaveLength(0)
+
+    // 8. 验证按范围清空及截图资产隔离：clearAll('active') 仅清空未归档会话与资产，保留已归档会话与资产；clearAll('archived') 与 clearAll('all') 同理
+    settingsService.updateSettings({
+      archive: { enabled: true, saveCaptureImages: true },
+    })
+    const activeWithImg = archive.upsertTurn({
+      conversationId: 'conv-active-img',
+      origin: 'capture',
+      selectionText: '活跃截图会话',
+      captureImageDataUrl: TINY_PNG_DATA_URL,
+      turn: {
+        requestId: 'r-active-img',
+        requestKind: 'first',
+        actionId: 'explain',
+        promptText: '活跃截图会话',
+        createdAt: new Date().toISOString(),
+      },
+    })
+    const archivedWithImg = archive.upsertTurn({
+      conversationId: 'conv-archived-img',
+      origin: 'capture',
+      selectionText: '归档截图会话',
+      captureImageDataUrl: TINY_PNG_DATA_URL,
+      turn: {
+        requestId: 'r-archived-img',
+        requestKind: 'first',
+        actionId: 'explain',
+        promptText: '归档截图会话',
+        createdAt: new Date().toISOString(),
+      },
+    })
+    expect(activeWithImg?.hasCaptureImage).toBe(true)
+    expect(archivedWithImg?.hasCaptureImage).toBe(true)
+    expect(archive.archiveConversation('conv-archived-img')).toBe(true)
+    expect(fs.readdirSync(assetsDir)).toHaveLength(2)
+
+    archive.clearAll('active')
+    expect(archive.listSummaries()).toHaveLength(0)
+    expect(archive.listSummaries({ archived: true }).map((c) => c.id)).toEqual([
+      'conv-archived-img',
+    ])
+    expect(fs.readdirSync(assetsDir)).toHaveLength(1)
+
+    const activeConv2 = archive.createChat('活跃会话 C')
+    archive.clearAll('archived')
+    expect(archive.listSummaries({ archived: true })).toHaveLength(0)
+    expect(archive.listSummaries().map((c) => c.id)).toEqual([activeConv2.id])
+    expect(fs.readdirSync(assetsDir)).toHaveLength(0)
+
+    archive.clearAll('all')
+    expect(archive.listSummaries()).toHaveLength(0)
   })
 })

@@ -283,24 +283,56 @@ export class ConversationArchiveService {
     return true
   }
 
-  clearAll(): void {
-    for (const rec of this.records) {
-      if (rec.captureImageAsset) {
-        this.removeAsset(rec.captureImageAsset)
-      }
+  /**
+   * 按范围清空历史会话并同步清理对应截图资产：
+   * - active：仅清空活跃历史会话，完整保留已归档会话及其截图资产
+   * - archived：仅清空已归档会话，完整保留活跃历史会话及其截图资产
+   * - all：清空全部会话并清扫孤立截图资产
+   */
+  clearAll(scope: 'active' | 'archived' | 'all' = 'active'): void {
+    const shouldRemove = (rec: ArchivedConversationRecord): boolean => {
+      if (scope === 'all') return true
+      if (scope === 'archived') return Boolean(rec.archivedAt)
+      return !rec.archivedAt
     }
-    // 同步清扫目录内可能因异常落盘残留的孤立截图资产文件
-    try {
-      if (fs.existsSync(this.assetsDir)) {
-        for (const name of fs.readdirSync(this.assetsDir)) {
-          this.removeAsset(name)
+
+    const previousRecords = this.records
+    const kept: ArchivedConversationRecord[] = []
+    const assetsToRemove: string[] = []
+    for (const rec of previousRecords) {
+      if (shouldRemove(rec)) {
+        if (rec.captureImageAsset) {
+          assetsToRemove.push(rec.captureImageAsset)
         }
+      } else {
+        kept.push(rec)
       }
-    } catch {
-      // ignore sweep error
     }
-    this.records = []
-    this.persistAtomic()
+
+    // 先原子落盘最新索引，确认落盘成功后再物理删除截图资产，避免写盘失败导致孤儿记录
+    this.records = kept
+    const persisted = this.persistAtomic()
+    if (!persisted) {
+      this.records = previousRecords
+      return
+    }
+
+    for (const asset of assetsToRemove) {
+      this.removeAsset(asset)
+    }
+
+    // 当全部会话均已清空时，顺带清扫目录内可能残留的孤立截图资产文件
+    if (this.records.length === 0) {
+      try {
+        if (fs.existsSync(this.assetsDir)) {
+          for (const name of fs.readdirSync(this.assetsDir)) {
+            this.removeAsset(name)
+          }
+        }
+      } catch {
+        // ignore sweep error
+      }
+    }
     this.emitChanged()
   }
 
@@ -427,7 +459,7 @@ export class ConversationArchiveService {
     }
   }
 
-  private persistAtomic(): void {
+  private persistAtomic(): boolean {
     try {
       const sanitized: PersistedConversationsPayload = {
         version: 1,
@@ -442,10 +474,12 @@ export class ConversationArchiveService {
         }),
       }
       atomicWriteFileSync(this.filePath, `${JSON.stringify(sanitized, null, 2)}\n`)
+      return true
     } catch (err) {
       this.logger?.warn('conversations', {
         message: `写入 conversations.json 失败: ${err instanceof Error ? err.message : String(err)}`,
       })
+      return false
     }
   }
 }

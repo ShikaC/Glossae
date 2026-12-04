@@ -43,7 +43,7 @@ export interface SettingsServiceOptions {
   logger?: StructuredLogger
   knowledgeStatusProvider?: () => KnowledgeStatus
   onRuntimeConfigChanged?: (config: RuntimeConfigView) => void
-  onLaunchAtLoginChanged?: (enabled: boolean) => void
+  onLaunchAtLoginChanged?: (enabled: boolean, silentLaunch: boolean) => void
   onThemeChanged?: (theme: PersistedSettings['theme']) => void
   onShortcutsChanged?: (params: {
     selectionTriggerMode: PersistedSettings['selectionTriggerMode']
@@ -58,7 +58,7 @@ export class SettingsService {
   private readonly logger?: StructuredLogger
   private readonly knowledgeStatusProvider: () => KnowledgeStatus
   private readonly onRuntimeConfigChanged?: (config: RuntimeConfigView) => void
-  private readonly onLaunchAtLoginChanged?: (enabled: boolean) => void
+  private readonly onLaunchAtLoginChanged?: (enabled: boolean, silentLaunch: boolean) => void
   private readonly onThemeChanged?: (theme: PersistedSettings['theme']) => void
   private readonly onShortcutsChanged?: (params: {
     selectionTriggerMode: PersistedSettings['selectionTriggerMode']
@@ -92,6 +92,7 @@ export class SettingsService {
   getKnowledgeSettings(): PersistedSettings['knowledge'] {
     return {
       draftRetentionDays: this.state.knowledge.draftRetentionDays,
+      autoApproveHighConfidence: this.state.knowledge.autoApproveHighConfidence,
       obsidian: { ...this.state.knowledge.obsidian },
       sqlite: { ...this.state.knowledge.sqlite },
     }
@@ -391,8 +392,15 @@ export class SettingsService {
           webSearch: nextWebSearch,
         }
 
-    // 3. 校验知识库 Obsidian 路径安全边界（防路径穿越）
-    const nextKnowledge = patch.knowledge ?? this.state.knowledge
+    // 3. 校验知识库 Obsidian 路径安全边界（防路径穿越），缺省字段保留现值
+    const nextKnowledge = patch.knowledge
+      ? {
+          ...patch.knowledge,
+          autoApproveHighConfidence:
+            patch.knowledge.autoApproveHighConfidence ??
+            this.state.knowledge.autoApproveHighConfidence,
+        }
+      : this.state.knowledge
     if (!isValidObsidianRelativeFolder(nextKnowledge.obsidian.folder)) {
       throw new GlossaeError('E_CONTRACT_INVALID', 'Obsidian 子目录必须为 Vault 内的合法相对路径')
     }
@@ -421,9 +429,11 @@ export class SettingsService {
         patch.translationTargetLanguage ?? this.state.translationTargetLanguage,
       theme: patch.theme ?? this.state.theme,
       launchAtLogin: patch.launchAtLogin ?? this.state.launchAtLogin,
+      silentLaunch: patch.silentLaunch ?? this.state.silentLaunch,
       onboardingCompleted: patch.onboardingCompleted ?? this.state.onboardingCompleted,
       selectionTriggerMode: patch.selectionTriggerMode ?? this.state.selectionTriggerMode,
       streamOutput: patch.streamOutput ?? this.state.streamOutput,
+      deepThinking: patch.deepThinking ?? this.state.deepThinking,
       profiles: nextProfiles,
       activeProfileId: nextActiveProfileId,
       context: patch.context ?? this.state.context,
@@ -443,7 +453,9 @@ export class SettingsService {
       )
     }
 
-    const launchAtLoginChanged = this.state.launchAtLogin !== validated.data.launchAtLogin
+    const launchAtLoginChanged =
+      this.state.launchAtLogin !== validated.data.launchAtLogin ||
+      (validated.data.launchAtLogin && this.state.silentLaunch !== validated.data.silentLaunch)
     const themeChanged = this.state.theme !== validated.data.theme
     const shortcutsChanged =
       this.state.selectionTriggerMode !== validated.data.selectionTriggerMode ||
@@ -452,7 +464,7 @@ export class SettingsService {
     this.persistAtomic(this.state)
 
     if (launchAtLoginChanged) {
-      this.onLaunchAtLoginChanged?.(this.state.launchAtLogin)
+      this.onLaunchAtLoginChanged?.(this.state.launchAtLogin, this.state.silentLaunch)
     }
 
     if (themeChanged) {
@@ -624,12 +636,34 @@ export function migrateSettingsObject(raw: unknown): unknown {
   const normalizedStreamOutput =
     typeof obj.streamOutput === 'boolean' ? obj.streamOutput : defaults.streamOutput
 
+  const normalizedSilentLaunch =
+    typeof obj.silentLaunch === 'boolean' ? obj.silentLaunch : defaults.silentLaunch
+
+  const normalizedDeepThinking =
+    typeof obj.deepThinking === 'boolean' ? obj.deepThinking : defaults.deepThinking
+
+  const rawKnowledge =
+    typeof obj.knowledge === 'object' && obj.knowledge !== null && !Array.isArray(obj.knowledge)
+      ? (obj.knowledge as Record<string, unknown>)
+      : {}
+  const normalizedKnowledge = {
+    ...defaults.knowledge,
+    ...rawKnowledge,
+    autoApproveHighConfidence:
+      typeof rawKnowledge.autoApproveHighConfidence === 'boolean'
+        ? rawKnowledge.autoApproveHighConfidence
+        : defaults.knowledge.autoApproveHighConfidence,
+  }
+
   if (version < 1) {
     return {
       ...defaults,
       ...obj,
+      silentLaunch: normalizedSilentLaunch,
       selectionTriggerMode: normalizedSelectionTriggerMode,
       streamOutput: normalizedStreamOutput,
+      deepThinking: normalizedDeepThinking,
+      knowledge: normalizedKnowledge,
       shortcuts: normalizedShortcuts,
       configVersion: CURRENT_CONFIG_VERSION,
     }
@@ -637,8 +671,11 @@ export function migrateSettingsObject(raw: unknown): unknown {
 
   return {
     ...obj,
+    silentLaunch: normalizedSilentLaunch,
     selectionTriggerMode: normalizedSelectionTriggerMode,
     streamOutput: normalizedStreamOutput,
+    deepThinking: normalizedDeepThinking,
+    knowledge: normalizedKnowledge,
     shortcuts: normalizedShortcuts,
   }
 }

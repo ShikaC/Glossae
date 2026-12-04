@@ -85,6 +85,31 @@ function isStreamOptionsRejected(status: number, bodyText: string): boolean {
   return lower.includes('stream_options') || lower.includes('include_usage')
 }
 
+function isThinkingParamRejected(status: number, bodyText: string): boolean {
+  if (status !== 400 && status !== 422) return false
+  const lower = bodyText.toLowerCase()
+  return (
+    lower.includes('thinking') ||
+    lower.includes('reasoning_effort') ||
+    lower.includes('unknown field') ||
+    lower.includes('unknown parameter') ||
+    lower.includes('additional properties') ||
+    lower.includes('unrecognized') ||
+    lower.includes('extra_forbidden') ||
+    lower.includes('extra inputs are not permitted')
+  )
+}
+
+function isDeepSeekTarget(baseUrl: string, model: string): boolean {
+  const lowerUrl = baseUrl.toLowerCase()
+  const lowerModel = model.toLowerCase()
+  return lowerUrl.includes('deepseek.com') || lowerModel.includes('deepseek')
+}
+
+function buildThinkingTargetKey(baseUrl: string, model: string): string {
+  return `${stripTrailingSlashes(baseUrl).toLowerCase()}::${model.trim().toLowerCase()}`
+}
+
 function extractOpenAiUsageDelta(usage?: OpenAiUsage | null): ProviderDelta | null {
   if (!usage) return null
   const promptTokens = typeof usage.prompt_tokens === 'number' ? usage.prompt_tokens : 0
@@ -105,6 +130,8 @@ function extractOpenAiUsageDelta(usage?: OpenAiUsage | null): ProviderDelta | nu
 export class OpenAiCompatibleProvider implements ProviderPort {
   private readonly getApiKey: (profileId: string) => string | null
   private readonly httpOptions?: ProviderHttpOptions
+  /** 记忆已拒绝 thinking 参数的端点+模型组合，避免后续每次请求重复吃 400/422 往返 */
+  private readonly thinkingUnsupportedTargets = new Set<string>()
 
   constructor(config: OpenAiProviderConfig) {
     this.getApiKey = config.getApiKey
@@ -122,6 +149,17 @@ export class OpenAiCompatibleProvider implements ProviderPort {
     let retriedWithoutJsonMode = false
     let useStreamOptions = useStream
     let retriedWithoutStreamOptions = false
+    const thinkingTargetKey = buildThinkingTargetKey(request.profile.baseUrl, request.profile.model)
+    const supportsThinking =
+      isDeepSeekTarget(request.profile.baseUrl, request.profile.model) &&
+      !this.thinkingUnsupportedTargets.has(thinkingTargetKey)
+    let thinkingMode: 'enabled' | 'disabled' | null =
+      supportsThinking && request.deepThinking === false
+        ? 'disabled'
+        : supportsThinking && request.deepThinking === true
+          ? 'enabled'
+          : null
+    let retriedWithoutThinking = false
 
     while (true) {
       const body: Record<string, unknown> = {
@@ -136,6 +174,9 @@ export class OpenAiCompatibleProvider implements ProviderPort {
       }
       if (useJsonMode) {
         body.response_format = { type: 'json_object' }
+      }
+      if (thinkingMode !== null) {
+        body.thinking = { type: thinkingMode }
       }
       if (request.enableNativeWebSearch) {
         body.web_search_options = { search_context_size: 'medium' }
@@ -160,6 +201,22 @@ export class OpenAiCompatibleProvider implements ProviderPort {
       if (!response.ok) {
         const errText = await response.text().catch(() => '')
         clearTotalTimeout()
+
+        // 优先检测非标准 thinking 字段拒绝（含 400 / 422），避免错误体回显整段请求 JSON 时误关 jsonMode 或 stream_options
+        if (
+          thinkingMode !== null &&
+          !retriedWithoutThinking &&
+          isThinkingParamRejected(response.status, errText)
+        ) {
+          if (this.thinkingUnsupportedTargets.size >= 64) {
+            const oldest = this.thinkingUnsupportedTargets.values().next().value
+            if (oldest) this.thinkingUnsupportedTargets.delete(oldest)
+          }
+          this.thinkingUnsupportedTargets.add(thinkingTargetKey)
+          thinkingMode = null
+          retriedWithoutThinking = true
+          continue
+        }
 
         // 8.8 规则：服务端以 400 拒绝 response_format 时，关闭 jsonMode 自动重试一次（不计入网络重试）
         if (

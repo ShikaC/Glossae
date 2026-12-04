@@ -261,18 +261,25 @@ export class KnowledgeService {
     this.ensureDraftCapacityForNew()
 
     const sanitizedAnswer = stripOcrTextFromAnswer(input.answer)
-    const initialTerm = (sanitizedAnswer.title || input.selectionFallbackTerm || '未命名术语')
-      .trim()
-      .slice(0, 80)
-    const initialDomain = normalizeDomain(sanitizedAnswer.domain)
-    const duplicate = this.findEntryByDedupeKey(buildDedupeKey(initialTerm, initialDomain))
-
-    const review = buildInitialDraftReview({
+    const initialReview = buildInitialDraftReview({
       answer: sanitizedAnswer,
       selectionFallbackTerm: input.selectionFallbackTerm,
-      existingDuplicate: duplicate,
+      sourceUrl: input.sourceUrl,
       preferAnswerContent: false,
     })
+    const duplicate = this.findEntryByDedupeKey(
+      buildDedupeKey(initialReview.term, initialReview.domain),
+    )
+
+    const review = duplicate
+      ? buildInitialDraftReview({
+          answer: sanitizedAnswer,
+          selectionFallbackTerm: input.selectionFallbackTerm,
+          sourceUrl: input.sourceUrl,
+          existingDuplicate: duplicate,
+          preferAnswerContent: false,
+        })
+      : initialReview
 
     const nowIso = this.now().toISOString()
     const draft: DraftEntry = {
@@ -316,18 +323,25 @@ export class KnowledgeService {
 
     const existing = this.findReusableDraftForRevision(input.sourceRequestId, input.baseRequestId)
 
-    const initialTerm = (sanitizedAnswer.title || input.selectionFallbackTerm || '未命名术语')
-      .trim()
-      .slice(0, 80)
-    const initialDomain = normalizeDomain(sanitizedAnswer.domain)
-    const duplicate = this.findEntryByDedupeKey(buildDedupeKey(initialTerm, initialDomain))
-
-    const review = buildInitialDraftReview({
+    const initialReview = buildInitialDraftReview({
       answer: sanitizedAnswer,
       selectionFallbackTerm: input.selectionFallbackTerm,
-      existingDuplicate: duplicate,
+      sourceUrl: input.sourceUrl,
       preferAnswerContent: true,
     })
+    const duplicate = this.findEntryByDedupeKey(
+      buildDedupeKey(initialReview.term, initialReview.domain),
+    )
+
+    const review = duplicate
+      ? buildInitialDraftReview({
+          answer: sanitizedAnswer,
+          selectionFallbackTerm: input.selectionFallbackTerm,
+          sourceUrl: input.sourceUrl,
+          existingDuplicate: duplicate,
+          preferAnswerContent: true,
+        })
+      : initialReview
 
     if (existing) {
       const updated: DraftEntry = {
@@ -717,7 +731,10 @@ export class KnowledgeService {
    * - 逐条校验字段并实时复验去重键，校验失败进入 invalid 且保持 draft，不阻断同批其他草稿
    * - 校验通过后冻结启用目标集合、持久化 approved、写入 sink-retry 意图，再按 jsonl → obsidian → sqlite 顺序执行
    */
-  approveDrafts(draftIds: readonly string[]): {
+  approveDrafts(
+    draftIds: readonly string[],
+    options?: { autoApproved?: boolean },
+  ): {
     reports: SinkReport[]
     skipped: number
     invalid: ReviewFieldError[]
@@ -741,7 +758,7 @@ export class KnowledgeService {
         continue
       }
 
-      const report = this.approveValidatedDraft(draft)
+      const report = this.approveValidatedDraft(draft, options)
       reports.push(report)
     }
 
@@ -909,7 +926,10 @@ export class KnowledgeService {
     }
 
     return matched
-      .filter((item) => item.confidence === 'high' || item.confidence === 'medium')
+      .filter(
+        (item) =>
+          !item.autoApproved && (item.confidence === 'high' || item.confidence === 'medium'),
+      )
       .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
       .slice(0, 3)
   }
@@ -1253,7 +1273,10 @@ export class KnowledgeService {
     return null
   }
 
-  private approveValidatedDraft(draft: DraftEntry): SinkReport {
+  private approveValidatedDraft(
+    draft: DraftEntry,
+    options?: { autoApproved?: boolean },
+  ): SinkReport {
     const nowIso = this.now().toISOString()
     const frozenTargets = this.computeFrozenSinkTargets()
 
@@ -1263,10 +1286,13 @@ export class KnowledgeService {
         : null
     const entryId = existingEntry ? existingEntry.id : randomUUID()
 
+    const { autoApproved: _prevAuto, ...baseDraft } = draft
+    void _prevAuto
     const approvedDraft: DraftEntry = {
-      ...draft,
+      ...baseDraft,
       status: 'approved',
       sinkTargets: frozenTargets,
+      ...(options?.autoApproved ? { autoApproved: true } : {}),
       reviewedAt: nowIso,
       updatedAt: nowIso,
     }
@@ -1469,6 +1495,7 @@ export class KnowledgeService {
       draftId: record.draftId,
       results,
       updatedAt: record.updatedAt,
+      ...(record.snapshot.autoApproved ? { autoApproved: true } : {}),
     }
   }
 

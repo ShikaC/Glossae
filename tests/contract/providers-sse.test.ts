@@ -347,4 +347,174 @@ describe('Anthropic Messages 协议契约测试', () => {
     expect(otherHeaders['User-Agent']).toMatch(/^Glossae\//)
     expect(otherHeaders['x-opencode-session']).toBeUndefined()
   })
+
+  it('关闭深度思考（deepThinking: false）发送 thinking.disabled，且遇 400 拒绝时自动降级重试成功', async () => {
+    const receivedBodies: Array<Record<string, unknown>> = []
+    const baseUrl = await startLocalServer((_req, res, body) => {
+      const parsed = JSON.parse(body) as Record<string, unknown>
+      receivedBodies.push(parsed)
+      if ('thinking' in parsed) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'Unknown parameter: thinking' } }))
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: '{"coreMeaning":"快速直出"}' } }],
+        }),
+      )
+    })
+
+    const profile: ModelProfile = {
+      id: 'oa-thinking-fallback',
+      name: 'Strict OpenAI',
+      protocol: 'openai',
+      baseUrl,
+      model: 'deepseek-chat',
+      apiKeyRef: 'ref-tf',
+      contextWindow: 16384,
+      maxOutputTokens: 1024,
+      vision: false,
+      temperature: 0.7,
+      jsonMode: true,
+    }
+
+    const provider = new OpenAiCompatibleProvider({
+      getApiKey: () => 'sk-test-tf',
+    })
+
+    const deltas: Array<{ type: string; text?: string }> = []
+    for await (const delta of provider.stream(
+      {
+        profile,
+        system: 'Return JSON',
+        messages: [{ role: 'user', content: 'hi' }],
+        maxOutputTokens: 512,
+        temperature: 0.7,
+        jsonMode: true,
+        stream: false,
+        deepThinking: false,
+      },
+      new AbortController().signal,
+    )) {
+      deltas.push(delta)
+    }
+
+    expect(receivedBodies).toHaveLength(2)
+    expect(receivedBodies[0]?.thinking).toEqual({ type: 'disabled' })
+    expect(receivedBodies[1]?.thinking).toBeUndefined()
+    expect(deltas).toEqual([{ type: 'text', text: '{"coreMeaning":"快速直出"}' }, { type: 'done' }])
+  })
+
+  it('非 DeepSeek 端点不发送 thinking；DeepSeek 遇 HTTP 422 优先移除 thinking 保留 jsonMode 并缓存记忆', async () => {
+    const receivedBodies: Array<Record<string, unknown>> = []
+    const baseUrl = await startLocalServer((_req, res, body) => {
+      const parsed = JSON.parse(body) as Record<string, unknown>
+      receivedBodies.push(parsed)
+      if ('thinking' in parsed) {
+        // 模拟 Pydantic 422 回显完整请求 JSON（同时含 response_format 与 thinking）
+        res.writeHead(422, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            detail: [
+              {
+                type: 'extra_forbidden',
+                loc: ['body', 'thinking'],
+                msg: 'Extra inputs are not permitted',
+                input: parsed,
+              },
+            ],
+          }),
+        )
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: '{"coreMeaning":"ok"}' } }],
+        }),
+      )
+    })
+
+    const provider = new OpenAiCompatibleProvider({ getApiKey: () => 'sk-test-422' })
+
+    // 1. 非 DeepSeek 模型在 deepThinking: false 下直接发送标准请求体，不附带 thinking
+    const genericProfile: ModelProfile = {
+      id: 'oa-generic',
+      name: 'Generic OpenAI',
+      protocol: 'openai',
+      baseUrl,
+      model: 'gpt-4o-mini',
+      apiKeyRef: 'ref-gen',
+      contextWindow: 16384,
+      maxOutputTokens: 1024,
+      vision: false,
+      temperature: 0.7,
+      jsonMode: true,
+    }
+    for await (const _delta of provider.stream(
+      {
+        profile: genericProfile,
+        system: 'Return JSON',
+        messages: [{ role: 'user', content: 'hi' }],
+        maxOutputTokens: 256,
+        temperature: 0.7,
+        jsonMode: true,
+        stream: false,
+        deepThinking: false,
+      },
+      new AbortController().signal,
+    )) {
+      void _delta
+    }
+    expect(receivedBodies).toHaveLength(1)
+    expect(receivedBodies[0]?.thinking).toBeUndefined()
+    expect(receivedBodies[0]?.response_format).toEqual({ type: 'json_object' })
+
+    // 2. DeepSeek 代理遇到 422 extra_forbidden 时优先移除 thinking 并保留 response_format，且第二次调用直接跳过 thinking
+    const dsProfile: ModelProfile = {
+      ...genericProfile,
+      id: 'oa-ds-422',
+      model: 'deepseek-chat',
+    }
+    for await (const _delta of provider.stream(
+      {
+        profile: dsProfile,
+        system: 'Return JSON',
+        messages: [{ role: 'user', content: 'hi 1' }],
+        maxOutputTokens: 256,
+        temperature: 0.7,
+        jsonMode: true,
+        stream: false,
+        deepThinking: true,
+      },
+      new AbortController().signal,
+    )) {
+      void _delta
+    }
+    expect(receivedBodies).toHaveLength(3)
+    expect(receivedBodies[1]?.thinking).toEqual({ type: 'enabled' })
+    expect(receivedBodies[2]?.thinking).toBeUndefined()
+    expect(receivedBodies[2]?.response_format).toEqual({ type: 'json_object' })
+
+    // 再次调用同一目标，能力缓存命中后仅发 1 次请求（不再吃 422）
+    for await (const _delta of provider.stream(
+      {
+        profile: dsProfile,
+        system: 'Return JSON',
+        messages: [{ role: 'user', content: 'hi 2' }],
+        maxOutputTokens: 256,
+        temperature: 0.7,
+        jsonMode: true,
+        stream: false,
+        deepThinking: false,
+      },
+      new AbortController().signal,
+    )) {
+      void _delta
+    }
+    expect(receivedBodies).toHaveLength(4)
+    expect(receivedBodies[3]?.thinking).toBeUndefined()
+  })
 })

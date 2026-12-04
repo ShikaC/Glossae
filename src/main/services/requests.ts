@@ -172,7 +172,8 @@ export interface RequestPipelineOptions {
   knowledgeService?: Pick<
     KnowledgeService,
     'createAutoDraft' | 'createOrUpdateRevisionDraft' | 'lookupFeedbackEntries'
-  >
+  > &
+    Partial<Pick<KnowledgeService, 'approveDrafts' | 'getDraft'>>
   pageFetchPort?: PageFetchPort
   webSearchPort?: WebSearchPort
   getWebSearchApiKey?: () => string | null
@@ -227,10 +228,7 @@ export class RequestPipelineService {
   private readonly windowPort: WindowPort
   private readonly callbacks: RequestPipelineCallbacks
   private readonly conversationArchive?: ConversationArchiveService
-  private readonly knowledgeService?: Pick<
-    KnowledgeService,
-    'createAutoDraft' | 'createOrUpdateRevisionDraft' | 'lookupFeedbackEntries'
-  >
+  private readonly knowledgeService?: RequestPipelineOptions['knowledgeService']
   private readonly pageFetchPort?: PageFetchPort
   private readonly webSearchPort?: WebSearchPort
   private readonly getWebSearchApiKey?: () => string | null
@@ -946,6 +944,7 @@ export class RequestPipelineService {
     const startedAt = Date.now()
     const actionDef = ACTION_REGISTRY[record.actionId]
     const streamEnabled = settings.streamOutput ?? true
+    const deepThinkingEnabled = settings.deepThinking ?? false
 
     let snapshot = conv.session.contextSnapshot
     let shouldAttachImage = Boolean(
@@ -1224,6 +1223,7 @@ export class RequestPipelineService {
             temperature: profile.temperature,
             jsonMode: profile.jsonMode,
             stream: streamEnabled,
+            deepThinking: deepThinkingEnabled,
             ...(passParams.nativeWebSearch ? { enableNativeWebSearch: true } : {}),
             sessionId: conv.session.baseRequestId,
           },
@@ -1718,6 +1718,59 @@ export class RequestPipelineService {
             requestId: record.requestId,
             draft: autoDraft,
           })
+
+          // 若用户开启“高置信度自动写入术语库”，仅针对全新 explain 词条（非降级、通过原文校验、未命中已有人工词条）自动入库
+          const autoApproveEnabled = Boolean(
+            this.settingsService.getSettingsView().knowledge?.autoApproveHighConfidence,
+          )
+          if (
+            autoApproveEnabled &&
+            record.actionId === 'explain' &&
+            !finalAnswer.degraded &&
+            finalAnswer.confidence === 'high' &&
+            !finalAnswer.evidenceUnverified &&
+            autoDraft.duplicateOf === null &&
+            this.knowledgeService.approveDrafts
+          ) {
+            try {
+              const outcome = this.knowledgeService.approveDrafts([autoDraft.id], {
+                autoApproved: true,
+              })
+              if (outcome.invalid.length > 0) {
+                this.logger?.warn('knowledge', {
+                  requestId: record.requestId,
+                  code: 'E_REVIEW_INVALID',
+                  message: `高置信度词条未通过字段校验，已保留在待审核队列: ${outcome.invalid[0]?.message ?? ''}`,
+                })
+              } else if (outcome.reports.length > 0) {
+                const failedSinks = outcome.reports[0]!.results.filter(
+                  (item) => item.status !== 'ok',
+                )
+                if (failedSinks.length > 0) {
+                  this.logger?.warn('knowledge', {
+                    requestId: record.requestId,
+                    code: 'E_SINK_WRITE_FAILED',
+                    message: `高置信度词条部分存储目标待重试: ${failedSinks.map((s) => s.sink).join(',')}`,
+                  })
+                }
+                try {
+                  if (this.knowledgeService.getDraft) {
+                    record.autoDraft = this.knowledgeService.getDraft(autoDraft.id)
+                  }
+                } catch {
+                  // 忽略状态回读瞬时异常
+                }
+              }
+            } catch (approveErr) {
+              this.logger?.warn('knowledge', {
+                requestId: record.requestId,
+                code: 'E_SINK_WRITE_FAILED',
+                message: `高置信度词条自动写入失败，已保留在待审核队列: ${
+                  approveErr instanceof Error ? approveErr.message : String(approveErr)
+                }`,
+              })
+            }
+          }
         } catch (draftErr) {
           const appErr =
             draftErr instanceof GlossaeError
@@ -2008,7 +2061,14 @@ export class RequestPipelineService {
     let completionTok = 0
     let totalTok = 0
     try {
-      for await (const delta of this.providerPort.stream(req, signal)) {
+      const effectiveReq =
+        req.deepThinking === undefined
+          ? {
+              ...req,
+              deepThinking: this.settingsService.getSettingsView().deepThinking ?? false,
+            }
+          : req
+      for await (const delta of this.providerPort.stream(effectiveReq, signal)) {
         if (signal.aborted) break
         if (delta.type === 'text') {
           out += delta.text
@@ -2186,6 +2246,7 @@ export class RequestPipelineService {
 
     const settings = this.settingsService.getSettingsView()
     const streamEnabled = settings.streamOutput ?? true
+    const deepThinkingEnabled = settings.deepThinking ?? false
     const startedAt = Date.now()
     const { abortController, conversationId, requestId, instruction } = params
 
@@ -2314,6 +2375,7 @@ export class RequestPipelineService {
             temperature: profile.temperature,
             jsonMode: profile.jsonMode,
             stream: streamEnabled,
+            deepThinking: deepThinkingEnabled,
             ...(nativeFlag ? { enableNativeWebSearch: true } : {}),
             sessionId: conversationId,
           },
