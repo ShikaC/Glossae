@@ -1,6 +1,11 @@
 import path from 'node:path'
 import { createAppError, GlossaeError } from '@contracts/errors'
-import type { KnowledgeOpenState, SettingsSection, WorkspaceView } from '@contracts/types'
+import type {
+  InstalledAppInfo,
+  KnowledgeOpenState,
+  SettingsSection,
+  WorkspaceView,
+} from '@contracts/types'
 import type { PermissionPort, ProviderPort, WebSearchPort } from '@core/ports/index'
 import { validateSearchTemplate } from '@core/search/index'
 import type { CaptureService } from '../services/capture'
@@ -46,6 +51,7 @@ export interface MainIpcDependencies {
   onReviewDraftFetched?: (draftId: string) => void
   onRevisionDraftUpdated?: (draftId: string) => void
   openPath: (targetPath: string) => Promise<string>
+  listInstalledApps?: (options?: { forceRefresh?: boolean }) => Promise<InstalledAppInfo[]>
   openExternal: (url: string) => Promise<void>
   writeClipboardText: (text: string) => void
   pickDirectory: (purpose: 'obsidianVault') => Promise<string | null>
@@ -104,6 +110,11 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
           : deps.userDataDir
     await deps.openPath(target)
     return null
+  })
+
+  router.register('system:listInstalledApps', async (payload) => {
+    if (!deps.listInstalledApps) return []
+    return deps.listInstalledApps(payload)
   })
 
   router.register('shell:openExternal', async ({ url }) => {
@@ -522,9 +533,19 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
     return null
   })
 
-  router.register('conversations:clear', () => {
-    deps.requestPipeline?.cancelWorkspaceChat()
-    deps.conversationArchive?.clearAll()
+  router.register('conversations:clear', (payload) => {
+    const scope = payload?.scope ?? 'active'
+    if (scope === 'archived') {
+      const archivedIds = (deps.conversationArchive?.listSummaries({ archived: true }) ?? []).map(
+        (item) => item.id,
+      )
+      for (const convId of archivedIds) {
+        deps.requestPipeline?.cancelWorkspaceChat(convId)
+      }
+    } else {
+      deps.requestPipeline?.cancelWorkspaceChat()
+    }
+    deps.conversationArchive?.clearAll(scope)
     return null
   })
 

@@ -12,6 +12,7 @@ import {
   writeImageDataUrlToClipboard,
 } from './platform/capture'
 import { ElectronHotkeyAdapter } from './platform/hotkey'
+import { listInstalledApps } from './platform/installed-apps'
 import { GutenOcrAdapter } from './platform/ocr'
 import { SafePageFetchAdapter } from './platform/page-fetch'
 import { ElectronPermissionAdapter } from './platform/permission'
@@ -52,19 +53,31 @@ let searchViewController: SearchViewController | null = null
 let captureServiceRef: CaptureService | null = null
 let knowledgeServiceRef: KnowledgeService | null = null
 let requestPipelineRef: RequestPipelineService | null = null
+let settingsServiceRef: SettingsService | null = null
 let toolbarAppWatchTimer: ReturnType<typeof setInterval> | null = null
 let prewarmTimer: ReturnType<typeof setTimeout> | null = null
 let pendingSecondInstanceOpen = false
 let quitCleanupFinished = false
+
+function openPrimaryAppWindow(): void {
+  if (!windowManager) return
+  const view = settingsServiceRef?.getSettingsView()
+  if (view && (!view.onboardingCompleted || !view.activeProfileId)) {
+    windowManager.openSettings('general')
+    return
+  }
+  windowManager.openWorkspace({ view: 'conversations' })
+}
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 
 if (!hasSingleInstanceLock) {
   app.quit()
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, commandLine) => {
+    if (commandLine.includes('--silent')) return
     if (windowManager) {
-      windowManager.openWorkspace({ view: 'conversations' })
+      openPrimaryAppWindow()
     } else {
       pendingSecondInstanceOpen = true
     }
@@ -121,7 +134,7 @@ if (!hasSingleInstanceLock) {
 
   app.on('activate', (_event, hasVisibleWindows) => {
     if (!hasVisibleWindows) {
-      windowManager?.openWorkspace({ view: 'conversations' })
+      openPrimaryAppWindow()
     }
   })
 }
@@ -223,12 +236,13 @@ function bootstrapMainProcess(): void {
     onRuntimeConfigChanged: (runtimeConfig) => {
       windowManager?.broadcastRuntimeConfig(runtimeConfig)
     },
-    onLaunchAtLoginChanged: (enabled) => {
+    onLaunchAtLoginChanged: (enabled, silentLaunch) => {
       try {
         if (process.platform === 'win32') {
           app.setLoginItemSettings({
             openAtLogin: enabled,
             path: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath,
+            ...(silentLaunch ? { args: ['--silent'] } : { args: [] }),
           })
         } else {
           app.setLoginItemSettings({ openAtLogin: enabled })
@@ -247,6 +261,7 @@ function bootstrapMainProcess(): void {
   })
 
   // 启动时立即同步持久化主题到 Electron 原生窗口主题
+  settingsServiceRef = settingsService
   nativeTheme.themeSource = settingsService.getSettingsView().theme
 
   const providerPort = new CompositeProviderAdapter({
@@ -723,6 +738,7 @@ function bootstrapMainProcess(): void {
     onRevisionDraftUpdated: (draftId) => {
       windowManager?.rebindReviewIfMatching(draftId)
     },
+    listInstalledApps,
     ...platformHelpers,
     logger,
   })
@@ -827,13 +843,17 @@ function bootstrapMainProcess(): void {
     }
   }
 
-  // 首次启动引导或尚未配置模型档案时打开设置窗口；若初始化期间收到二次启动唤醒则直接打开主工作台
+  // 首次启动引导或尚未配置模型档案时打开设置窗口；开启静默启动时驻留菜单栏/托盘，否则直接打开主工作台
   const initialView = settingsService.getSettingsView()
-  if (pendingSecondInstanceOpen) {
+  const openedSilently = initialView.silentLaunch || process.argv.includes('--silent')
+  if (!initialView.onboardingCompleted || !initialView.activeProfileId) {
+    pendingSecondInstanceOpen = false
+    windowManager.openSettings('general')
+  } else if (pendingSecondInstanceOpen) {
     pendingSecondInstanceOpen = false
     windowManager.openWorkspace({ view: 'conversations' })
-  } else if (!initialView.onboardingCompleted || !initialView.activeProfileId) {
-    windowManager.openSettings('general')
+  } else if (!openedSilently) {
+    windowManager.openWorkspace({ view: 'conversations' })
   }
   windowManager.syncMacDockVisibility({ immediate: true })
 

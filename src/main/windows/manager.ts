@@ -1238,7 +1238,10 @@ export class WindowManager {
           win.webContents.send(msg.channel, msg.payload)
         }
       }
-      if (surface === 'settings' && queue.every((m) => m.channel !== 'settings:navigate')) {
+      if (
+        surface === 'settings' &&
+        queue.every((m) => m.channel !== 'settings:navigate' && m.channel !== 'workspace:navigate')
+      ) {
         win.webContents.send('settings:navigate', { section: this.currentSettingsSection })
       }
       if (surface === 'knowledge' && queue.every((m) => m.channel !== 'knowledge:init')) {
