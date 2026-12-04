@@ -250,7 +250,10 @@ async function getMacFrontmostWindowFallback(): Promise<WindowInfo | null> {
 }
 
 async function activateMacWindow(handle: NativeWindowHandle): Promise<boolean> {
-  // 先通过 kill(pid, 0) 检查来源进程是否仍存活，避免激活已关闭应用
+  if (!Number.isInteger(handle.pid) || handle.pid <= 0) {
+    return false
+  }
+  // 先通过 kill(pid, 0) 检查来源进程是否仍存活，避免激活已关闭应用或向 pid <= 0 误发进程组信号
   try {
     process.kill(handle.pid, 0)
   } catch {
@@ -281,6 +284,9 @@ async function activateMacWindow(handle: NativeWindowHandle): Promise<boolean> {
 }
 
 async function activateWin32Window(handle: NativeWindowHandle): Promise<boolean> {
+  if (!Number.isInteger(handle.windowId) || handle.windowId <= 0) {
+    return false
+  }
   const psScript = `
     $hwnd = [IntPtr]${Math.trunc(handle.windowId)}
     Add-Type @"

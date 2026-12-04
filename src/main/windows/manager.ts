@@ -1204,15 +1204,32 @@ export class WindowManager {
     }
     this.singleWindows.set(surface, entry)
 
-    // 外壳窗口严格阻断任意导航，外部 http/https 链接交由默认浏览器打开
-    win.webContents.on('will-navigate', (event, targetUrl) => {
-      if (
-        this.options.isDev &&
-        this.options.rendererDevUrl &&
-        targetUrl.startsWith(this.options.rendererDevUrl)
-      ) {
-        return
+    // 外壳窗口严格阻断任意导航、重定向、子帧导航与 <webview> 挂载，开发态按严格 origin 放行本地 dev server
+    const isAllowedDevNav = (targetUrl: string): boolean => {
+      if (!this.options.isDev || !this.options.rendererDevUrl) return false
+      try {
+        return new URL(targetUrl).origin === new URL(this.options.rendererDevUrl).origin
+      } catch {
+        return false
       }
+    }
+
+    win.webContents.on('will-navigate', (event, targetUrl) => {
+      if (!isAllowedDevNav(targetUrl)) {
+        event.preventDefault()
+      }
+    })
+    win.webContents.on('will-redirect', (event, targetUrl) => {
+      if (!isAllowedDevNav(targetUrl)) {
+        event.preventDefault()
+      }
+    })
+    win.webContents.on('will-frame-navigate', (event) => {
+      if (event.url && !isAllowedDevNav(event.url)) {
+        event.preventDefault()
+      }
+    })
+    win.webContents.on('will-attach-webview', (event) => {
       event.preventDefault()
     })
 

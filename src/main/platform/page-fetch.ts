@@ -44,18 +44,40 @@ function isBlockedIpv4(ip: string): boolean {
   return false
 }
 
-function extractIpv4FromMappedIpv6(ipv6: string): string | null {
-  const lower = ipv6.toLowerCase()
-  const dotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(lower)
-  if (dotted?.[1]) return dotted[1]
-  // Node.js WHATWG URL 会将 [::ffff:127.0.0.1] 规范化为 ::ffff:7f00:1
-  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(lower)
-  if (hex?.[1] && hex[2]) {
-    const hi = Number.parseInt(hex[1], 16)
-    const lo = Number.parseInt(hex[2], 16)
-    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+/**
+ * 将任意合法 IPv6 字符串（含 :: 压缩与嵌入式 IPv4 尾部）完整展开为 8 个 16-bit hextet。
+ */
+function expandIpv6ToHextets(rawIpv6: string): number[] | null {
+  let ip = rawIpv6.toLowerCase()
+  const lastColon = ip.lastIndexOf(':')
+  if (lastColon !== -1 && ip.slice(lastColon + 1).includes('.')) {
+    const v4Part = ip.slice(lastColon + 1)
+    const octets = v4Part.split('.').map((p) => Number.parseInt(p, 10))
+    if (octets.length !== 4 || octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+      return null
+    }
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16)
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16)
+    ip = `${ip.slice(0, lastColon)}:${hi}:${lo}`
   }
-  return null
+
+  const sides = ip.split('::')
+  if (sides.length > 2) return null
+  const leftParts = sides[0] ? sides[0].split(':').filter(Boolean) : []
+  const rightParts = sides[1] ? sides[1].split(':').filter(Boolean) : []
+  if (sides.length === 1 && leftParts.length !== 8) return null
+  const missing = 8 - (leftParts.length + rightParts.length)
+  if (missing < 0) return null
+
+  const allParts = [...leftParts, ...Array.from({ length: missing }, () => '0'), ...rightParts]
+  if (allParts.length !== 8) return null
+  const nums = allParts.map((h) => Number.parseInt(h, 16))
+  if (nums.some((n) => Number.isNaN(n) || n < 0 || n > 0xffff)) return null
+  return nums
+}
+
+function hextetsToIpv4(hi: number, lo: number): string {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
 }
 
 export function isBlockedIpAddress(rawIp: string): boolean {
@@ -69,18 +91,37 @@ export function isBlockedIpAddress(rawIp: string): boolean {
     return isBlockedIpv4(ip)
   }
   if (ipVersion === 6) {
-    if (ip === '::' || ip === '::1') return true
-    const mappedV4 = extractIpv4FromMappedIpv6(ip)
-    if (mappedV4) return isBlockedIpv4(mappedV4)
-    const firstHextet = ip.split(':')[0] ?? ''
-    if (firstHextet) {
-      const value = Number.parseInt(firstHextet, 16)
-      if (!Number.isNaN(value)) {
-        if ((value & 0xfe00) === 0xfc00) return true
-        if ((value & 0xffc0) === 0xfe80) return true
-        if ((value & 0xff00) === 0xff00) return true
+    const h = expandIpv6ToHextets(ip)
+    if (!h) return true
+    const allZeroPrefix6 =
+      h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0
+    // :: 与 ::1（含 0:0:0:0:0:0:0:1 未压缩形式）
+    if (allZeroPrefix6 && h[6] === 0 && (h[7] === 0 || h[7] === 1)) return true
+    // IPv4-compatible ::0.0.0.0/96（例如 ::127.0.0.1）
+    if (allZeroPrefix6) {
+      return isBlockedIpv4(hextetsToIpv4(h[6]!, h[7]!))
+    }
+    // IPv4-mapped ::ffff:0:0/96
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
+      return isBlockedIpv4(hextetsToIpv4(h[6]!, h[7]!))
+    }
+    // NAT64 well-known 64:ff9b::/96 与 local-use 64:ff9b:1::/48
+    if (h[0] === 0x0064 && h[1] === 0xff9b) {
+      if (h[2] === 1) return true
+      if (h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+        return isBlockedIpv4(hextetsToIpv4(h[6]!, h[7]!))
       }
     }
+    // 6to4 2002::/16（内嵌 IPv4 位于 h[1], h[2]）
+    if (h[0] === 0x2002) {
+      return isBlockedIpv4(hextetsToIpv4(h[1]!, h[2]!))
+    }
+    // ULA fc00::/7、链路本地 fe80::/10、已废弃站点本地 fec0::/10、多播 ff00::/8
+    const first = h[0]!
+    if ((first & 0xfe00) === 0xfc00) return true
+    if ((first & 0xffc0) === 0xfe80) return true
+    if ((first & 0xffc0) === 0xfec0) return true
+    if ((first & 0xff00) === 0xff00) return true
     return false
   }
   return false

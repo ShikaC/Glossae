@@ -139,10 +139,31 @@ if (!hasSingleInstanceLock) {
   })
 }
 
+function resolveSafeDevRendererUrl(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl) return undefined
+  try {
+    const parsed = new URL(rawUrl)
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === 'localhost' ||
+        parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === '::1')
+    ) {
+      return parsed.toString()
+    }
+  } catch {
+    // 非法 URL 一律忽略，回退本地打包资源
+  }
+  return undefined
+}
+
 function bootstrapMainProcess(): void {
   const userDataDir = app.getPath('userData')
   const appVersion = app.getVersion()
-  const isDev = Boolean(process.env.ELECTRON_RENDERER_URL)
+  const rendererDevUrl = !app.isPackaged
+    ? resolveSafeDevRendererUrl(process.env.ELECTRON_RENDERER_URL)
+    : undefined
+  const isDev = Boolean(rendererDevUrl)
 
   const logger = new StructuredLogger(path.join(userDataDir, 'logs'), appVersion)
   const secretPort = new ElectronSecretAdapter()
@@ -210,7 +231,7 @@ function bootstrapMainProcess(): void {
   windowManager = new WindowManager({
     preloadPath: resolvePreloadPath(__dirname),
     rendererHtmlPath: resolveRendererHtmlPath(__dirname),
-    rendererDevUrl: process.env.ELECTRON_RENDERER_URL,
+    rendererDevUrl,
     isDev,
     logger,
   })
@@ -478,6 +499,8 @@ function bootstrapMainProcess(): void {
     onPageSelection: (snapshot, pageUrl) => {
       selectionService.handleSelectionDetected(snapshot, null, { pageUrl })
     },
+    isDev,
+    allowLoopbackForTest: isE2eHooksEnabled,
     logger,
   })
 

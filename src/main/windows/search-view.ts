@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { BrowserWindow, session, WebContentsView, type WebContents } from 'electron'
 import type { Rect, SearchState, SelectionSnapshot } from '@contracts/types'
+import { isBlockedPrivateHost } from '../platform/page-fetch'
 import type { StructuredLogger } from '../services/logger'
 import { isSafeExternalUrl } from './manager'
 
@@ -17,9 +18,13 @@ export const SEARCH_PARTITION = 'persist:search'
 export const SEARCH_TOP_BAR_HEIGHT = 48
 const MAX_EXTRACTED_HTML_CHARS = 2 * 1024 * 1024
 
+const SEARCH_ISOLATED_WORLD_ID = 999
+
 export interface SearchViewControllerOptions {
   onStatePatch: (patch: Partial<SearchState>) => void
   onPageSelection: (snapshot: SelectionSnapshot, pageUrl?: string) => void
+  isDev?: boolean
+  allowLoopbackForTest?: boolean
   logger?: StructuredLogger
 }
 
@@ -28,6 +33,8 @@ let downloadHookInstalled = false
 export class SearchViewController {
   private readonly onStatePatch: (patch: Partial<SearchState>) => void
   private readonly onPageSelection: (snapshot: SelectionSnapshot, pageUrl?: string) => void
+  private readonly isDev: boolean
+  private readonly allowLoopbackForTest: boolean
   private readonly logger?: StructuredLogger
   private view: WebContentsView | null = null
   private attachedWindow: BrowserWindow | null = null
@@ -39,7 +46,26 @@ export class SearchViewController {
   constructor(options: SearchViewControllerOptions) {
     this.onStatePatch = options.onStatePatch
     this.onPageSelection = options.onPageSelection
+    this.isDev = Boolean(options.isDev)
+    this.allowLoopbackForTest = Boolean(options.allowLoopbackForTest)
     this.logger = options.logger
+  }
+
+  private isAllowedNavigationUrl(rawUrl: string): boolean {
+    if (!isSafeExternalUrl(rawUrl)) return false
+    try {
+      const parsed = new URL(rawUrl)
+      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+      if (
+        this.allowLoopbackForTest &&
+        (host === '127.0.0.1' || host === 'localhost' || host === '::1')
+      ) {
+        return true
+      }
+      return !isBlockedPrivateHost(host)
+    } catch {
+      return false
+    }
   }
 
   private ensureDownloadPolicy(): void {
@@ -75,6 +101,9 @@ export class SearchViewController {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
+        devTools: this.isDev,
+        webviewTag: false,
+        navigateOnDragDrop: false,
       },
     })
 
@@ -89,6 +118,12 @@ export class SearchViewController {
   }
 
   async loadUrl(win: BrowserWindow, url: string): Promise<void> {
+    if (!this.isAllowedNavigationUrl(url)) {
+      this.overlayMode = true
+      this.syncBounds()
+      this.onStatePatch({ loading: false, failed: true, reason: 'load', url, lastUrl: url })
+      return
+    }
     const view = this.attachToWindow(win)
     this.lastAttemptedUrl = url
     this.overlayMode = false
@@ -221,9 +256,9 @@ export class SearchViewController {
   }
 
   private bindWebContentsEvents(win: BrowserWindow, wc: WebContents): void {
-    // target=_blank 与 window.open 在同一视图内打开（AC-21）
+    // target=_blank 与 window.open 在同一视图内打开（AC-21），且拦截内网与非法协议地址
     wc.setWindowOpenHandler(({ url }) => {
-      if (isSafeExternalUrl(url) && !wc.isDestroyed()) {
+      if (this.isAllowedNavigationUrl(url) && !wc.isDestroyed()) {
         this.overlayMode = false
         this.syncBounds()
         void wc.loadURL(url)
@@ -231,21 +266,24 @@ export class SearchViewController {
       return { action: 'deny' }
     })
 
-    // 仅允许 http 与 https 导航、重定向与子帧导航
+    // 仅允许公网 http/https 导航、重定向与子帧导航（测试模式放行本机回环）
     wc.on('will-navigate', (event, targetUrl) => {
-      if (!isSafeExternalUrl(targetUrl)) {
+      if (!this.isAllowedNavigationUrl(targetUrl)) {
         event.preventDefault()
       }
     })
     wc.on('will-redirect', (event, targetUrl) => {
-      if (!isSafeExternalUrl(targetUrl)) {
+      if (!this.isAllowedNavigationUrl(targetUrl)) {
         event.preventDefault()
       }
     })
     wc.on('will-frame-navigate', (event) => {
-      if (event.url && event.url !== 'about:blank' && !isSafeExternalUrl(event.url)) {
+      if (event.url && event.url !== 'about:blank' && !this.isAllowedNavigationUrl(event.url)) {
         event.preventDefault()
       }
+    })
+    wc.on('will-attach-webview', (event) => {
+      event.preventDefault()
     })
 
     const syncNavigationMeta = () => {
@@ -333,8 +371,11 @@ export class SearchViewController {
     }
 
     try {
-      const result = (await targetWc.executeJavaScript(
-        `(() => {
+      const result = (await targetWc.executeJavaScriptInIsolatedWorld(
+        SEARCH_ISOLATED_WORLD_ID,
+        [
+          {
+            code: `(() => {
           const sel = window.getSelection();
           if (!sel || sel.isCollapsed) return null;
           const text = sel.toString().trim();
@@ -348,7 +389,9 @@ export class SearchViewController {
             url: location.href || '',
           };
         })()`,
-        true,
+          },
+        ],
+        false,
       )) as {
         text: string
         rect: Rect | null
@@ -410,8 +453,11 @@ export class SearchViewController {
     if (!wc || wc.isDestroyed()) {
       throw new Error('搜索页面视图尚未就绪')
     }
-    const payload = (await wc.executeJavaScript(
-      `(() => {
+    const payload = (await wc.executeJavaScriptInIsolatedWorld(
+      SEARCH_ISOLATED_WORLD_ID,
+      [
+        {
+          code: `(() => {
         const root = document.documentElement;
         if (!root) return { html: '', url: location.href || '', title: document.title || '' };
         const clone = root.cloneNode(true);
@@ -453,6 +499,8 @@ export class SearchViewController {
           title: document.title || '',
         };
       })()`,
+        },
+      ],
       false,
     )) as { html: string; url: string; title: string }
     return payload

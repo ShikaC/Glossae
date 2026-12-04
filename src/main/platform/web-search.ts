@@ -125,6 +125,7 @@ export class HybridWebSearchAdapter implements WebSearchPort {
     const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`
     const response = await this.fetchImpl(url, {
       method: 'GET',
+      redirect: 'error',
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -155,6 +156,7 @@ export class HybridWebSearchAdapter implements WebSearchPort {
     const url = `${trimmed}/search?q=${encodeURIComponent(query)}&format=json`
     const response = await this.fetchImpl(url, {
       method: 'GET',
+      redirect: 'error',
       headers: {
         Accept: 'application/json',
         'User-Agent': 'Glossae/1.0',
