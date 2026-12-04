@@ -123,12 +123,14 @@ function toHalfwidthPunctuation(input: string): string {
  * 4. 仅将拉丁字母转为小写，中文保持原样
  */
 export function normalizeTerm(raw: string): string {
-  const halfwidth = toHalfwidthPunctuation(raw)
+  const halfwidth = toHalfwidthPunctuation(raw.normalize('NFKC'))
   const collapsed = halfwidth.trim().replace(/\s+/g, ' ')
-  const stripped = collapsed
-    .replace(/^[\p{P}\p{S}]+/u, '')
-    .replace(/[\p{P}\p{S}]+$/u, '')
-    .trim()
+  // 剥离首尾标点/符号，同时保留紧跟字母数字的编程语言后缀（如 C++ / C# / F#）
+  const stripLeading = collapsed.replace(/^[\p{P}\p{S}]+/u, '')
+  const stripTrailingNonTech = stripLeading.replace(/[^\p{L}\p{N}+#]+$/u, '')
+  const stripped = /[\p{L}\p{N}][+#]+$/u.test(stripTrailingNonTech)
+    ? stripTrailingNonTech.trim()
+    : stripTrailingNonTech.replace(/[+#]+$/u, '').trim()
   return stripped.replace(/[A-Z]/g, (ch) => ch.toLowerCase())
 }
 

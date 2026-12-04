@@ -271,7 +271,15 @@ function bisectOversizedText(text: string, maxTokens: number): string[] {
     if (!left || !right) {
       const hardLeft = chars.slice(0, mid).join('').trim()
       const hardRight = chars.slice(mid).join('').trim()
-      if (hardLeft) queue.unshift(hardRight)
+      if (
+        (!hardLeft && !hardRight) ||
+        hardLeft.length >= item.length ||
+        hardRight.length >= item.length
+      ) {
+        out.push(item)
+        continue
+      }
+      if (hardRight) queue.unshift(hardRight)
       if (hardLeft) queue.unshift(hardLeft)
     } else {
       queue.unshift(right)

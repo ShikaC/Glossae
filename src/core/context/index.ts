@@ -160,7 +160,10 @@ export function estimateTokens(text: string): number {
   const cjk = (text.match(/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) ?? []).length
   const latin = text.replace(/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/g, ' ')
   const words = latin.split(/\s+/).filter(Boolean).length
-  return Math.ceil(cjk * 0.9 + words * 1.3)
+  const nonCjkChars = latin.replace(/\s+/g, '').length
+  // 叠加字符密度下界，防止无空格长 JSON / Base64 / 压缩脚本被严重低估
+  const nonCjkTokens = Math.max(words * 1.3, nonCjkChars / 4)
+  return Math.ceil(cjk * 0.9 + nonCjkTokens)
 }
 
 /**

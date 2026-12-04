@@ -44,7 +44,11 @@ function normalizePunctuationAndWhitespace(input: string): string {
  * 收集允许参与证据校验的已启用语境文本池。
  * 禁用层的数据虽保留在快照中，严禁参与匹配。
  */
-export function collectEnabledEvidenceCorpus(snapshot: ContextSnapshot): string[] {
+export function collectEnabledEvidenceCorpus(
+  snapshot: ContextSnapshot,
+  options?: { includeDocumentText?: boolean },
+): string[] {
+  const includeDoc = options?.includeDocumentText ?? true
   const sources: string[] = []
   if (snapshot.selection.trim()) {
     sources.push(snapshot.selection)
@@ -55,7 +59,7 @@ export function collectEnabledEvidenceCorpus(snapshot: ContextSnapshot): string[
   if (snapshot.layers.l2 && snapshot.surrounding?.trim()) {
     sources.push(snapshot.surrounding)
   }
-  if (snapshot.layers.l4 && snapshot.documentText?.trim()) {
+  if (includeDoc && snapshot.layers.l4 && snapshot.documentText?.trim()) {
     sources.push(snapshot.documentText)
   }
   return sources

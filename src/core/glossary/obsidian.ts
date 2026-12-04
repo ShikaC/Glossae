@@ -90,7 +90,7 @@ function parseYamlScalar(raw: string): { ok: true; value: unknown } | { ok: fals
 }
 
 function parseSimpleYamlMap(yamlText: string): Record<string, unknown> | null {
-  const result: Record<string, unknown> = {}
+  const result = Object.create(null) as Record<string, unknown>
   const lines = yamlText.split('\n')
   let activeListKey: string | null = null
 
@@ -116,6 +116,9 @@ function parseSimpleYamlMap(yamlText: string): Record<string, unknown> | null {
     }
 
     const key = keyMatch[1]!
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      return null
+    }
     const rest = (keyMatch[2] ?? '').trim()
     if (rest === '') {
       // 可能是多行列表的起始键，若后续没有列表项则视作 null

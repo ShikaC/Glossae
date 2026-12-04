@@ -11,6 +11,13 @@ const VALID_CONFIDENCES = new Set<Confidence>(['high', 'medium', 'low'])
 const NULL_LIKE_TAG_RE = /^(null|none|n\/a|nil|undefined|无|暂无)$/i
 
 function normalizeOptionalMetadataTag(raw: unknown): string | null {
+  if (Array.isArray(raw)) {
+    const parts = raw
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0 && !NULL_LIKE_TAG_RE.test(item))
+    return parts.length > 0 ? parts.join(' / ') : null
+  }
   if (typeof raw !== 'string') return null
   const trimmed = raw.trim()
   if (!trimmed || NULL_LIKE_TAG_RE.test(trimmed)) return null
@@ -36,11 +43,14 @@ function normalizeParsedObject(
   }
 
   const defaultKind = ACTION_REGISTRY[actionId].defaultKind ?? 'term'
-  const rawKind = typeof obj.kind === 'string' ? (obj.kind as AnswerKind) : defaultKind
+  const rawKind =
+    typeof obj.kind === 'string' ? (obj.kind.trim().toLowerCase() as AnswerKind) : defaultKind
   const kind: AnswerKind = VALID_KINDS.has(rawKind) ? rawKind : defaultKind
 
   const rawConfidence =
-    typeof obj.confidence === 'string' ? (obj.confidence as Confidence) : 'medium'
+    typeof obj.confidence === 'string'
+      ? (obj.confidence.trim().toLowerCase() as Confidence)
+      : 'medium'
   const confidence: Confidence = VALID_CONFIDENCES.has(rawConfidence) ? rawConfidence : 'medium'
 
   const title =
@@ -77,16 +87,88 @@ function normalizeParsedObject(
 }
 
 /**
- * 尝试剥离 Markdown 围栏与首尾解释文字，提取最外层 JSON 对象文本。
+ * 按 JSON 字符串转义规则扫描最外层括号配对的 `{ ... }` 对象片段，
+ * 避免内嵌 Markdown 代码块（```...```）或字段文本中的花括号导致截断。
+ */
+function extractBalancedJsonObjects(text: string): string[] {
+  const results: string[] = []
+  let depth = 0
+  let start = -1
+  let inString = false
+  let escaped = false
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+
+    if (ch === '"') {
+      inString = true
+      continue
+    }
+
+    if (ch === '{') {
+      if (depth === 0) {
+        start = i
+      }
+      depth += 1
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1
+        if (depth === 0 && start !== -1) {
+          results.push(text.slice(start, i + 1).trim())
+          start = -1
+        }
+      }
+    }
+  }
+
+  return results
+}
+
+/**
+ * 尝试剥离外层 Markdown 围栏与首尾解释文字，提取可解析的最外层 JSON 对象文本。
  */
 export function repairRawJsonLocally(rawText: string): string | null {
   let candidate = rawText.trim()
   if (!candidate) return null
 
-  // 去除 ```json ... ``` 或 ``` ... ``` 代码块围栏
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(candidate)
-  if (fenced && fenced[1]) {
-    candidate = fenced[1].trim()
+  // 仅剥离包裹整段输出的首尾 ```json ... ``` 围栏，避免非贪婪正则误截断 JSON 字符串内嵌代码块
+  if (/^```(?:json)?\s*(?:\r?\n|$)/i.test(candidate) && /```\s*$/.test(candidate)) {
+    candidate = candidate
+      .replace(/^```(?:json)?\s*(?:\r?\n)?/i, '')
+      .replace(/(?:\r?\n)?\s*```\s*$/, '')
+      .trim()
+  }
+
+  const balanced = extractBalancedJsonObjects(candidate)
+  if (balanced.length > 0) {
+    let firstValidObj: string | null = null
+    for (const slice of balanced) {
+      try {
+        const parsed = JSON.parse(slice) as unknown
+        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+          if (typeof (parsed as Record<string, unknown>).coreMeaning === 'string') {
+            return slice
+          }
+          if (!firstValidObj) {
+            firstValidObj = slice
+          }
+        }
+      } catch {
+        // 尝试下一个括号配对片段
+      }
+    }
+    if (firstValidObj) return firstValidObj
+    return balanced[0]!
   }
 
   const firstBrace = candidate.indexOf('{')

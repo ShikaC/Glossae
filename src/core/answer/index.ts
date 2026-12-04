@@ -152,15 +152,21 @@ function scanJsonStringLiteral(
       if (ch === 'n') out += '\n'
       else if (ch === 'r') out += '\r'
       else if (ch === 't') out += '\t'
+      else if (ch === 'b') out += '\b'
+      else if (ch === 'f') out += '\f'
       else if (ch === '"' || ch === '\\' || ch === '/') out += ch
       else if (ch === 'u') {
+        const remaining = rawBuffer.length - (i + 1)
         const hex = rawBuffer.slice(i + 1, i + 5)
         if (/^[0-9a-fA-F]{4}$/.test(hex)) {
           out += String.fromCharCode(parseInt(hex, 16))
           i += 4
-        } else {
-          // Unicode 转义尚未完整到达，停在已完整解析的位置等待后续 chunk
+        } else if (remaining < 4 && /^[0-9a-fA-F]*$/.test(hex)) {
+          // 仅在剩余字符不足 4 位且当前均为合法十六进制前缀时等待后续 chunk
           return { value: out, closed: false, endIndex: i }
+        } else {
+          // 模型输出非法 \u 转义时按字面保留，避免后续整个流式预览永久冻结
+          out += '\\u'
         }
       } else {
         out += ch
