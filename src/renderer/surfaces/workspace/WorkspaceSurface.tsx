@@ -73,6 +73,14 @@ export function WorkspaceSurface() {
   const selectedIdRef = useRef<string | null>(null)
   const detailLoadSeqRef = useRef(0)
   const hasExplicitNavigationRef = useRef(false)
+  const earlyStreamBufferRef = useRef(new Map<string, { text: string; reasoning: string }>())
+  const settledStreamRef = useRef(
+    new Map<
+      string,
+      | { kind: 'done'; conversation: ArchivedConversationRecord }
+      | { kind: 'error'; error: AppError }
+    >(),
+  )
 
   const selectConversationId = useCallback((nextId: string | null) => {
     // 同步更新 ref，避免同一事件循环内立即触发的 loadConversationDetail 读到旧 selectedId 而误丢弃详情
@@ -159,16 +167,36 @@ export function WorkspaceSurface() {
     })
 
     const unsubWsDelta = window.glossae.on('workspace:aiDelta', (payload) => {
+      let matched = false
       setStreamingState((prev) => {
         if (!prev || prev.requestId !== payload.requestId) return prev
+        matched = true
         if (payload.type === 'text') {
           return { ...prev, rawTextBuffer: prev.rawTextBuffer + payload.text }
         }
         return { ...prev, reasoningBuffer: prev.reasoningBuffer + payload.text }
       })
+      if (!matched) {
+        const buf = earlyStreamBufferRef.current.get(payload.requestId) ?? {
+          text: '',
+          reasoning: '',
+        }
+        if (payload.type === 'text') buf.text += payload.text
+        else buf.reasoning += payload.text
+        earlyStreamBufferRef.current.set(payload.requestId, buf)
+      }
     })
 
     const unsubWsDone = window.glossae.on('workspace:aiDone', (payload) => {
+      earlyStreamBufferRef.current.delete(payload.requestId)
+      settledStreamRef.current.set(payload.requestId, {
+        kind: 'done',
+        conversation: payload.conversation,
+      })
+      if (settledStreamRef.current.size > 32) {
+        const oldestKey = settledStreamRef.current.keys().next().value
+        if (oldestKey) settledStreamRef.current.delete(oldestKey)
+      }
       setStreamingState((prev) => (prev?.requestId === payload.requestId ? null : prev))
       setActiveConversation((prev) =>
         selectedIdRef.current === payload.conversationId ? payload.conversation : prev,
@@ -176,6 +204,15 @@ export function WorkspaceSurface() {
     })
 
     const unsubWsError = window.glossae.on('workspace:aiError', (payload) => {
+      earlyStreamBufferRef.current.delete(payload.requestId)
+      settledStreamRef.current.set(payload.requestId, {
+        kind: 'error',
+        error: payload.error,
+      })
+      if (settledStreamRef.current.size > 32) {
+        const oldestKey = settledStreamRef.current.keys().next().value
+        if (oldestKey) settledStreamRef.current.delete(oldestKey)
+      }
       setStreamingState((prev) =>
         prev && prev.requestId === payload.requestId ? { ...prev, error: payload.error } : prev,
       )
@@ -289,12 +326,35 @@ export function WorkspaceSurface() {
         instruction: params.instruction,
         enableWebSearch: params.enableWebSearch,
       })
+      const earlySettled = settledStreamRef.current.get(res.requestId)
+      if (earlySettled) {
+        settledStreamRef.current.delete(res.requestId)
+        earlyStreamBufferRef.current.delete(res.requestId)
+        if (earlySettled.kind === 'done') {
+          setStreamingState(null)
+          if (selectedIdRef.current === res.conversationId) {
+            setActiveConversation(earlySettled.conversation)
+          }
+          return true
+        }
+        setStreamingState({
+          conversationId: res.conversationId,
+          requestId: res.requestId,
+          promptText: params.instruction,
+          rawTextBuffer: '',
+          reasoningBuffer: '',
+          error: earlySettled.error,
+        })
+        return true
+      }
+      const earlyDelta = earlyStreamBufferRef.current.get(res.requestId)
+      earlyStreamBufferRef.current.delete(res.requestId)
       setStreamingState({
         conversationId: res.conversationId,
         requestId: res.requestId,
         promptText: params.instruction,
-        rawTextBuffer: '',
-        reasoningBuffer: '',
+        rawTextBuffer: earlyDelta?.text ?? '',
+        reasoningBuffer: earlyDelta?.reasoning ?? '',
         error: null,
       })
       return true

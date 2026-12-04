@@ -374,6 +374,7 @@ export function ReviewSurface() {
 
   async function handleApprove(): Promise<void> {
     if (!draft || draft.status !== 'draft') return
+    const targetDraftId = draft.id
     setBusy(true)
     setFieldError(null)
     try {
@@ -381,13 +382,16 @@ export function ReviewSurface() {
       let latest: DraftEntryView | null = draft
       if (pendingSaveRef.current) {
         const awaited = await pendingSaveRef.current
+        if (activeDraftIdRef.current !== targetDraftId) return
         if (awaited) latest = awaited
       }
       if (dirtyRef.current) {
         latest = await persistDraftEdits()
+        if (activeDraftIdRef.current !== targetDraftId) return
       }
       if (!latest) return
       const res = await window.glossae.invoke('knowledge:approve', { draftIds: [latest.id] })
+      if (activeDraftIdRef.current !== targetDraftId) return
       if (res.invalid.length > 0) {
         setFieldError(res.invalid[0]!)
         showToast(res.invalid[0]!.message)
@@ -397,10 +401,11 @@ export function ReviewSurface() {
         const report = res.reports[0]!
         setSinkReport(report)
         const refreshed = await window.glossae.invoke('draft:get', { draftId: latest.id })
+        if (activeDraftIdRef.current !== targetDraftId) return
         applyDraftToForm(refreshed)
         const okCount = report.results.filter((r) => r.status === 'ok').length
         const total = report.results.length
-        const allOk = okCount === total
+        const allOk = total > 0 && okCount === total
         const editingExisting = Boolean(refreshed.editingEntryId)
         showToast(
           allOk
@@ -420,6 +425,7 @@ export function ReviewSurface() {
         }
       }
     } catch (err) {
+      if (activeDraftIdRef.current !== targetDraftId) return
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '确认写入失败' : 'Approve failed'))
     } finally {
@@ -429,13 +435,16 @@ export function ReviewSurface() {
 
   async function handleReject(): Promise<void> {
     if (!draft) return
+    const targetDraftId = draft.id
+    const wasEditingExisting = Boolean(draft.editingEntryId)
     setBusy(true)
     try {
-      const updated = await window.glossae.invoke('draft:reject', { draftId: draft.id })
+      const updated = await window.glossae.invoke('draft:reject', { draftId: targetDraftId })
+      if (activeDraftIdRef.current !== targetDraftId) return
       applyDraftToForm(updated)
       setSinkReport(null)
       showToast(
-        draft.editingEntryId
+        wasEditingExisting
           ? isZh
             ? '已放弃本次编辑'
             : 'Edit discarded'
@@ -445,6 +454,7 @@ export function ReviewSurface() {
       )
       scheduleAutoClose(150)
     } catch (err) {
+      if (activeDraftIdRef.current !== targetDraftId) return
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '操作失败' : 'Action failed'))
     } finally {

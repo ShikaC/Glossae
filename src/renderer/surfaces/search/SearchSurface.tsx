@@ -110,6 +110,9 @@ export function SearchSurface() {
         e.preventDefault()
         if (extractedPreview) {
           setExtractedPreview(null)
+          void window.glossae
+            .invoke('search:extract', { action: 'closePreview' })
+            .catch(() => undefined)
           return
         }
         void window.glossae.invoke('search:close')

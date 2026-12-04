@@ -148,8 +148,19 @@ export function ConversationThreadPane({
   } | null>(null)
   const [expandedImageConvId, setExpandedImageConvId] = useState<string | null>(null)
   const endRef = useRef<HTMLDivElement | null>(null)
+  const submittingRef = useRef(false)
+  const prevConvIdRef = useRef<string | null>(conversation?.id ?? null)
 
   const currentConvId = conversation?.id ?? null
+  useEffect(() => {
+    const prevId = prevConvIdRef.current
+    prevConvIdRef.current = currentConvId
+    // 在已有会话之间切换时清空输入框与长文卡片草稿，避免跨会话误发（首次空白会话创建不清空）
+    if (prevId !== null && prevId !== currentConvId) {
+      setDraft('')
+      setAttachedLongText(null)
+    }
+  }, [currentConvId])
   const personalizedSuggestions = useMemo(
     () => buildPersonalizedSuggestions(recentConversations, currentConvId, isZh),
     [recentConversations, currentConvId, isZh],
@@ -158,16 +169,22 @@ export function ConversationThreadPane({
     webSearchOverride?.convId === currentConvId ? webSearchOverride.value : defaultWebSearchAuto
   const expandedImage = currentConvId !== null && expandedImageConvId === currentConvId
 
-  const activeStreaming =
-    streamingState && conversation && streamingState.conversationId === conversation.id
-      ? streamingState
-      : null
+  const activeStreaming = streamingState
+    ? conversation
+      ? streamingState.conversationId === conversation.id
+        ? streamingState
+        : null
+      : streamingState.conversationId === 'error'
+        ? streamingState
+        : null
+    : null
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
   }, [conversation?.turns.length, activeStreaming?.rawTextBuffer, activeStreaming?.reasoningBuffer])
 
   async function handleSubmit(customInstruction?: string, forceWebSearch?: boolean): Promise<void> {
+    if (submittingRef.current) return
     const baseText = (customInstruction ?? draft).trim()
     const combined =
       !customInstruction && attachedLongText
@@ -176,14 +193,19 @@ export function ConversationThreadPane({
           : attachedLongText
         : baseText
     if (!combined) return
-    const ok = await onSendMessage({
-      ...(conversation ? { conversationId: conversation.id } : {}),
-      instruction: combined,
-      enableWebSearch: forceWebSearch ?? webSearchOn,
-    })
-    if (ok && !customInstruction) {
-      setDraft('')
-      setAttachedLongText(null)
+    submittingRef.current = true
+    try {
+      const ok = await onSendMessage({
+        ...(conversation ? { conversationId: conversation.id } : {}),
+        instruction: combined,
+        enableWebSearch: forceWebSearch ?? webSearchOn,
+      })
+      if (ok && !customInstruction) {
+        setDraft('')
+        setAttachedLongText(null)
+      }
+    } finally {
+      submittingRef.current = false
     }
   }
 
@@ -539,7 +561,12 @@ export function ConversationThreadPane({
               }
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              if (
+                e.key === 'Enter' &&
+                !e.shiftKey &&
+                !e.nativeEvent.isComposing &&
+                e.keyCode !== 229
+              ) {
                 e.preventDefault()
                 void handleSubmit()
               }

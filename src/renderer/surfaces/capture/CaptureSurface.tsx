@@ -166,11 +166,11 @@ export function CaptureSurface() {
       const curSession = sessionRef.current
       const curCompletion = completionRef.current
       if (!curSession || curSession.sessionId !== payload.sessionId) return
-      // AC-62：严格丢弃与当前 imageRevision / ocrRevision 不一致的过时 OCR 结果
+      // AC-62：严格丢弃无当前截图或与当前 imageRevision / ocrRevision 不一致的过时 OCR 结果
       if (
-        curCompletion &&
-        (curCompletion.imageRevision !== payload.imageRevision ||
-          curCompletion.ocrRevision !== payload.ocrRevision)
+        !curCompletion ||
+        curCompletion.imageRevision !== payload.imageRevision ||
+        curCompletion.ocrRevision !== payload.ocrRevision
       ) {
         return
       }
@@ -513,6 +513,12 @@ export function CaptureSurface() {
     void submitRegion(finalRect)
   }
 
+  const handlePointerCancel = () => {
+    if (!dragStart) return
+    setDragStart(null)
+    setSelectionRect(null)
+  }
+
   const toolbarStyle = useMemo(() => {
     if (!selectionRect) {
       return { left: '50%', top: '50%', transform: 'translate(-50%, -50%)' }
@@ -546,6 +552,7 @@ export function CaptureSurface() {
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerCancel}
     >
       {!showSelectionHole && <div className={styles.fullDim} />}
 

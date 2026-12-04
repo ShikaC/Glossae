@@ -127,9 +127,7 @@ export function ModelEditorModal({
             ? `已自动发现 ${models.length} 个可用模型，可在下方下拉列表直接选择`
             : `Found ${models.length} available models below`,
         })
-        if (!draft.model.trim()) {
-          setDraft((prev) => ({ ...prev, model: models[0]! }))
-        }
+        setDraft((prev) => (prev.model.trim() ? prev : { ...prev, model: models[0]! }))
       }
     } catch (err) {
       const appErr = err as AppError

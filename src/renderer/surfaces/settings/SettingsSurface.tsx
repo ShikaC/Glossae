@@ -148,10 +148,12 @@ export function SettingsSurface({
   const [internalSection, setInternalSection] = useState<SettingsSection>(
     requestedSection ?? 'general',
   )
+  const [recordingShortcut, setRecordingShortcut] = useState<ShortcutField | null>(null)
   const section: SettingsSection = requestedSection ?? internalSection
 
   const selectSection = useCallback(
     (next: SettingsSection) => {
+      setRecordingShortcut(null)
       setInternalSection(next)
       onSectionChange?.(next)
     },
@@ -164,6 +166,7 @@ export function SettingsSurface({
   } | null>(null)
   const [saving, setSaving] = useState(false)
   const savingCountRef = useRef(0)
+  const saveQueueRef = useRef<Promise<unknown>>(Promise.resolve())
   const settingsRef = useRef<AppSettingsView | null>(null)
 
   useEffect(() => {
@@ -205,7 +208,6 @@ export function SettingsSurface({
   const [customEngineTemplate, setCustomEngineTemplate] = useState('')
   const [webSearchApiKeyInput, setWebSearchApiKeyInput] = useState('')
   const [testingWebSearch, setTestingWebSearch] = useState(false)
-  const [recordingShortcut, setRecordingShortcut] = useState<ShortcutField | null>(null)
 
   const isMac = window.glossae.getMeta().platform === 'darwin'
 
@@ -368,26 +370,32 @@ export function SettingsSurface({
   }, [locale])
 
   const savePatch = useCallback(
-    async (patch: SettingsPatch, successMessage?: string): Promise<boolean> => {
-      savingCountRef.current += 1
-      setSaving(true)
-      try {
-        const updated = await window.glossae.invoke('settings:update', patch)
-        settingsRef.current = updated
-        setSettings(updated)
-        onSettingsChanged?.(updated)
-        showToast('success', successMessage ?? t.app.saved)
-        return true
-      } catch (err) {
-        const appErr = err as AppError
-        showToast('error', `${appErr.code ?? 'ERROR'}: ${appErr.message ?? '保存失败'}`)
-        return false
-      } finally {
-        savingCountRef.current = Math.max(0, savingCountRef.current - 1)
-        if (savingCountRef.current === 0) {
-          setSaving(false)
+    (patch: SettingsPatch, successMessage?: string): Promise<boolean> => {
+      const run = async (): Promise<boolean> => {
+        savingCountRef.current += 1
+        setSaving(true)
+        try {
+          const updated = await window.glossae.invoke('settings:update', patch)
+          settingsRef.current = updated
+          setSettings(updated)
+          onSettingsChanged?.(updated)
+          showToast('success', successMessage ?? t.app.saved)
+          return true
+        } catch (err) {
+          const appErr = err as AppError
+          showToast('error', `${appErr.code ?? 'ERROR'}: ${appErr.message ?? '保存失败'}`)
+          return false
+        } finally {
+          savingCountRef.current = Math.max(0, savingCountRef.current - 1)
+          if (savingCountRef.current === 0) {
+            setSaving(false)
+          }
         }
       }
+      // 串行化设置补丁请求，避免连续快速切换开关时旧响应乱序覆盖新状态
+      const chained = saveQueueRef.current.then(run, run)
+      saveQueueRef.current = chained.catch(() => false)
+      return chained
     },
     [onSettingsChanged, showToast, t.app.saved],
   )

@@ -423,6 +423,41 @@ export function ResultSurface() {
       )
     })
 
+    const pendingSinkReports = new Map<string, SinkReport>()
+
+    const applySinkReportForCurrentDraft = (report: SinkReport) => {
+      setSinkReport(report)
+      const isAutoApproved = Boolean(report.autoApproved)
+      setAutoSavedInResult(isAutoApproved)
+      const allOk = report.results.length > 0 && report.results.every((r) => r.status === 'ok')
+      setActiveDraft((prev) => {
+        if (!prev || prev.id !== report.draftId) return prev
+        const nextStatus = allOk ? 'written' : 'partial'
+        return prev.status === nextStatus ? prev : { ...prev, status: nextStatus }
+      })
+      // 仅在用户主动打开审核窗确认写入且结果面板未置顶时自动收起；高置信度自动写入保持面板停留以便阅读
+      if (
+        allOk &&
+        !isAutoApproved &&
+        userOpenedReviewRef.current &&
+        !pinnedRef.current &&
+        currentRequestIdRef.current
+      ) {
+        const targetReqId = currentRequestIdRef.current
+        if (savedAutoCloseTimerRef.current !== null) {
+          window.clearTimeout(savedAutoCloseTimerRef.current)
+        }
+        savedAutoCloseTimerRef.current = window.setTimeout(() => {
+          savedAutoCloseTimerRef.current = null
+          if (!pinnedRef.current && currentRequestIdRef.current === targetReqId) {
+            void window.glossae
+              .invoke('result:close', { requestId: targetReqId })
+              .catch(() => undefined)
+          }
+        }, 320)
+      }
+    }
+
     const unsubDraftCreated = window.glossae.on('draft:create', (payload) => {
       // 严格校验草稿归属当前会话请求集合，防止旧会话异步草稿误绑到新会话按钮
       const allowedIds = conversationRequestIdsRef.current
@@ -436,6 +471,11 @@ export function ResultSurface() {
         setActiveDraft(payload.draft)
         activeDraftIdRef.current = payload.draft.id
         setDraftError(null)
+        const bufferedReport = pendingSinkReports.get(payload.draft.id)
+        if (bufferedReport) {
+          pendingSinkReports.delete(payload.draft.id)
+          applySinkReportForCurrentDraft(bufferedReport)
+        }
       } else {
         setDraftError(payload.error)
       }
@@ -443,30 +483,12 @@ export function ResultSurface() {
 
     const unsubSinkStatus = window.glossae.on('knowledge:sinkStatus', (report) => {
       if (activeDraftIdRef.current && report.draftId === activeDraftIdRef.current) {
-        setSinkReport(report)
-        const isAutoApproved = Boolean(report.autoApproved)
-        setAutoSavedInResult(isAutoApproved)
-        const allOk = report.results.length > 0 && report.results.every((r) => r.status === 'ok')
-        // 仅在用户主动打开审核窗确认写入且结果面板未置顶时自动收起；高置信度自动写入保持面板停留以便阅读
-        if (
-          allOk &&
-          !isAutoApproved &&
-          userOpenedReviewRef.current &&
-          !pinnedRef.current &&
-          currentRequestIdRef.current
-        ) {
-          const targetReqId = currentRequestIdRef.current
-          if (savedAutoCloseTimerRef.current !== null) {
-            window.clearTimeout(savedAutoCloseTimerRef.current)
-          }
-          savedAutoCloseTimerRef.current = window.setTimeout(() => {
-            savedAutoCloseTimerRef.current = null
-            if (!pinnedRef.current && currentRequestIdRef.current === targetReqId) {
-              void window.glossae
-                .invoke('result:close', { requestId: targetReqId })
-                .catch(() => undefined)
-            }
-          }, 320)
+        applySinkReportForCurrentDraft(report)
+      } else {
+        pendingSinkReports.set(report.draftId, report)
+        if (pendingSinkReports.size > 16) {
+          const oldest = pendingSinkReports.keys().next().value
+          if (oldest) pendingSinkReports.delete(oldest)
         }
       }
     })
@@ -789,7 +811,18 @@ export function ResultSurface() {
         entryId: sinkReport.entryId,
       })
       setSinkReport(next)
-      showToast(isZh ? '已重试写入' : 'Sink retried')
+      const okCount = next.results.filter((r) => r.status === 'ok').length
+      const total = next.results.length
+      const allOk = total > 0 && okCount === total
+      showToast(
+        allOk
+          ? isZh
+            ? '已全部重试写入成功'
+            : 'All sinks synced'
+          : isZh
+            ? `仍有目标未完成（${okCount}/${total}）`
+            : `Still partial (${okCount}/${total})`,
+      )
     } catch (err) {
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '重试写入失败' : 'Retry failed'))
@@ -1288,7 +1321,7 @@ export function ResultSurface() {
                         <div className={styles.sectionLabel}>{labels.keyPoints}</div>
                         <ul className={styles.keyPoints}>
                           {progressive.keyPoints.map((point, index, list) => (
-                            <li key={`${index}-${point.slice(0, 12)}`}>
+                            <li key={`kp-${index}`}>
                               {point}
                               {showKeyPointCursor && index === list.length - 1 && (
                                 <span className={styles.streamingCursor} aria-hidden="true" />

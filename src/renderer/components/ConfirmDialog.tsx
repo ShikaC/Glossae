@@ -32,8 +32,10 @@ export function ConfirmDialog({
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null)
   const previousFocusRef = useRef<HTMLElement | null>(null)
   const submittingRef = useRef(false)
+  const busyRef = useRef(busy)
 
   useEffect(() => {
+    busyRef.current = busy
     if (!open || !busy) {
       submittingRef.current = false
     }
@@ -58,9 +60,10 @@ export function ConfirmDialog({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
-        // 打开期间始终阻止 Esc 透传至宿主窗口；非忙碌态执行取消
+        // 打开期间始终阻止 Esc 透传至宿主窗口及同级 window 监听器；非忙碌态执行取消
         e.preventDefault()
         e.stopPropagation()
+        e.stopImmediatePropagation()
         if (!busy) {
           onCancel()
         }
@@ -99,7 +102,16 @@ export function ConfirmDialog({
   function handleConfirmClick(): void {
     if (busy || submittingRef.current) return
     submittingRef.current = true
-    onConfirm()
+    try {
+      onConfirm()
+    } finally {
+      // 若调用方未通过 busy 切换态或同步关闭弹窗，下一微任务后自动释放防连点锁，避免按钮永久锁死
+      queueMicrotask(() => {
+        if (!busyRef.current) {
+          submittingRef.current = false
+        }
+      })
+    }
   }
 
   return (

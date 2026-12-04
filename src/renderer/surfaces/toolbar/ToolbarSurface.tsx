@@ -64,6 +64,7 @@ export function ToolbarSurface() {
     const unsubSelection = window.glossae.on('selection:changed', (snap) => {
       selectionIdRef.current = snap.id
       setSelection(snap)
+      setContext(null)
       setSearchMenuMode(null)
       setCopiedNotice(false)
       setErrorText(null)
