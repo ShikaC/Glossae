@@ -11,6 +11,10 @@ import {
   DEFAULT_HTTP_OPTIONS,
   fetchWithRetryAndTimeout,
   mapHttpStatusToGlossaeError,
+  MAX_PROVIDER_ERROR_BYTES,
+  MAX_PROVIDER_JSON_BYTES,
+  readBoundedResponseJson,
+  readBoundedResponseText,
   stripTrailingSlashes,
   type ProviderHttpOptions,
 } from './http'
@@ -36,6 +40,11 @@ interface OpenAiUsage {
 }
 
 interface OpenAiChatChunk {
+  error?: {
+    message?: string
+    type?: string
+    code?: string | number
+  }
   choices?: Array<{
     delta?: {
       content?: string | null
@@ -88,9 +97,19 @@ function isStreamOptionsRejected(status: number, bodyText: string): boolean {
 function isThinkingParamRejected(status: number, bodyText: string): boolean {
   if (status !== 400 && status !== 422) return false
   const lower = bodyText.toLowerCase()
+  if (lower.includes('thinking') || lower.includes('reasoning_effort')) {
+    return true
+  }
+  // 避免将明确指向其他字段的报错误判为 thinking 不支持而拉黑 DeepSeek 端点
+  if (
+    lower.includes('web_search_options') ||
+    lower.includes('response_format') ||
+    lower.includes('stream_options') ||
+    lower.includes('include_usage')
+  ) {
+    return false
+  }
   return (
-    lower.includes('thinking') ||
-    lower.includes('reasoning_effort') ||
     lower.includes('unknown field') ||
     lower.includes('unknown parameter') ||
     lower.includes('additional properties') ||
@@ -199,7 +218,9 @@ export class OpenAiCompatibleProvider implements ProviderPort {
         })
 
       if (!response.ok) {
-        const errText = await response.text().catch(() => '')
+        const errText = await readBoundedResponseText(response, MAX_PROVIDER_ERROR_BYTES).catch(
+          () => '',
+        )
         clearTotalTimeout()
 
         // 优先检测非标准 thinking 字段拒绝（含 400 / 422），避免错误体回显整段请求 JSON 时误关 jsonMode 或 stream_options
@@ -245,7 +266,7 @@ export class OpenAiCompatibleProvider implements ProviderPort {
 
       if (!useStream) {
         try {
-          const json = (await response.json()) as {
+          const json = await readBoundedResponseJson<{
             choices?: Array<{
               message?: {
                 content?: string | null
@@ -254,7 +275,7 @@ export class OpenAiCompatibleProvider implements ProviderPort {
               }
             }>
             usage?: OpenAiUsage | null
-          }
+          }>(response, MAX_PROVIDER_JSON_BYTES)
           const msg = json.choices?.[0]?.message
           const reasoning = msg?.reasoning_content ?? msg?.reasoning
           if (typeof reasoning === 'string' && reasoning.length > 0) {
@@ -269,6 +290,21 @@ export class OpenAiCompatibleProvider implements ProviderPort {
           }
           yield { type: 'done' }
           return
+        } catch (err) {
+          if (isTimedOut()) {
+            throw new GlossaeError('E_PROVIDER_TIMEOUT', '模型非流式响应超时', {
+              retryable: true,
+            })
+          }
+          if (signal.aborted) {
+            throw err
+          }
+          throw err instanceof GlossaeError
+            ? err
+            : new GlossaeError(
+                'E_PROVIDER_BAD_REQUEST',
+                err instanceof Error ? `解析模型响应失败: ${err.message}` : '解析模型响应失败',
+              )
         } finally {
           clearTotalTimeout()
         }
@@ -279,12 +315,15 @@ export class OpenAiCompatibleProvider implements ProviderPort {
         throw new GlossaeError('E_PROVIDER_BAD_REQUEST', '模型服务未返回流式响应体')
       }
 
+      let emittedPayload = false
+      let sawDoneMarker = false
       try {
         for await (const sse of parseSseStream(response.body, {
           signal: controller.signal,
           firstChunkTimeoutMs: firstTokenTimeoutMs,
         })) {
           if (sse.data === '[DONE]') {
+            sawDoneMarker = true
             yield { type: 'done' }
             return
           }
@@ -293,6 +332,14 @@ export class OpenAiCompatibleProvider implements ProviderPort {
             chunk = JSON.parse(sse.data) as OpenAiChatChunk
           } catch {
             continue
+          }
+          if (chunk.error) {
+            const msg = chunk.error.message?.trim() || '模型流式响应返回错误'
+            const code =
+              chunk.error.type === 'rate_limit_error' || chunk.error.code === 429
+                ? 'E_PROVIDER_RATE_LIMIT'
+                : 'E_PROVIDER_BAD_REQUEST'
+            throw new GlossaeError(code, msg, { retryable: code === 'E_PROVIDER_RATE_LIMIT' })
           }
           const usageDelta = extractOpenAiUsageDelta(chunk.usage)
           if (usageDelta) {
@@ -303,9 +350,11 @@ export class OpenAiCompatibleProvider implements ProviderPort {
 
           const reasoning = delta.reasoning_content ?? delta.reasoning
           if (typeof reasoning === 'string' && reasoning.length > 0) {
+            emittedPayload = true
             yield { type: 'reasoning', text: reasoning }
           }
           if (typeof delta.content === 'string' && delta.content.length > 0) {
+            emittedPayload = true
             yield { type: 'text', text: delta.content }
           }
         }
@@ -315,11 +364,19 @@ export class OpenAiCompatibleProvider implements ProviderPort {
             retryable: true,
           })
         }
+        if (!sawDoneMarker && !emittedPayload && !signal.aborted) {
+          throw new GlossaeError('E_PROVIDER_TIMEOUT', '模型流式连接提前断开，未收到有效内容', {
+            retryable: true,
+          })
+        }
         yield { type: 'done' }
         return
       } catch (err) {
         if (err instanceof FirstTokenTimeoutError) {
-          throw new GlossaeError('E_PROVIDER_TIMEOUT', '等待模型首 token 超时')
+          controller.abort()
+          throw new GlossaeError('E_PROVIDER_TIMEOUT', '等待模型首 token 超时', {
+            retryable: true,
+          })
         }
         if (isTimedOut()) {
           throw new GlossaeError('E_PROVIDER_TIMEOUT', '模型流式生成总耗时超时', {
@@ -336,7 +393,7 @@ export class OpenAiCompatibleProvider implements ProviderPort {
   async listModels(profile: ModelProfile, apiKeyOverride?: string): Promise<string[]> {
     const apiKey = apiKeyOverride?.trim() || this.requireApiKey(profile)
     const url = `${stripTrailingSlashes(profile.baseUrl)}/models`
-    const { response, clearTotalTimeout } = await fetchWithRetryAndTimeout({
+    const { response, clearTotalTimeout, isTimedOut } = await fetchWithRetryAndTimeout({
       url,
       init: {
         method: 'GET',
@@ -350,12 +407,15 @@ export class OpenAiCompatibleProvider implements ProviderPort {
 
     try {
       if (!response.ok) {
-        const text = await response.text().catch(() => '')
+        const text = await readBoundedResponseText(response, MAX_PROVIDER_ERROR_BYTES).catch(
+          () => '',
+        )
         throw mapHttpStatusToGlossaeError(response.status, text)
       }
-      const json = (await response.json()) as
+      const json = await readBoundedResponseJson<
         | { data?: Array<{ id?: string }>; models?: Array<{ id?: string; name?: string }> }
         | Array<{ id?: string }>
+      >(response, MAX_PROVIDER_JSON_BYTES)
       const rawList = Array.isArray(json)
         ? json
         : Array.isArray(json.data)
@@ -378,6 +438,11 @@ export class OpenAiCompatibleProvider implements ProviderPort {
         }
       }
       return ids.sort((a, b) => a.localeCompare(b))
+    } catch (err) {
+      if (isTimedOut()) {
+        throw new GlossaeError('E_PROVIDER_TIMEOUT', '拉取模型列表超时', { retryable: true })
+      }
+      throw err
     } finally {
       clearTotalTimeout()
     }

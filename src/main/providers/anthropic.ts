@@ -11,6 +11,10 @@ import {
   DEFAULT_HTTP_OPTIONS,
   fetchWithRetryAndTimeout,
   mapHttpStatusToGlossaeError,
+  MAX_PROVIDER_ERROR_BYTES,
+  MAX_PROVIDER_JSON_BYTES,
+  readBoundedResponseJson,
+  readBoundedResponseText,
   stripTrailingSlashes,
   type ProviderHttpOptions,
 } from './http'
@@ -33,6 +37,10 @@ export interface AnthropicProviderConfig {
 
 interface AnthropicDeltaEvent {
   type?: string
+  error?: {
+    type?: string
+    message?: string
+  }
   message?: {
     usage?: {
       input_tokens?: number
@@ -127,17 +135,19 @@ export class AnthropicMessagesProvider implements ProviderPort {
     })
 
     if (!response.ok) {
-      const errText = await response.text().catch(() => '')
+      const errText = await readBoundedResponseText(response, MAX_PROVIDER_ERROR_BYTES).catch(
+        () => '',
+      )
       clearTotalTimeout()
       throw mapHttpStatusToGlossaeError(response.status, errText)
     }
 
     if (!useStream) {
       try {
-        const json = (await response.json()) as {
+        const json = await readBoundedResponseJson<{
           content?: Array<{ type?: string; text?: string; thinking?: string }>
           usage?: { input_tokens?: number; output_tokens?: number }
-        }
+        }>(response, MAX_PROVIDER_JSON_BYTES)
         for (const block of json.content ?? []) {
           if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking) {
             yield { type: 'reasoning', text: block.thinking }
@@ -159,6 +169,21 @@ export class AnthropicMessagesProvider implements ProviderPort {
         }
         yield { type: 'done' }
         return
+      } catch (err) {
+        if (isTimedOut()) {
+          throw new GlossaeError('E_PROVIDER_TIMEOUT', 'Anthropic 非流式响应超时', {
+            retryable: true,
+          })
+        }
+        if (signal.aborted) {
+          throw err
+        }
+        throw err instanceof GlossaeError
+          ? err
+          : new GlossaeError(
+              'E_PROVIDER_BAD_REQUEST',
+              err instanceof Error ? `解析 Anthropic 响应失败: ${err.message}` : '解析响应失败',
+            )
       } finally {
         clearTotalTimeout()
       }
@@ -171,6 +196,8 @@ export class AnthropicMessagesProvider implements ProviderPort {
 
     let promptTokens = 0
     let completionTokens = 0
+    let emittedPayload = false
+    let sawMessageStop = false
 
     try {
       for await (const sse of parseSseStream(response.body, {
@@ -183,6 +210,19 @@ export class AnthropicMessagesProvider implements ProviderPort {
           evt = JSON.parse(sse.data) as AnthropicDeltaEvent
         } catch {
           continue
+        }
+
+        if (evt.type === 'error' || evt.error) {
+          const msg = evt.error?.message?.trim() || 'Anthropic 流式响应返回错误'
+          const isRateLimit =
+            evt.error?.type === 'rate_limit_error' || evt.error?.type === 'overloaded_error'
+          throw new GlossaeError(
+            isRateLimit ? 'E_PROVIDER_RATE_LIMIT' : 'E_PROVIDER_BAD_REQUEST',
+            msg,
+            {
+              retryable: isRateLimit,
+            },
+          )
         }
 
         if (evt.type === 'message_start' && evt.message?.usage) {
@@ -204,6 +244,7 @@ export class AnthropicMessagesProvider implements ProviderPort {
         }
 
         if (evt.type === 'message_stop') {
+          sawMessageStop = true
           if (promptTokens > 0 || completionTokens > 0) {
             yield {
               type: 'usage',
@@ -218,8 +259,10 @@ export class AnthropicMessagesProvider implements ProviderPort {
 
         if (evt.type === 'content_block_delta' && evt.delta) {
           if (evt.delta.type === 'thinking_delta' && typeof evt.delta.thinking === 'string') {
+            emittedPayload = true
             yield { type: 'reasoning', text: evt.delta.thinking }
           } else if (evt.delta.type === 'text_delta' && typeof evt.delta.text === 'string') {
+            emittedPayload = true
             yield { type: 'text', text: evt.delta.text }
           }
         }
@@ -227,6 +270,11 @@ export class AnthropicMessagesProvider implements ProviderPort {
 
       if (isTimedOut()) {
         throw new GlossaeError('E_PROVIDER_TIMEOUT', 'Anthropic 流式生成总耗时超时', {
+          retryable: true,
+        })
+      }
+      if (!sawMessageStop && !emittedPayload && !signal.aborted) {
+        throw new GlossaeError('E_PROVIDER_TIMEOUT', 'Anthropic 流式连接提前断开，未收到有效内容', {
           retryable: true,
         })
       }
@@ -241,7 +289,10 @@ export class AnthropicMessagesProvider implements ProviderPort {
       yield { type: 'done' }
     } catch (err) {
       if (err instanceof FirstTokenTimeoutError) {
-        throw new GlossaeError('E_PROVIDER_TIMEOUT', '等待模型首 token 超时')
+        controller.abort()
+        throw new GlossaeError('E_PROVIDER_TIMEOUT', '等待模型首 token 超时', {
+          retryable: true,
+        })
       }
       if (isTimedOut()) {
         throw new GlossaeError('E_PROVIDER_TIMEOUT', 'Anthropic 流式生成总耗时超时', {
@@ -257,7 +308,7 @@ export class AnthropicMessagesProvider implements ProviderPort {
   async listModels(profile: ModelProfile, apiKeyOverride?: string): Promise<string[]> {
     const apiKey = apiKeyOverride?.trim() || this.requireApiKey(profile)
     const url = `${stripTrailingSlashes(profile.baseUrl)}/v1/models`
-    const { response, clearTotalTimeout } = await fetchWithRetryAndTimeout({
+    const { response, clearTotalTimeout, isTimedOut } = await fetchWithRetryAndTimeout({
       url,
       init: {
         method: 'GET',
@@ -272,10 +323,15 @@ export class AnthropicMessagesProvider implements ProviderPort {
 
     try {
       if (!response.ok) {
-        const text = await response.text().catch(() => '')
+        const text = await readBoundedResponseText(response, MAX_PROVIDER_ERROR_BYTES).catch(
+          () => '',
+        )
         throw mapHttpStatusToGlossaeError(response.status, text)
       }
-      const json = (await response.json()) as { data?: Array<{ id?: string }> }
+      const json = await readBoundedResponseJson<{ data?: Array<{ id?: string }> }>(
+        response,
+        MAX_PROVIDER_JSON_BYTES,
+      )
       const seen = new Set<string>()
       const ids: string[] = []
       for (const item of json.data ?? []) {
@@ -286,6 +342,11 @@ export class AnthropicMessagesProvider implements ProviderPort {
         }
       }
       return ids.sort((a, b) => a.localeCompare(b))
+    } catch (err) {
+      if (isTimedOut()) {
+        throw new GlossaeError('E_PROVIDER_TIMEOUT', '拉取模型列表超时', { retryable: true })
+      }
+      throw err
     } finally {
       clearTotalTimeout()
     }

@@ -159,6 +159,58 @@ export function isAbortError(err: unknown): boolean {
  * - 429 优先遵守 Retry-After 头
  * - 4xx（429 除外）直接返回响应供调用方处理（例如 OpenAI response_format 400 降级或图片 400/415 降级）
  */
+export const MAX_PROVIDER_ERROR_BYTES = 64 * 1024
+export const MAX_PROVIDER_JSON_BYTES = 4 * 1024 * 1024
+
+/**
+ * 限长读取响应体文本，避免异常或恶意上游返回超大载荷触发主进程 OOM。
+ */
+export async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number,
+): Promise<string> {
+  if (!response.body) {
+    const text = await response.text()
+    return text.length > maxBytes ? text.slice(0, maxBytes) : text
+  }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let totalBytes = 0
+  const chunks: string[] = []
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (!value) continue
+      const remaining = maxBytes - totalBytes
+      if (remaining <= 0) {
+        await reader.cancel().catch(() => undefined)
+        break
+      }
+      if (value.byteLength > remaining) {
+        chunks.push(decoder.decode(value.subarray(0, remaining), { stream: false }))
+        totalBytes += remaining
+        await reader.cancel().catch(() => undefined)
+        break
+      }
+      chunks.push(decoder.decode(value, { stream: true }))
+      totalBytes += value.byteLength
+    }
+    chunks.push(decoder.decode())
+    return chunks.join('')
+  } finally {
+    reader.releaseLock()
+  }
+}
+
+export async function readBoundedResponseJson<T>(
+  response: Response,
+  maxBytes: number = MAX_PROVIDER_JSON_BYTES,
+): Promise<T> {
+  const text = await readBoundedResponseText(response, maxBytes)
+  return JSON.parse(text) as T
+}
+
 export async function fetchWithRetryAndTimeout(params: {
   url: string
   init: RequestInit
@@ -210,6 +262,7 @@ export async function fetchWithRetryAndTimeout(params: {
       if (response.status === 429 && attempt < maxRetries) {
         const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))
         const waitMs = retryAfter ?? baseBackoffMs * Math.pow(2, attempt)
+        await response.body?.cancel().catch(() => undefined)
         clearTotalTimeout()
         await sleepWithAbort(waitMs, params.signal)
         attempt += 1

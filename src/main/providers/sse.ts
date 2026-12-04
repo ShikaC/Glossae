@@ -1,9 +1,11 @@
 /**
  * 标准 SSE (Server-Sent Events) 流式解析器。
  * - 维护跨 chunk 半行缓冲，避免多字节 UTF-8 或跨包换行被截断
- * - 忽略以冒号开头的 SSE 注释行
- * - 按空行提交事件，合并多行 data 字段
+ * - 忽略以冒号开头的 SSE 注释行（注释心跳不提前解除首 token 超时）
+ * - 按空行提交事件，合并多行 data 字段，并限制单事件与缓冲最大体积防止 OOM
  */
+
+const MAX_SSE_BUFFER_BYTES = 2 * 1024 * 1024
 
 export interface SseEvent {
   event?: string
@@ -23,11 +25,17 @@ export async function* parseSseStream(
   let buffer = ''
   let currentEvent: string | undefined
   let dataLines: string[] = []
-  let receivedFirstChunk = false
+  let dataChars = 0
+  let receivedFirstEvent = false
+  const firstDeadline =
+    options?.firstChunkTimeoutMs && options.firstChunkTimeoutMs > 0
+      ? Date.now() + options.firstChunkTimeoutMs
+      : null
 
   const flushEvent = (): SseEvent | null => {
     if (dataLines.length === 0) {
       currentEvent = undefined
+      dataChars = 0
       return null
     }
     const payload: SseEvent = {
@@ -36,6 +44,7 @@ export async function* parseSseStream(
     }
     currentEvent = undefined
     dataLines = []
+    dataChars = 0
     return payload
   }
 
@@ -45,10 +54,18 @@ export async function* parseSseStream(
         break
       }
 
+      let remainingFirstMs: number | undefined
+      if (!receivedFirstEvent && firstDeadline !== null) {
+        remainingFirstMs = firstDeadline - Date.now()
+        if (remainingFirstMs <= 0) {
+          throw new FirstTokenTimeoutError()
+        }
+      }
+
       const readPromise = reader.read()
       const { value, done } = await waitWithOptionalTimeout(
         readPromise,
-        !receivedFirstChunk ? options?.firstChunkTimeoutMs : undefined,
+        remainingFirstMs,
         options?.signal,
       )
 
@@ -56,12 +73,10 @@ export async function* parseSseStream(
         break
       }
 
-      if (!receivedFirstChunk) {
-        receivedFirstChunk = true
-        options?.onFirstChunk?.()
-      }
-
       buffer += decoder.decode(value, { stream: true })
+      if (buffer.length > MAX_SSE_BUFFER_BYTES) {
+        throw new Error('SSE 响应单行缓冲超出安全上限')
+      }
 
       let newlineIdx = buffer.indexOf('\n')
       while (newlineIdx !== -1) {
@@ -71,14 +86,25 @@ export async function* parseSseStream(
 
         if (line === '') {
           const evt = flushEvent()
-          if (evt) yield evt
+          if (evt) {
+            if (!receivedFirstEvent) {
+              receivedFirstEvent = true
+              options?.onFirstChunk?.()
+            }
+            yield evt
+          }
         } else if (line.startsWith(':')) {
-          // 忽略 SSE 注释行
+          // 忽略 SSE 注释行（心跳不视为有效首事件）
         } else if (line.startsWith('event:')) {
           currentEvent = line.slice(6).trim()
         } else if (line.startsWith('data:')) {
           const val = line.slice(5)
-          dataLines.push(val.startsWith(' ') ? val.slice(1) : val)
+          const normalizedVal = val.startsWith(' ') ? val.slice(1) : val
+          dataChars += normalizedVal.length
+          if (dataChars > MAX_SSE_BUFFER_BYTES) {
+            throw new Error('SSE 单事件数据体积超出安全上限')
+          }
+          dataLines.push(normalizedVal)
         }
 
         newlineIdx = buffer.indexOf('\n')
@@ -95,7 +121,13 @@ export async function* parseSseStream(
       }
     }
     const lastEvt = flushEvent()
-    if (lastEvt) yield lastEvt
+    if (lastEvt) {
+      if (!receivedFirstEvent) {
+        receivedFirstEvent = true
+        options?.onFirstChunk?.()
+      }
+      yield lastEvt
+    }
   } finally {
     try {
       await reader.cancel()
@@ -123,6 +155,7 @@ async function waitWithOptionalTimeout<T>(
   }
 
   let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
   try {
     return await Promise.race([
       promise,
@@ -132,7 +165,7 @@ async function waitWithOptionalTimeout<T>(
         }, timeoutMs)
 
         if (signal) {
-          const onAbort = () => {
+          onAbort = () => {
             if (timer) clearTimeout(timer)
             reject(new DOMException('Aborted', 'AbortError'))
           }
@@ -146,5 +179,8 @@ async function waitWithOptionalTimeout<T>(
     ])
   } finally {
     if (timer) clearTimeout(timer)
+    if (signal && onAbort) {
+      signal.removeEventListener('abort', onAbort)
+    }
   }
 }
