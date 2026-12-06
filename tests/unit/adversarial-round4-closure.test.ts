@@ -632,7 +632,9 @@ describe('第 4 轮定向收口回归测试（管线 / 解析 / Provider / 安�
         return
       }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-      res.end('<html><head><title>DualStack</title></head><body><p>双栈回退成功正文</p></body></html>')
+      res.end(
+        '<html><head><title>DualStack</title></head><body><p>双栈回退成功正文</p></body></html>',
+      )
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     const addr = server.address()

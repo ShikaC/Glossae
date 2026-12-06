@@ -392,10 +392,10 @@ describe('第三轮对抗式审查全量回归测试', () => {
       expect(merged.content).toContain(entry.coreMeaning)
     }
 
-    // 同名目录碰撞时不抛 EISDIR，顺延写入候选文件名
+    // 同名目录碰撞时不抛 EISDIR，顺延写入候选文件名（buildObsidianCandidateFileNames 会将 term 归一为小写）
     const vaultDir = makeTempDir('obsidian-dir-collision')
     const targetFolder = path.join(vaultDir, 'Glossae')
-    fs.mkdirSync(path.join(targetFolder, 'DirTerm.md'), { recursive: true })
+    fs.mkdirSync(path.join(targetFolder, 'dirterm.md'), { recursive: true })
     const sink = new ObsidianSinkAdapter()
     const obsSettings: ObsidianSettings = {
       enabled: true,
@@ -409,7 +409,8 @@ describe('第三轮对抗式审查全量回归测试', () => {
     )
     expect(writeRes.avoidedUnmanagedCollision).toBe(true)
     expect(fs.statSync(writeRes.filePath).isFile()).toBe(true)
-    expect(path.basename(writeRes.filePath)).not.toBe('DirTerm.md')
+    expect(path.basename(writeRes.filePath)).not.toBe('dirterm.md')
+    expect(fs.statSync(path.join(targetFolder, 'dirterm.md')).isDirectory()).toBe(true)
   })
 
   it('H10 & H11: SettingsService 拒覆未来版本并挽救损坏配置有效字段；会话归档满 500 条时保留新建会话', () => {

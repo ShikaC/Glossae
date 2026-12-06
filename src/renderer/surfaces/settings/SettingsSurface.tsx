@@ -1497,20 +1497,24 @@ export function SettingsSurface({
                           profiles: nextOrdered,
                           activeProfileId: nextActiveId,
                         })
-                        void savePatch((latest) => {
-                          const latestOrdered = [...latest.profiles]
-                          const lFromIdx = latestOrdered.findIndex((p) => p.id === fromId)
-                          const lToIdx = latestOrdered.findIndex((p) => p.id === toId)
-                          if (lFromIdx < 0 || lToIdx < 0 || lFromIdx === lToIdx) return null
-                          const [lMoved] = latestOrdered.splice(lFromIdx, 1)
-                          if (!lMoved) return null
-                          latestOrdered.splice(lToIdx, 0, lMoved)
-                          const latestInputs: ModelProfileInput[] = latestOrdered.map(toProfileInput)
-                          return {
-                            profiles: latestInputs,
-                            activeProfileId: latestInputs[0]?.id ?? null,
-                          }
-                        }, isZh ? '已更新模型调用顺序' : 'Model order updated')
+                        void savePatch(
+                          (latest) => {
+                            const latestOrdered = [...latest.profiles]
+                            const lFromIdx = latestOrdered.findIndex((p) => p.id === fromId)
+                            const lToIdx = latestOrdered.findIndex((p) => p.id === toId)
+                            if (lFromIdx < 0 || lToIdx < 0 || lFromIdx === lToIdx) return null
+                            const [lMoved] = latestOrdered.splice(lFromIdx, 1)
+                            if (!lMoved) return null
+                            latestOrdered.splice(lToIdx, 0, lMoved)
+                            const latestInputs: ModelProfileInput[] =
+                              latestOrdered.map(toProfileInput)
+                            return {
+                              profiles: latestInputs,
+                              activeProfileId: latestInputs[0]?.id ?? null,
+                            }
+                          },
+                          isZh ? '已更新模型调用顺序' : 'Model order updated',
+                        )
                       }
 
                       return (
