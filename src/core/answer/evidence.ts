@@ -83,6 +83,21 @@ export function verifyEvidenceAgainstContext(
     }
   }
 
+  // 拦截纯标点或极短无意义碎片（如 "."、"-"、"/"）借由 URL 或任意文本通过核验；
+  // 若选区 L0 本身即为单字符（如单个汉字/字母）且与证据完全一致时予以放行
+  const meaningfulChars = Array.from(trimmed.replace(/[\s\p{P}\p{S}]+/gu, ''))
+  const exactSelectionMatch =
+    snapshot.selection.trim().length > 0 &&
+    normalizeWhitespace(snapshot.selection) === normalizeWhitespace(trimmed)
+  if (!exactSelectionMatch && meaningfulChars.length < 2) {
+    return {
+      status: 'mismatch',
+      verified: false,
+      needsModelRetry: true,
+      evidenceUnverified: true,
+    }
+  }
+
   const corpus = collectEnabledEvidenceCorpus(snapshot, options)
   if (corpus.length === 0) {
     return {

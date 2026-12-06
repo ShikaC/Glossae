@@ -86,63 +86,76 @@ function normalizeParsedObject(
   }
 }
 
-/**
- * 按 JSON 字符串转义规则扫描括号配对的 `{ ... }` 对象片段：
- * - 仅在 `depth > 0`（对象内部）才进入 JSON 字符串引号状态机，避免前言中的英寸符号（14"）或中英混排引号翻转状态
- * - 若某个 `{` 直到末尾仍未闭合（如前言出现单个孤立左花括号），从下一个 `{` 重新扫描提取后续合法 JSON 对象
- */
-function extractBalancedJsonObjects(text: string): string[] {
-  const results: string[] = []
-  let searchFrom = 0
+function scanBalancedJsonObjectsFrom(
+  text: string,
+  startOffset: number,
+): {
+  ranges: Array<{ start: number; end: number }>
+  firstUnclosedOpen: number | null
+  endedInString: boolean
+} {
+  const openStack: number[] = []
+  const closedRanges: Array<{ start: number; end: number }> = []
+  let inString = false
+  let escaped = false
 
-  while (searchFrom < text.length) {
-    const firstOpen = text.indexOf('{', searchFrom)
-    if (firstOpen === -1) break
-
-    let depth = 0
-    let inString = false
-    let escaped = false
-    let closedAt = -1
-
-    for (let i = firstOpen; i < text.length; i += 1) {
-      const ch = text[i]!
-      if (inString) {
-        if (escaped) {
-          escaped = false
-        } else if (ch === '\\') {
-          escaped = true
-        } else if (ch === '"') {
-          inString = false
-        }
-        continue
+  for (let i = startOffset; i < text.length; i += 1) {
+    const ch = text[i]!
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
       }
-
-      if (ch === '"' && depth > 0) {
-        inString = true
-        continue
-      }
-
-      if (ch === '{') {
-        depth += 1
-      } else if (ch === '}') {
-        depth -= 1
-        if (depth === 0) {
-          closedAt = i
-          break
-        }
-      }
+      continue
     }
 
-    if (closedAt !== -1) {
-      results.push(text.slice(firstOpen, closedAt + 1).trim())
-      searchFrom = closedAt + 1
-    } else {
-      // 当前起点为孤立未闭合 `{`，跳过它继续扫描后续真正的 JSON 起点
-      searchFrom = firstOpen + 1
+    if (ch === '"' && openStack.length > 0) {
+      inString = true
+      continue
+    }
+
+    if (ch === '{') {
+      openStack.push(i)
+    } else if (ch === '}' && openStack.length > 0) {
+      const start = openStack.pop()!
+      // 保留最外层完整闭合区间：剔除被当前更大区间严格包含的内层子对象区间
+      while (closedRanges.length > 0 && closedRanges[closedRanges.length - 1]!.start > start) {
+        closedRanges.pop()
+      }
+      closedRanges.push({ start, end: i })
     }
   }
 
-  return results
+  return {
+    ranges: closedRanges,
+    firstUnclosedOpen: openStack.length > 0 ? openStack[0]! : null,
+    endedInString: inString,
+  }
+}
+
+/**
+ * 单遍 O(N) 栈扫描提取括号配对的 `{ ... }` JSON 对象片段：
+ * - 仅在 `openStack.length > 0`（对象内部）才进入 JSON 字符串引号状态机，避免前言中的英寸符号（14"）翻转状态
+ * - 若前言出现孤立 `{` 与奇数个 `"` 导致引号奇偶错位，执行最多 8 次跳过首个未闭合 `{` 的有界重扫，兼顾恢复能力与 O(N) 线性上限
+ */
+function extractBalancedJsonObjects(text: string): string[] {
+  let offset = 0
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const res = scanBalancedJsonObjectsFrom(text, offset)
+    if (res.ranges.length > 0) {
+      return res.ranges.map(({ start, end }) => text.slice(start, end + 1).trim())
+    }
+    if (!res.endedInString || res.firstUnclosedOpen === null) {
+      return []
+    }
+    const nextOpen = text.indexOf('{', res.firstUnclosedOpen + 1)
+    if (nextOpen < 0) return []
+    offset = nextOpen
+  }
+  return []
 }
 
 function pickBestJsonCandidate(slices: readonly string[]): string | null {

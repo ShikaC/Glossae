@@ -86,7 +86,7 @@ function assertNoSymlinkEscape(realVaultRoot: string, candidatePath: string): vo
   }
 }
 
-function collectMarkdownFiles(rootDir: string, realVaultRoot: string, maxDepth = 4): string[] {
+function collectMarkdownFiles(rootDir: string, realVaultRoot: string, maxDepth = 10): string[] {
   if (!fs.existsSync(rootDir)) return []
   const result: string[] = []
 
@@ -241,6 +241,19 @@ export class ObsidianSinkAdapter {
           reusedManagedFile: false,
           avoidedUnmanagedCollision,
         }
+      }
+
+      // 若目标路径已被同名目录占用，视为碰撞继续尝试后续候选后缀而非抛 EISDIR 中止回退
+      let candidateStat: fs.Stats
+      try {
+        candidateStat = fs.lstatSync(candidatePath)
+      } catch {
+        avoidedUnmanagedCollision = true
+        continue
+      }
+      if (!candidateStat.isFile()) {
+        avoidedUnmanagedCollision = true
+        continue
       }
 
       // 目标已存在：检查是否为同 glossae_id 托管文件；否则绝不覆盖，继续尝试下一个候选后缀

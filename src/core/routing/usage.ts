@@ -25,6 +25,10 @@ export interface UsageSuccessInput {
 }
 
 export interface UsageFailureInput {
+  promptTokens?: number
+  completionTokens?: number
+  totalTokens?: number
+  estimated?: boolean
   timestamp?: string
 }
 
@@ -74,10 +78,20 @@ export function applyUsageFailure(
   input?: UsageFailureInput,
 ): ModelUsageStats {
   const base = prev ?? createEmptyModelUsageStats(profileId)
+  const promptTokens = Math.max(0, Math.round(input?.promptTokens ?? 0))
+  const completionTokens = Math.max(0, Math.round(input?.completionTokens ?? 0))
+  const totalTokens = Math.max(
+    promptTokens + completionTokens,
+    Math.round(input?.totalTokens ?? promptTokens + completionTokens),
+  )
   return {
     ...base,
     totalRequests: base.totalRequests + 1,
     failedRequests: base.failedRequests + 1,
+    promptTokens: base.promptTokens + promptTokens,
+    completionTokens: base.completionTokens + completionTokens,
+    totalTokens: base.totalTokens + totalTokens,
+    hasEstimatedTokens: base.hasEstimatedTokens || Boolean(input?.estimated && totalTokens > 0),
     lastUsedAt: input?.timestamp ?? new Date().toISOString(),
   }
 }

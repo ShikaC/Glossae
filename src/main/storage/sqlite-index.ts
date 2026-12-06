@@ -63,6 +63,7 @@ END;
 
 /**
  * 将用户搜索词构造为安全的 FTS5 MATCH 表达式（对特殊标点双引号包裹并启用前缀匹配）。
+ * 对包含 C++/C#/.NET 等容易被 unicode61 分词器拆碎为单字母前缀的符号词元返回 null，直接走精确 LIKE 回退。
  */
 function buildSafeFtsQuery(rawQuery: string): string | null {
   const tokens = rawQuery
@@ -71,6 +72,9 @@ function buildSafeFtsQuery(rawQuery: string): string | null {
     .map((tok) => tok.replace(/"/g, '').trim())
     .filter((tok) => tok.length > 0)
   if (tokens.length === 0) return null
+  if (tokens.some((tok) => /[+#@./\\$%^&*=<>!?~]/.test(tok))) {
+    return null
+  }
   return tokens.map((tok) => `"${tok}"*`).join(' AND ')
 }
 
@@ -163,6 +167,12 @@ export class SqliteGlossaryIndex {
       if (!opened.ok || !this.db) {
         throw new Error('SQLite 索引不可用')
       }
+      // 懒打开旧版本数据库时若刚重建空 entries_fts 虚表，先同步回填历史行防止触发器更新旧行报 SQLITE_CORRUPT_VTAB
+      if (opened.needsRebuild) {
+        this.db.exec("INSERT INTO entries_fts(entries_fts) VALUES('rebuild');")
+        this.db.pragma(`user_version = ${SQLITE_INDEX_VERSION}`)
+        this.indexVersion = SQLITE_INDEX_VERSION
+      }
     }
 
     const stmt = this.db.prepare(`
@@ -217,7 +227,10 @@ export class SqliteGlossaryIndex {
           try {
             fs.unlinkSync(sidecar)
           } catch {
-            // ignore sidecar cleanup error
+            // 若 -wal 残留无法删除，放弃就地重建以免新库立即加载旧 WAL 再次损坏
+            if (suffix === '-wal') {
+              return { ok: false, needsRebuild: false }
+            }
           }
         }
       }
@@ -382,11 +395,14 @@ export class SqliteGlossaryIndex {
         if (matched.length > 0) {
           return matched
         }
-        // 分页偏移越界时先确认 FTS5 是否实际存在结果，防止末页穿透进入 LIKE 回退返回重复条目
+        // 分页偏移越界时按相同领域条件确认 FTS5 是否实际存在结果，防止末页穿透进入 LIKE 或跨领域误短路
         if (offset > 0) {
-          const probe = this.db
-            .prepare(`SELECT 1 AS hit FROM entries_fts WHERE entries_fts MATCH ? LIMIT 1`)
-            .get(ftsQuery)
+          const probeSql = filterTag
+            ? `SELECT 1 AS hit FROM entries_fts f JOIN entries e ON e.rowid = f.rowid WHERE entries_fts MATCH ? ${tagWhereSql} LIMIT 1`
+            : `SELECT 1 AS hit FROM entries_fts WHERE entries_fts MATCH ? LIMIT 1`
+          const probe = filterTag
+            ? this.db.prepare(probeSql).get(ftsQuery, ...tagBindArgs)
+            : this.db.prepare(probeSql).get(ftsQuery)
           if (probe) {
             ftsTotalMatched = true
           }
@@ -454,6 +470,22 @@ export class SqliteGlossaryIndex {
     const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM entries').get() as
       { cnt: number } | undefined
     return row?.cnt ?? 0
+  }
+
+  /**
+   * 返回索引同步指纹（条目总数 + 最大 updated_at），用于准确检测停用期间的改词/合并漂移。
+   */
+  getSyncFingerprint(): { count: number; maxUpdatedAt: string | null } {
+    if (!this.db || !this.available) {
+      return { count: 0, maxUpdatedAt: null }
+    }
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt, MAX(updated_at) AS max_updated_at FROM entries')
+      .get() as { cnt: number; max_updated_at: string | null } | undefined
+    return {
+      count: row?.cnt ?? 0,
+      maxUpdatedAt: row?.max_updated_at ?? null,
+    }
   }
 
   private toRowParams(entry: GlossaryEntry) {

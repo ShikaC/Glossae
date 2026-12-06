@@ -120,8 +120,27 @@ export function atomicWriteFileSync(
 
 export function appendJsonlLineSync(filePath: string, record: unknown): void {
   const dir = path.dirname(filePath)
-  fs.mkdirSync(dir, { recursive: true })
-  const line = `${JSON.stringify(record)}\n`
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  let prefix = ''
+  // 若磁盘现有文件非空且末尾缺少换行符（例如未修复的崩溃半行），前置补齐换行符防止新记录与半行粘连丢数
+  try {
+    const stat = fs.statSync(filePath)
+    if (stat.size > 0) {
+      const readFd = fs.openSync(filePath, 'r')
+      try {
+        const lastByte = Buffer.alloc(1)
+        fs.readSync(readFd, lastByte, 0, 1, stat.size - 1)
+        if (lastByte[0] !== 0x0a) {
+          prefix = '\n'
+        }
+      } finally {
+        fs.closeSync(readFd)
+      }
+    }
+  } catch {
+    // 文件尚未创建时直接追加
+  }
+  const line = `${prefix}${JSON.stringify(record)}\n`
   const fd = fs.openSync(filePath, 'a', 0o600)
   try {
     fs.writeFileSync(fd, line, 'utf8')

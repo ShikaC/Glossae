@@ -40,17 +40,19 @@ const MAX_LOG_MESSAGE_CHARS = 4096
 export function sanitizeLogMessage(raw: string): string {
   const sanitized = raw
     .replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+/gi, 'data:image/[REDACTED]')
-    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    // 覆盖 Bearer / Basic / Token / Digest 等常见 HTTP 认证方案及后续凭据
+    .replace(/\b((?:Bearer|Basic|Token|Digest)\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[REDACTED]')
     .replace(
-      /((?:x-api-key|x-subscription-token|authorization|api[_-]?key|access[_-]?token|secret[_-]?key)\s*["']?\s*[:=]\s*["']?)[^\s"',;}{]{6,}/gi,
+      /((?:x-api-key|x-subscription-token|authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|password|set-cookie|cookie)\s*["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic|Token)\s+)?[^\s"',;}{]{6,}/gi,
       '$1[REDACTED]',
     )
     .replace(
-      /\b(sk-[A-Za-z0-9_-]{8,}|tvly-[A-Za-z0-9_-]{8,}|BSA[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{12,}|xai-[A-Za-z0-9_-]{12,})\b/g,
+      /\b(sk-[A-Za-z0-9_-]{8,}|tvly-[A-Za-z0-9_-]{8,}|BSA[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{12,}|xai-[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g,
       '[REDACTED]',
     )
-    .replace(/(https?:\/\/)([^/\s@]+)@/gi, '$1[REDACTED]@')
-    .replace(/(https?:\/\/[^\s?#]+)\?[^\s#]*/gi, '$1?[REDACTED]')
+    .replace(/((?:https?|wss?):\/\/)([^/\s@]+)@/gi, '$1[REDACTED]@')
+    .replace(/((?:https?|wss?):\/\/[^\s?#]+)\?[^\s#]*/gi, '$1?[REDACTED]')
+    .replace(/((?:https?|wss?):\/\/[^\s#]+)#[^\s]*/gi, '$1#[REDACTED]')
 
   if (sanitized.length <= MAX_LOG_MESSAGE_CHARS) {
     return sanitized

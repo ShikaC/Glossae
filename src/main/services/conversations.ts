@@ -8,6 +8,7 @@ import type {
   ArchivedConversationTurn,
 } from '@core/conversations/index'
 import { deriveConversationTitle } from '@core/conversations/index'
+import { GlossaeError } from '@contracts/errors'
 import type { ConversationTurn } from '@contracts/types'
 import type { StructuredLogger } from './logger'
 import type { SettingsService } from './settings'
@@ -130,10 +131,10 @@ export class ConversationArchiveService {
     }
     const previousRecords = [...this.records]
     this.records.unshift(record)
-    const overflowAssets = this.pruneOverflow()
+    const overflowAssets = this.pruneOverflow(record.id)
     if (!this.persistAtomic()) {
       this.records = previousRecords
-      return { ...record, turns: [] }
+      throw new GlossaeError('E_STORE_CORRUPT', '创建会话写入本地留档失败，请检查磁盘空间与权限')
     }
     for (const asset of overflowAssets) {
       this.removeAsset(asset)
@@ -254,7 +255,7 @@ export class ConversationArchiveService {
       }
     }
 
-    const overflowAssets = this.pruneOverflow()
+    const overflowAssets = this.pruneOverflow(existing.id)
     const persisted = this.persistAtomic()
     if (!persisted) {
       // 索引写盘失败时回滚内存快照并回收本次新写入的截图文件，消除孤儿文件与内存分叉
@@ -396,10 +397,16 @@ export class ConversationArchiveService {
     this.onChanged?.(this.listSummaries())
   }
 
-  private pruneOverflow(): string[] {
+  private pruneOverflow(protectedId?: string): string[] {
     if (this.records.length <= MAX_ARCHIVED_CONVERSATIONS) return []
-    // 容量淘汰优先保护已归档会话：先按更新时间从旧到新淘汰未归档活跃会话，确需继续淘汰时再处理归档会话
+    // 容量淘汰始终保护当前刚创建或写入的会话；其余记录优先保留已归档会话并淘汰最旧记录，
+    // 防止归档箱满 500 条时当场裁掉刚新建/留档的活跃会话
     this.records.sort((a, b) => {
+      if (protectedId) {
+        const aProtected = a.id === protectedId ? 1 : 0
+        const bProtected = b.id === protectedId ? 1 : 0
+        if (aProtected !== bProtected) return bProtected - aProtected
+      }
       const aArchived = a.archivedAt ? 1 : 0
       const bArchived = b.archivedAt ? 1 : 0
       if (aArchived !== bArchived) return bArchived - aArchived

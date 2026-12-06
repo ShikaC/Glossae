@@ -118,12 +118,25 @@ export class ModelUsageService {
     return { ...next }
   }
 
-  recordFailure(params: { profileId: string }): ModelUsageStats {
+  recordFailure(params: {
+    profileId: string
+    promptTokens?: number
+    completionTokens?: number
+    totalTokens?: number
+    estimated?: boolean
+  }): ModelUsageStats {
     if (!isSafeProfileKey(params.profileId)) {
       return createEmptyModelUsageStats(params.profileId)
     }
     const prev = this.byProfile[params.profileId]
-    const next = applyUsageFailure(prev, params.profileId)
+    const next = applyUsageFailure(prev, params.profileId, {
+      ...(params.promptTokens !== undefined ? { promptTokens: params.promptTokens } : {}),
+      ...(params.completionTokens !== undefined
+        ? { completionTokens: params.completionTokens }
+        : {}),
+      ...(params.totalTokens !== undefined ? { totalTokens: params.totalTokens } : {}),
+      ...(params.estimated !== undefined ? { estimated: params.estimated } : {}),
+    })
     this.byProfile[params.profileId] = next
     if (!this.saveToDisk()) {
       if (prev) this.byProfile[params.profileId] = prev
@@ -143,6 +156,7 @@ export class ModelUsageService {
     if (!this.saveToDisk()) {
       if (prev) this.byProfile[profileId] = prev
       else delete this.byProfile[profileId]
+      return prev ? { ...prev } : createEmptyModelUsageStats(profileId)
     }
     return { ...empty }
   }
@@ -152,6 +166,15 @@ export class ModelUsageService {
     this.byProfile = createNullProtoMap()
     if (!this.saveToDisk()) {
       this.byProfile = prev
+      return {
+        ...createEmptyModelUsageStats('__global__'),
+        totalRequests: Object.values(prev).reduce((sum, s) => sum + s.totalRequests, 0),
+        successRequests: Object.values(prev).reduce((sum, s) => sum + s.successRequests, 0),
+        failedRequests: Object.values(prev).reduce((sum, s) => sum + s.failedRequests, 0),
+        promptTokens: Object.values(prev).reduce((sum, s) => sum + s.promptTokens, 0),
+        completionTokens: Object.values(prev).reduce((sum, s) => sum + s.completionTokens, 0),
+        totalTokens: Object.values(prev).reduce((sum, s) => sum + s.totalTokens, 0),
+      }
     }
     return createEmptyModelUsageStats('__global__')
   }

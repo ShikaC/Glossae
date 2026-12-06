@@ -59,6 +59,16 @@ function stripInlineYamlComment(raw: string): string {
   return raw
 }
 
+const RAW_YAML_EXPR_TAG = Symbol('glossae.rawYamlExpr')
+interface RawYamlExpr {
+  [RAW_YAML_EXPR_TAG]: true
+  raw: string
+}
+
+function isRawYamlExpr(value: unknown): value is RawYamlExpr {
+  return typeof value === 'object' && value !== null && RAW_YAML_EXPR_TAG in value
+}
+
 function parseYamlScalar(raw: string): { ok: true; value: unknown } | { ok: false } {
   const s = stripInlineYamlComment(raw).trim()
   if (s === '' || s === 'null' || s === '~') return { ok: true, value: null }
@@ -82,10 +92,12 @@ function parseYamlScalar(raw: string): { ok: true; value: unknown } | { ok: fals
     if (!s.endsWith(']')) return { ok: false }
     const inner = s.slice(1, -1).trim()
     if (!inner) return { ok: true, value: [] }
-    // 支持带逗号的引号数组元素（例如 ["a, b", "c"]），区分双引号反斜杠转义与单引号 '' 转义
+    // 支持带逗号的引号元素与嵌套花括号/方括号元素（如 [{a: 1, b: 2}]）
     const parts: string[] = []
     let cur = ''
     let quote: '"' | "'" | null = null
+    let braceDepth = 0
+    let bracketDepth = 0
     for (let i = 0; i < inner.length; i += 1) {
       const ch = inner[i]!
       if (quote) {
@@ -106,21 +118,61 @@ function parseYamlScalar(raw: string): { ok: true; value: unknown } | { ok: fals
       } else if (ch === '"' || ch === "'") {
         quote = ch
         cur += ch
-      } else if (ch === ',') {
+      } else if (ch === '{') {
+        braceDepth += 1
+        cur += ch
+      } else if (ch === '}') {
+        braceDepth -= 1
+        if (braceDepth < 0) return { ok: false }
+        cur += ch
+      } else if (ch === '[') {
+        bracketDepth += 1
+        cur += ch
+      } else if (ch === ']') {
+        bracketDepth -= 1
+        if (bracketDepth < 0) return { ok: false }
+        cur += ch
+      } else if (ch === ',' && braceDepth === 0 && bracketDepth === 0) {
         parts.push(cur)
         cur = ''
       } else {
         cur += ch
       }
     }
-    if (quote) return { ok: false }
+    if (quote || braceDepth !== 0 || bracketDepth !== 0) return { ok: false }
     parts.push(cur)
     const items = parts.map((part) => parseYamlScalar(part))
     if (items.some((item) => !item.ok)) return { ok: false }
     return { ok: true, value: items.map((item) => (item as { ok: true; value: unknown }).value) }
   }
-  if (s.startsWith('{') && !s.endsWith('}')) {
-    return { ok: false }
+  if (s.startsWith('{')) {
+    if (!s.endsWith('}')) return { ok: false }
+    // 校验行内对象花括号与引号成对闭合后原样保真，写回时不转成带引号的字符串
+    let depth = 0
+    let quote: '"' | "'" | null = null
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i]!
+      if (quote) {
+        if (quote === '"' && ch === '\\' && i + 1 < s.length) {
+          i += 1
+          continue
+        }
+        if (quote === "'" && ch === "'" && s[i + 1] === "'") {
+          i += 1
+          continue
+        }
+        if (ch === quote) quote = null
+      } else if (ch === '"' || ch === "'") {
+        quote = ch
+      } else if (ch === '{') {
+        depth += 1
+      } else if (ch === '}') {
+        depth -= 1
+        if (depth < 0) return { ok: false }
+      }
+    }
+    if (quote || depth !== 0) return { ok: false }
+    return { ok: true, value: { [RAW_YAML_EXPR_TAG]: true, raw: s } as RawYamlExpr }
   }
   return { ok: true, value: s }
 }
@@ -184,13 +236,23 @@ function parseSimpleYamlMap(yamlText: string): Record<string, unknown> | null {
 
 function formatYamlScalar(value: unknown): string {
   if (value === null || value === undefined) return 'null'
+  if (isRawYamlExpr(value)) return value.raw
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => formatYamlScalar(item)).join(', ')}]`
+  }
   if (typeof value === 'boolean' || typeof value === 'number') return String(value)
   const str = String(value)
   if (
     str === '' ||
     str === 'null' ||
+    str === '~' ||
     str === 'true' ||
     str === 'false' ||
+    str === 'yes' ||
+    str === 'no' ||
+    /^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(str) ||
+    /^0[xXoO][0-9a-fA-F]+$/.test(str) ||
+    /^-/.test(str) ||
     /^\s|\s$/.test(str) ||
     /[:#[\]{},&*?|>!%@`'"\n\r]/.test(str)
   ) {
@@ -229,21 +291,27 @@ function findUniqueManagedBlockRange(
   let offset = 0
   let inFence = false
   let fenceChar = ''
+  let fenceLen = 0
   const beginOffsets: number[] = []
   const endOffsets: Array<{ start: number; end: number }> = []
 
   for (let idx = 0; idx < lines.length; idx += 1) {
     const line = lines[idx]!
     const trimmed = line.trim()
-    const fenceMatch = /^(```+|~~~+)/.exec(trimmed)
+    // 严格遵守 CommonMark 围栏规则：闭合围栏须同类字符且长度 >= 开启围栏长度，且不得携带 info string
+    const fenceMatch = /^(```+|~~~+)(.*)$/.exec(trimmed)
     if (fenceMatch) {
-      const markerChar = fenceMatch[1]![0]!
+      const marker = fenceMatch[1]!
+      const rest = (fenceMatch[2] ?? '').trim()
+      const markerChar = marker[0]!
       if (!inFence) {
         inFence = true
         fenceChar = markerChar
-      } else if (markerChar === fenceChar) {
+        fenceLen = marker.length
+      } else if (markerChar === fenceChar && marker.length >= fenceLen && rest === '') {
         inFence = false
         fenceChar = ''
+        fenceLen = 0
       }
     } else if (!inFence) {
       if (trimmed === GLOSSAE_BLOCK_BEGIN) {
@@ -270,15 +338,21 @@ function findUniqueManagedBlockRange(
  * 解析 Markdown 文本开头的 YAML frontmatter 与正文，并检查托管块标记是否唯一且完整成对。
  */
 export function parseObsidianNote(raw: string): ParsedObsidianNote {
-  const normalized = raw.replace(/\r\n/g, '\n')
-  const fmMatch = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(normalized)
+  // 剥离可选 UTF-8 BOM，避免含 BOM 的 Obsidian 托管文件失联并重复新建
+  const normalized = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
+  const emptyFmMatch = /^---[ \t]*\n---[ \t]*(?:\n|$)/.exec(normalized)
+  const fmMatch = emptyFmMatch ? null : /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(normalized)
 
   let hasFrontmatter = false
   let frontmatterValid = true
   let frontmatter: Record<string, unknown> = {}
   let body = normalized
 
-  if (fmMatch) {
+  if (emptyFmMatch) {
+    hasFrontmatter = true
+    frontmatterValid = true
+    body = normalized.slice(emptyFmMatch[0].length)
+  } else if (fmMatch) {
     hasFrontmatter = true
     const yamlText = fmMatch[1] ?? ''
     body = normalized.slice(fmMatch[0].length)
@@ -288,7 +362,7 @@ export function parseObsidianNote(raw: string): ParsedObsidianNote {
     } else {
       frontmatter = parsed
     }
-  } else if (normalized.startsWith('---\n')) {
+  } else if (/^---[ \t]*\n/.test(normalized)) {
     hasFrontmatter = true
     frontmatterValid = false
   }
@@ -353,9 +427,13 @@ export function buildManagedFrontmatter(
 }
 
 function escapeManagedBlockMarkers(text: string): string {
-  return text
-    .replace(/<!--\s*glossae:begin\s*-->/gi, '&lt;!-- glossae:begin --&gt;')
-    .replace(/<!--\s*glossae:end\s*-->/gi, '&lt;!-- glossae:end --&gt;')
+  return (
+    text
+      .replace(/<!--\s*glossae:begin\s*-->/gi, '&lt;!-- glossae:begin --&gt;')
+      .replace(/<!--\s*glossae:end\s*-->/gi, '&lt;!-- glossae:end --&gt;')
+      // 防止词条正文内出现未闭合的独占行代码围栏导致后续合并跳过 <!-- glossae:end -->
+      .replace(/^([ \t]*)(```+|~~~+)/gm, '$1\\$2')
+  )
 }
 
 function formatIsoDateDay(iso: string): string {
@@ -484,7 +562,9 @@ export function buildObsidianCandidateFileNames(params: {
 }): string[] {
   const normalized = normalizeTerm(params.term) || params.term.trim()
   const safeTerm = sanitizeFileNameSegment(normalized, 'term')
-  const safeDomain = sanitizeFileNameSegment(params.domain ?? 'general', 'general')
+  // 当 {{domain}} 位于 {{term}} 之前时，将领域段限长至 32 字节以内，避免整体 96 字节截断抹掉术语名
+  const rawSafeDomain = sanitizeFileNameSegment(params.domain ?? 'general', 'general')
+  const safeDomain = sanitizeFileNameSegment(rawSafeDomain, 'general', 32)
 
   const templateIncludesDomain = /\{\{\s*domain\s*\}\}/.test(params.template)
   const rendered = params.template

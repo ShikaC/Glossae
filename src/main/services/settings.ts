@@ -67,6 +67,7 @@ export class SettingsService {
     shortcuts: PersistedSettings['shortcuts']
   }) => void
   private readonly onExcludedAppsChanged?: (excludedApps: readonly string[]) => void
+  private futureVersionReadOnly = false
   private state: PersistedSettings
 
   constructor(options: SettingsServiceOptions) {
@@ -269,7 +270,9 @@ export class SettingsService {
         activeEngineId: engineId,
       },
     }
-    this.persistAtomic(nextState)
+    if (!this.futureVersionReadOnly) {
+      this.persistAtomic(nextState)
+    }
     this.state = nextState
     this.onRuntimeConfigChanged?.(this.getRuntimeConfigView())
     return true
@@ -389,10 +392,15 @@ export class SettingsService {
       }
     }
 
+    // AC-64：仅清理已被删除的悬空 activeEngineId；若默认引擎仅被暂时停用则保留原值供 SearchService 回退
     const nextSearch = patch.search
       ? {
           engines: patch.search.engines,
-          activeEngineId: patch.search.activeEngineId,
+          activeEngineId:
+            patch.search.activeEngineId !== null &&
+            patch.search.engines.some((engine) => engine.id === patch.search!.activeEngineId)
+              ? patch.search.activeEngineId
+              : null,
           webSearch: nextWebSearch,
         }
       : {
@@ -567,7 +575,8 @@ export class SettingsService {
           ? ((rawJson as Record<string, unknown>).configVersion as number)
           : null
       if (rawVersion !== null && rawVersion > CURRENT_CONFIG_VERSION) {
-        // 遇到更高版本配置文件时先安全备份原文件；若备份失败则仅在内存回退默认值，严禁覆写磁盘高版本配置
+        // 遇到更高版本配置文件时先留存只读备份，标记运行期只读锁并在内存回退默认值，严禁覆写磁盘高版本配置
+        this.futureVersionReadOnly = true
         let backedUp = false
         try {
           const ts = new Date().toISOString().replace(/[:.]/g, '-')
@@ -588,27 +597,42 @@ export class SettingsService {
         this.logger?.warn('settings', {
           code: 'E_STORE_CORRUPT',
           message: backedUp
-            ? `检测到更高版本的 settings.json (v${rawVersion} > v${CURRENT_CONFIG_VERSION})，已备份原文件并回退当前版本默认配置`
+            ? `检测到更高版本的 settings.json (v${rawVersion} > v${CURRENT_CONFIG_VERSION})，已备份原文件并仅在内存回退默认配置（保留磁盘原文件）`
             : `检测到更高版本的 settings.json (v${rawVersion} > v${CURRENT_CONFIG_VERSION}) 且备份失败，已保持原文件不动并仅在内存加载默认配置`,
         })
-        const defaults = createDefaultPersistedSettings()
-        if (backedUp) {
-          this.persistAtomic(defaults)
-        }
-        return defaults
+        return createDefaultPersistedSettings()
       }
       const migrated = migrateSettingsObject(rawJson)
       const parsed = persistedSettingsSchema.safeParse(migrated)
       if (parsed.success) {
+        // 兜底清理悬空 activeProfileId，防止启动后所有模型调用与故障转移失效
+        const cleanData: PersistedSettings =
+          parsed.data.activeProfileId &&
+          !parsed.data.profiles.some((p) => p.id === parsed.data.activeProfileId)
+            ? { ...parsed.data, activeProfileId: parsed.data.profiles[0]?.id ?? null }
+            : parsed.data
         // 如果发生了版本迁移，写回迁移后的最新版
         if (
           typeof rawJson === 'object' &&
           rawJson !== null &&
-          (rawJson as Record<string, unknown>).configVersion !== parsed.data.configVersion
+          (rawJson as Record<string, unknown>).configVersion !== cleanData.configVersion
         ) {
-          this.persistAtomic(parsed.data)
+          this.persistAtomic(cleanData)
         }
-        return parsed.data
+        return cleanData
+      }
+      // 单字段不合规时尽量逐顶层字段挽救合法配置与加密密钥，避免因局部字段异常清空全部 secrets
+      const salvaged = salvagePartialSettings(migrated)
+      if (salvaged) {
+        const backedUp = this.backupCorruptSettings()
+        if (backedUp) {
+          try {
+            this.persistAtomic(salvaged)
+          } catch {
+            // 目录只读等写入受阻时保留内存中挽救出的有效配置与密钥
+          }
+        }
+        return salvaged
       }
     } catch {
       // 解析失败时备份损坏文件并加载默认设置
@@ -647,6 +671,12 @@ export class SettingsService {
   }
 
   private persistAtomic(settings: PersistedSettings): void {
+    if (this.futureVersionReadOnly) {
+      throw new GlossaeError(
+        'E_STORE_CORRUPT',
+        '检测到更高版本的 settings.json，为防止降级覆盖已拒绝写入，请升级 Glossae 后再修改设置',
+      )
+    }
     const content = `${JSON.stringify(settings, null, 2)}\n`
     atomicWriteFileSync(this.settingsPath, content)
   }
@@ -756,4 +786,38 @@ function safeOrigin(rawUrl: string): string {
   } catch {
     return rawUrl.trim().toLowerCase()
   }
+}
+
+/**
+ * 当 settings.json 可解析为对象但个别字段校验失败时，逐顶层字段尝试保留通过校验的合法字段
+ * （特别是 profiles 与 secrets 加密密钥），仅对损坏字段回退默认值。
+ */
+function salvagePartialSettings(raw: unknown): PersistedSettings | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return null
+  }
+  const source = raw as Record<string, unknown>
+  const defaults = createDefaultPersistedSettings()
+  const candidate: Record<string, unknown> = { ...defaults }
+  let salvagedAny = false
+
+  const keys = Object.keys(defaults) as Array<keyof PersistedSettings>
+  for (const key of keys) {
+    if (key === 'configVersion' || !(key in source)) continue
+    const probe = { ...defaults, [key]: source[key] }
+    const checked = persistedSettingsSchema.safeParse(probe)
+    if (checked.success) {
+      candidate[key] = checked.data[key]
+      salvagedAny = true
+    }
+  }
+
+  if (!salvagedAny) return null
+  const finalCheck = persistedSettingsSchema.safeParse(candidate)
+  if (!finalCheck.success) return null
+  const data = finalCheck.data
+  if (data.activeProfileId && !data.profiles.some((p) => p.id === data.activeProfileId)) {
+    return { ...data, activeProfileId: data.profiles[0]?.id ?? null }
+  }
+  return data
 }
