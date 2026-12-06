@@ -307,6 +307,7 @@ export const resultContextViewSchema = z.object({
 
 export const resultOpenPayloadSchema: z.ZodType<ResultOpenPayload> = z.object({
   requestId: nonEmptyString,
+  baseRequestId: nonEmptyString.optional(),
   requestKind: z.enum(['first', 'followUp']),
   actionId: modelActionIdSchema,
   selectionId: nonEmptyString.nullable(),

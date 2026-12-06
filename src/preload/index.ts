@@ -43,19 +43,23 @@ const REPLAYABLE_STATE_CHANNELS = new Set<SendChannel>([
 ])
 
 const activeListeners = new Map<SendChannel, Set<(payload: unknown) => void>>()
-const bufferedBeforeSubscribe = new Map<SendChannel, unknown>()
+const bufferedBeforeSubscribe = new Map<SendChannel, { payload: unknown; gen: number }>()
+const pendingReplayCleanups = new Set<SendChannel>()
+let nextBufferGen = 1
 
 for (const channel of SEND_CHANNELS) {
   ipcRenderer.on(channel, (_event: IpcRendererEvent, payload: unknown) => {
     const listeners = activeListeners.get(channel)
     if (listeners && listeners.size > 0) {
+      // 实时事件抵达并直接投递前立即作废旧预缓冲快照，防止待执行微任务用旧状态逆序覆盖新状态
+      bufferedBeforeSubscribe.delete(channel)
       for (const fn of listeners) {
         fn(payload)
       }
       return
     }
     if (REPLAYABLE_STATE_CHANNELS.has(channel)) {
-      bufferedBeforeSubscribe.set(channel, payload)
+      bufferedBeforeSubscribe.set(channel, { payload, gen: nextBufferGen++ })
     }
   })
 }
@@ -102,18 +106,33 @@ const glossaeApi: GlossaeBridgeApi = {
     const typedListener = listener as (payload: unknown) => void
     set.add(typedListener)
 
-    // 若主进程在组件挂载前已推送过状态事件，延后至微任务确认监听器仍存活后再投递并清理，
-    // 防止 React 18/19 StrictMode 双挂载首次 cleanup 丢弃预缓冲状态事件。
-    if (bufferedBeforeSubscribe.has(channel)) {
-      const pending = bufferedBeforeSubscribe.get(channel) as IpcSendMap[C]
+    // 若主进程在组件挂载前已推送过状态事件，延后至微任务确认监听器仍存活后再投递，
+    // 并在同批次全部订阅者消费完后的下一微任务统一清理缓冲：
+    // 1) 防止 React 18/19 StrictMode 双挂载首次 cleanup 丢弃预缓冲状态；
+    // 2) 允许同一渲染 commit 内多个订阅者（如 WorkspaceSurface + SettingsSurface）共享同一份初始状态；
+    // 3) 若期间有更新的实时事件到达，gen 失效立即跳过旧快照投递。
+    const buffered = bufferedBeforeSubscribe.get(channel)
+    if (buffered) {
+      const { payload: pending, gen } = buffered
       queueMicrotask(() => {
-        if (set?.has(typedListener)) {
-          if (bufferedBeforeSubscribe.get(channel) === pending) {
-            bufferedBeforeSubscribe.delete(channel)
-          }
-          listener(pending)
+        if (set?.has(typedListener) && bufferedBeforeSubscribe.get(channel)?.gen === gen) {
+          listener(pending as IpcSendMap[C])
         }
       })
+      if (!pendingReplayCleanups.has(channel)) {
+        pendingReplayCleanups.add(channel)
+        queueMicrotask(() => {
+          queueMicrotask(() => {
+            pendingReplayCleanups.delete(channel)
+            if (
+              bufferedBeforeSubscribe.get(channel)?.gen === gen &&
+              (activeListeners.get(channel)?.size ?? 0) > 0
+            ) {
+              bufferedBeforeSubscribe.delete(channel)
+            }
+          })
+        })
+      }
     }
 
     return () => {

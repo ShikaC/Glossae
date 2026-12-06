@@ -83,9 +83,14 @@ if (!hasSingleInstanceLock) {
     }
   })
 
-  app.whenReady().then(() => {
-    bootstrapMainProcess()
-  })
+  app
+    .whenReady()
+    .then(() => {
+      bootstrapMainProcess()
+    })
+    .catch((err) => {
+      console.error('[glossae] 主进程启动失败:', err)
+    })
 
   app.on('before-quit', (event) => {
     if (quitCleanupFinished) return
@@ -147,6 +152,7 @@ function resolveSafeDevRendererUrl(rawUrl: string | undefined): string | undefin
       (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
       (parsed.hostname === 'localhost' ||
         parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === '[::1]' ||
         parsed.hostname === '::1')
     ) {
       return parsed.toString()
@@ -166,6 +172,11 @@ function bootstrapMainProcess(): void {
   const isDev = Boolean(rendererDevUrl)
 
   const logger = new StructuredLogger(path.join(userDataDir, 'logs'), appVersion)
+  process.on('unhandledRejection', (reason) => {
+    logger.error('app', {
+      message: `unhandledRejection: ${reason instanceof Error ? reason.message : String(reason)}`,
+    })
+  })
   const secretPort = new ElectronSecretAdapter()
   const permissionPort = new ElectronPermissionAdapter()
   const windowPort = new ElectronWindowAdapter()
@@ -195,7 +206,11 @@ function bootstrapMainProcess(): void {
             viaHotkey: true,
           })
         }
-      })()
+      })().catch((err) => {
+        logger.warn('hotkey', {
+          message: `工具栏快捷键执行失败: ${err instanceof Error ? err.message : String(err)}`,
+        })
+      })
     })
     if (ok) {
       registeredToolbarShortcut = accel
@@ -609,7 +624,14 @@ function bootstrapMainProcess(): void {
     },
   })
   knowledgeServiceRef = knowledgeService
-  knowledgeService.initializeAndRecover()
+  try {
+    knowledgeService.initializeAndRecover()
+  } catch (err) {
+    logger.error('knowledge', {
+      code: 'E_STORE_CORRUPT',
+      message: `知识库启动恢复异常，已降级启动主进程: ${err instanceof Error ? err.message : String(err)}`,
+    })
+  }
 
   const requestPipeline = new RequestPipelineService({
     settingsService,
@@ -648,6 +670,7 @@ function bootstrapMainProcess(): void {
       sendDraftCreated: (payload) => {
         windowManager?.sendToSurface('result', 'draft:create', payload)
         windowManager?.sendToSurface('settings', 'draft:create', payload)
+        windowManager?.sendToSurface('knowledge', 'draft:create', payload)
       },
       sendWorkspaceAiStarted: (payload) => {
         windowManager?.sendToSurface('settings', 'workspace:aiStarted', payload)
@@ -952,7 +975,11 @@ function createAppTray(
     {
       label: '显示搜索窗口',
       click: () => {
-        void searchService.showSearch()
+        void searchService.showSearch().catch((err) => {
+          logger.warn('search', {
+            message: `托盘打开搜索窗口失败: ${err instanceof Error ? err.message : String(err)}`,
+          })
+        })
       },
     },
     {

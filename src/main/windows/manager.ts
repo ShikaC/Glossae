@@ -993,11 +993,10 @@ export class WindowManager {
   }
 
   /**
-   * 按 8.5 规则向除 settings 外的所有已打开窗口广播 RuntimeConfigView。
+   * 按 8.5 规则向所有已打开窗口广播 RuntimeConfigView（含 settings 表面以同步外部窗口修改的默认搜索引擎）。
    */
   broadcastRuntimeConfig(config: RuntimeConfigView): void {
-    for (const [surface, entry] of this.singleWindows.entries()) {
-      if (surface === 'settings') continue
+    for (const entry of this.singleWindows.values()) {
       if (entry.window.isDestroyed()) continue
       this.sendToEntry(entry, 'app:runtimeConfigChanged', config)
     }
@@ -1141,7 +1140,14 @@ export class WindowManager {
       }
     })
 
-    void this.loadSurfaceUrl(win, 'capture', { displayId: String(display.displayId) })
+    void this.loadSurfaceUrl(win, 'capture', { displayId: String(display.displayId) }).catch(
+      (err) => {
+        if (win.isDestroyed()) return
+        this.options.logger?.warn('window', {
+          message: `capture 覆盖层加载失败: ${err instanceof Error ? err.message : String(err)}`,
+        })
+      },
+    )
     return overlay
   }
 
@@ -1256,15 +1262,20 @@ export class WindowManager {
         }
       }
       if (
+        !win.isDestroyed() &&
         surface === 'settings' &&
         queue.every((m) => m.channel !== 'settings:navigate' && m.channel !== 'workspace:navigate')
       ) {
         win.webContents.send('settings:navigate', { section: this.currentSettingsSection })
       }
-      if (surface === 'knowledge' && queue.every((m) => m.channel !== 'knowledge:init')) {
+      if (
+        !win.isDestroyed() &&
+        surface === 'knowledge' &&
+        queue.every((m) => m.channel !== 'knowledge:init')
+      ) {
         win.webContents.send('knowledge:init', this.currentKnowledgeState)
       }
-      if (surface === 'review') {
+      if (!win.isDestroyed() && surface === 'review') {
         const queuedInit = queue.some((m) => m.channel === 'draft:init')
         if (!queuedInit && this.currentReviewDraftId) {
           win.webContents.send('draft:init', { draftId: this.currentReviewDraftId })
@@ -1348,7 +1359,12 @@ export class WindowManager {
       })
     }
 
-    void this.loadSurfaceUrl(win, surface)
+    void this.loadSurfaceUrl(win, surface).catch((err) => {
+      if (win.isDestroyed()) return
+      this.options.logger?.warn('window', {
+        message: `窗口 ${surface} 加载失败: ${err instanceof Error ? err.message : String(err)}`,
+      })
+    })
     this.options.logger?.info('window', { message: `created surface=${surface}` })
     return entry
   }
@@ -1412,7 +1428,11 @@ export class WindowManager {
 
     win.webContents.setWindowOpenHandler(({ url }) => {
       if (EXTERNAL_OPEN_ALLOWED_SURFACES.has(surface) && isSafeExternalUrl(url)) {
-        void shell.openExternal(url)
+        void shell.openExternal(url).catch((err) => {
+          this.options.logger?.warn('window', {
+            message: `外部链接打开失败: ${err instanceof Error ? err.message : String(err)}`,
+          })
+        })
       }
       return { action: 'deny' }
     })

@@ -550,9 +550,15 @@ export class RequestPipelineService {
       prevCurrent.abortController = null
       if (prevRunning) {
         const partial = extractStreamingCoreMeaning(prevCurrent.rawStreamBuffer) ?? ''
+        const allowCaptureSelection =
+          this.conversation.session.contextSnapshot.origin !== 'capture' ||
+          this.settingsService.getSettingsView().archive.saveCaptureImages
         const interrupted = buildInterruptedAnswerPlaceholder({
           actionId: prevCurrent.actionId,
-          title: this.getFallbackTitle(this.conversation.session.contextSnapshot),
+          title: this.getFallbackTitle(
+            this.conversation.session.contextSnapshot,
+            allowCaptureSelection,
+          ),
           partialCoreMeaning: partial,
         })
         prevCurrent.answer = interrupted
@@ -641,7 +647,13 @@ export class RequestPipelineService {
       record.abortController?.abort()
       record.abortController = null
       const partial = extractStreamingCoreMeaning(record.rawStreamBuffer) ?? ''
-      const fallbackTitle = this.getFallbackTitle(this.conversation.session.contextSnapshot)
+      const allowCaptureSelection =
+        this.conversation.session.contextSnapshot.origin !== 'capture' ||
+        this.settingsService.getSettingsView().archive.saveCaptureImages
+      const fallbackTitle = this.getFallbackTitle(
+        this.conversation.session.contextSnapshot,
+        allowCaptureSelection,
+      )
       record.answer = buildInterruptedAnswerPlaceholder({
         actionId: record.actionId,
         title: fallbackTitle,
@@ -676,7 +688,13 @@ export class RequestPipelineService {
     record.abortController = null
 
     const partial = extractStreamingCoreMeaning(record.rawStreamBuffer) ?? ''
-    const fallbackTitle = this.getFallbackTitle(this.conversation.session.contextSnapshot)
+    const allowCaptureSelection =
+      this.conversation.session.contextSnapshot.origin !== 'capture' ||
+      this.settingsService.getSettingsView().archive.saveCaptureImages
+    const fallbackTitle = this.getFallbackTitle(
+      this.conversation.session.contextSnapshot,
+      allowCaptureSelection,
+    )
     const interruptedAnswer = buildInterruptedAnswerPlaceholder({
       actionId: record.actionId,
       title: fallbackTitle,
@@ -714,6 +732,11 @@ export class RequestPipelineService {
     if (!canRetryError && !canRetryInterrupted && !canWebVerifyDone) {
       throw new GlossaeError('E_REQUEST_STATE', '当前请求状态不允许重试')
     }
+    if (!record.readyReceived) {
+      throw new GlossaeError('E_REQUEST_STATE', '结果面板尚未完成就绪握手，请稍后重试')
+    }
+    this.clearReadyTimer(record)
+    record.pendingReloadReplay = false
 
     const activeProfile = this.settingsService.getActiveProfile()
     if (!activeProfile) {
@@ -899,6 +922,7 @@ export class RequestPipelineService {
     if (!this.conversation) return
     const payload: ResultOpenPayload = {
       requestId: record.requestId,
+      baseRequestId: record.baseRequestId,
       requestKind: record.requestKind,
       actionId: record.actionId,
       selectionId: record.selectionId,
@@ -1209,6 +1233,7 @@ export class RequestPipelineService {
                 : undefined,
             includeDocumentText: record.includeDocumentText,
             hasAttachedImage: passParams.attachImage,
+            maxInputTokens: Math.max(1024, profile.contextWindow - profile.maxOutputTokens),
             ...(passParams.passWebSources.length > 0
               ? { webSources: passParams.passWebSources }
               : {}),
@@ -1306,7 +1331,9 @@ export class RequestPipelineService {
             if (firstChunkMs === null) firstChunkMs = nowTs - startedAt
             if (reasoningStartedAt === null) reasoningStartedAt = nowTs
             reasoningEndedAt = nowTs
-            reasoningChars += delta.text
+            if (reasoningChars.length < 512 * 1024) {
+              reasoningChars += delta.text.slice(0, 512 * 1024 - reasoningChars.length)
+            }
             if (streamEnabled) {
               emittedStreamDelta = true
               this.callbacks.sendAiDelta({
@@ -1500,6 +1527,7 @@ export class RequestPipelineService {
               actionId: record.actionId,
               translationTargetLanguage: settings.translationTargetLanguage,
               instruction: record.instruction,
+              maxInputTokens: Math.max(1024, profile.contextWindow - profile.maxOutputTokens),
               ...(candidateWebSources.length > 0 ? { webSources: candidateWebSources } : {}),
             })
             passResult = await runSingleProviderPass({
@@ -1641,6 +1669,16 @@ export class RequestPipelineService {
                 : '模型请求失败'
           const errRetryable =
             candidateErr instanceof GlossaeError ? candidateErr.appError.retryable : true
+          // 将当前候选分段 Map 已消耗的 Token 附着在失败记录中，避免重复计数或虚增 successRequests
+          const partialUsage =
+            candidateMapUsage.totalTokens > 0
+              ? {
+                  promptTokens: candidateMapUsage.promptTokens,
+                  completionTokens: candidateMapUsage.completionTokens,
+                  totalTokens: candidateMapUsage.totalTokens,
+                  estimated: candidateMapUsage.estimated,
+                }
+              : undefined
           if (
             abortController.signal.aborted ||
             !this.isCurrentRequest(record.requestId) ||
@@ -1648,6 +1686,13 @@ export class RequestPipelineService {
             emittedStreamDelta ||
             !hasNextCandidate
           ) {
+            if (partialUsage && !abortController.signal.aborted) {
+              ;(
+                candidateErr as Error & {
+                  __partialUsage?: typeof partialUsage
+                }
+              ).__partialUsage = partialUsage
+            }
             if (!hasNextCandidate && failedAttempts.length > 0 && !abortController.signal.aborted) {
               failedAttempts.push({
                 name: profile.name,
@@ -1663,11 +1708,16 @@ export class RequestPipelineService {
               const summaryLines = failedAttempts.map(
                 (item, idx) => `${idx + 1}) ${item.name} (${item.model})：${item.message}`,
               )
-              throw new GlossaeError(
+              const summaryErr = new GlossaeError(
                 finalCode,
                 `所有已配置模型均调用失败：\n${summaryLines.join('\n')}`,
                 { retryable: finalRetryable },
               )
+              if (partialUsage) {
+                ;(summaryErr as Error & { __partialUsage?: typeof partialUsage }).__partialUsage =
+                  partialUsage
+              }
+              throw summaryErr
             }
             throw candidateErr
           }
@@ -1678,7 +1728,10 @@ export class RequestPipelineService {
             retryable: errRetryable,
           })
           const nextCandidate = failoverChain[candidateIndex + 1]!
-          this.usageService?.recordFailure({ profileId: profile.id })
+          this.usageService?.recordFailure({
+            profileId: profile.id,
+            ...(partialUsage ?? {}),
+          })
           this.logger?.warn('requests', {
             requestId: record.requestId,
             baseRequestId: record.baseRequestId,
@@ -2001,8 +2054,19 @@ export class RequestPipelineService {
       record.abortController = null
 
       if (enteredModelPhase) {
+        const partialUsage = (
+          err as Error & {
+            __partialUsage?: {
+              promptTokens: number
+              completionTokens: number
+              totalTokens: number
+              estimated: boolean
+            }
+          }
+        ).__partialUsage
         this.usageService?.recordFailure({
           profileId: profile.id,
+          ...(partialUsage ?? {}),
         })
       }
 
@@ -2078,15 +2142,21 @@ export class RequestPipelineService {
 
         let summary: string
         try {
+          const mapMaxOutput =
+            params.record.actionId === 'translate' || params.record.actionId === 'polish'
+              ? Math.min(params.profile.maxOutputTokens, 2048)
+              : Math.min(params.profile.maxOutputTokens, 768)
           summary = await this.collectStreamText(
             {
               profile: params.profile,
               system: mapPrompt.system,
               messages: mapPrompt.messages,
-              maxOutputTokens: Math.min(params.profile.maxOutputTokens, 768),
+              maxOutputTokens: mapMaxOutput,
               temperature: Math.min(params.profile.temperature, 0.5),
               jsonMode: false,
               stream: false,
+              // 分片 Map 阶段显式关闭深度思考，防止思考链耗尽输出预算导致正文退化为原文前 240 字
+              deepThinking: false,
               sessionId: params.record.baseRequestId,
             },
             phaseController.signal,
@@ -2150,7 +2220,10 @@ export class RequestPipelineService {
     usedVisionImage = false,
     skipEvidenceModelRetry = false,
   ): Promise<AnswerPayload> {
-    const fallbackTitle = this.getFallbackTitle(snapshot)
+    // 严格遵守截图零落盘边界：未开启 saveCaptureImages 时禁止将截图 OCR 原文前 40 字回退为可持久化标题
+    const saveCaptureImages = this.settingsService.getSettingsView().archive.saveCaptureImages
+    const allowCaptureSelection = snapshot.origin !== 'capture' || saveCaptureImages
+    const fallbackTitle = this.getFallbackTitle(snapshot, allowCaptureSelection)
     let modelRetryUsed = false
 
     let parsed = parseModelAnswerJson(record.rawStreamBuffer, record.actionId, fallbackTitle)
@@ -2608,6 +2681,7 @@ export class RequestPipelineService {
           history: historyTurns.length > 0 ? historyTurns : undefined,
           includeDocumentText: false,
           hasAttachedImage: false,
+          maxInputTokens: Math.max(1024, profile.contextWindow - profile.maxOutputTokens),
           ...(sources.length > 0 ? { webSources: sources } : {}),
         })
 
@@ -2644,7 +2718,7 @@ export class RequestPipelineService {
               reasoningEndedAt = Date.now()
             }
             if (rawBuffer.length < 512 * 1024) {
-              rawBuffer += delta.text
+              rawBuffer += delta.text.slice(0, 512 * 1024 - rawBuffer.length)
             }
             if (streamEnabled) {
               this.callbacks.sendWorkspaceAiDelta?.({
@@ -2659,7 +2733,7 @@ export class RequestPipelineService {
             if (reasoningStartedAt === null) reasoningStartedAt = nowTs
             reasoningEndedAt = nowTs
             if (reasoningBuffer.length < 512 * 1024) {
-              reasoningBuffer += delta.text
+              reasoningBuffer += delta.text.slice(0, 512 * 1024 - reasoningBuffer.length)
             }
             if (streamEnabled) {
               streamedAnyText = true

@@ -111,8 +111,9 @@ export class SearchViewController {
     })
     searchSession.setPermissionCheckHandler(() => false)
     // 阻断搜索视图内任意公网网页发起的本机/内网/云元数据子资源（fetch/XHR/WebSocket/img/script）与 DNS 解析绕过
-    const dnsCache = new Map<string, { blocked: boolean; expiresAt: number }>()
-    const DNS_CACHE_TTL_MS = 30_000
+    // 仅缓存受限拦截结果，放行域名每次实时核验，且 DNS 失败采取保守阻断（fail-closed）
+    const blockedDnsCache = new Map<string, number>()
+    const BLOCKED_DNS_TTL_MS = 30_000
     searchSession.webRequest.onBeforeRequest((details, callback) => {
       if (!this.isAllowedSubresourceUrl(details.url)) {
         callback({ cancel: true })
@@ -147,21 +148,26 @@ export class SearchViewController {
         return
       }
       const now = Date.now()
-      const cached = dnsCache.get(hostname)
-      if (cached && cached.expiresAt > now) {
-        callback({ cancel: cached.blocked })
+      const blockedUntil = blockedDnsCache.get(hostname)
+      if (blockedUntil !== undefined && blockedUntil > now) {
+        callback({ cancel: true })
         return
       }
       void dns
         .lookup(hostname, { all: true })
         .then((records) => {
-          const blocked = records.some((rec) => isBlockedIpAddress(rec.address))
-          if (dnsCache.size > 512) dnsCache.clear()
-          dnsCache.set(hostname, { blocked, expiresAt: Date.now() + DNS_CACHE_TTL_MS })
+          const blocked =
+            records.length === 0 || records.some((rec) => isBlockedIpAddress(rec.address))
+          if (blocked) {
+            if (blockedDnsCache.size > 512) blockedDnsCache.clear()
+            blockedDnsCache.set(hostname, Date.now() + BLOCKED_DNS_TTL_MS)
+          } else {
+            blockedDnsCache.delete(hostname)
+          }
           callback({ cancel: blocked })
         })
         .catch(() => {
-          callback({ cancel: false })
+          callback({ cancel: true })
         })
     })
     // 禁止第三方网页通过自动下载事件未经确认唤起系统默认浏览器
@@ -345,10 +351,8 @@ export class SearchViewController {
   private bindWebContentsEvents(win: BrowserWindow, wc: WebContents): void {
     // target=_blank 与 window.open 在同一视图内打开（AC-21），且拦截内网与非法协议地址
     wc.setWindowOpenHandler(({ url }) => {
-      if (this.isAllowedNavigationUrl(url) && !wc.isDestroyed()) {
-        this.overlayMode = false
-        this.syncBounds()
-        void wc.loadURL(url)
+      if (this.isAllowedNavigationUrl(url) && !wc.isDestroyed() && !win.isDestroyed()) {
+        void this.loadUrl(win, url).catch(() => undefined)
       }
       return { action: 'deny' }
     })

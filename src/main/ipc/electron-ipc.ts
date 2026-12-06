@@ -52,7 +52,13 @@ export function createElectronIpcPlatformHelpers(windowManager: Pick<WindowManag
       }
       return shell.openExternal(url)
     },
-    writeClipboardText: (text: string) => clipboard.writeText(text),
+    writeClipboardText: (text: string) => {
+      try {
+        void Promise.resolve(clipboard.writeText(text)).catch(() => undefined)
+      } catch {
+        // ignore clipboard write failures
+      }
+    },
     pickDirectory: async (): Promise<string | null> => {
       const parent = windowManager.getWindow('settings')
       const result = parent

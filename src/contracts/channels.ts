@@ -304,6 +304,7 @@ export const SURFACE_ALLOWED_SENDS: Readonly<Record<WindowSurface, readonly Send
   ],
   search: ['app:runtimeConfigChanged', 'search:state', 'search:extracted'],
   settings: [
+    'app:runtimeConfigChanged',
     'settings:navigate',
     'draft:create',
     'knowledge:sinkStatus',
@@ -318,6 +319,7 @@ export const SURFACE_ALLOWED_SENDS: Readonly<Record<WindowSurface, readonly Send
   knowledge: [
     'app:runtimeConfigChanged',
     'knowledge:init',
+    'draft:create',
     'knowledge:sinkStatus',
     'knowledge:indexStatus',
   ],

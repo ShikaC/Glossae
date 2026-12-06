@@ -84,6 +84,7 @@ export interface ConversationSession {
 
 export interface ResultOpenPayload {
   requestId: string
+  baseRequestId?: string
   requestKind: RequestKind
   actionId: ModelActionId
   selectionId: string | null
