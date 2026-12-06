@@ -31,5 +31,6 @@
     "src/preload/**/*",
     "tests/**/*",
     "scripts/**/*"
-  ]
+  ],
+  "exclude": ["tests/**/*.test.tsx"]
 }

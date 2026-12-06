@@ -248,18 +248,33 @@ describe('第三轮对抗式审查全量回归测试', () => {
 
     const startHtml = performance.now()
     const pathologicalHtml =
-      '<meta name="description" content="' +
-      'a'.repeat(50_000) +
-      '<script>' +
-      'x'.repeat(20_000) +
+      '<script>alert(1)</script>' +
+      '<script>'.repeat(5_000) +
+      '</script>' +
+      '<!--'.repeat(5_000) +
+      '-->' +
       '<p>正文段落内容</p>'
     const cleaned = htmlToCleanMarkdownText(pathologicalHtml)
     const htmlElapsed = performance.now() - startHtml
-    expect(typeof cleaned).toBe('string')
+    expect(cleaned).toContain('正文段落内容')
+    expect(cleaned).not.toContain('alert(1)')
     expect(htmlElapsed).toBeLessThan(500)
+
+    // 同步验证 extractFromHtml 的 <meta> 解析在大量未闭合/重复标签下保持线性耗时
+    const metaStart = performance.now()
+    const metaAdapter = new SafePageFetchAdapter()
+    const metaHtml =
+      '<html><head>' +
+      '<meta name="description" content="' +
+      'a'.repeat(50_000) +
+      '">' +
+      '<title>测试页</title></head><body><article><p>真实正文内容测试，用于验证正文提取与线性解析性能。</p></article></body></html>'
+    const extracted = metaAdapter.extractFromHtml(metaHtml, 'https://example.com/test')
+    expect(extracted.text).toContain('真实正文内容测试')
+    expect(performance.now() - metaStart).toBeLessThan(500)
   })
 
-  it('H2: SafePageFetchAdapter 在慢速流式响应体读取阶段响应 AbortSignal 及时中止', async () => {
+  it('H2: SafePageFetchAdapter 通过 fetchWithPinnedIp 在慢速流式响应体读取阶段响应 AbortSignal 及时中止', async () => {
     const server = http.createServer((_req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
       res.write('<html><body><p>partial streaming body</p>')
@@ -270,15 +285,24 @@ describe('第三轮对抗式审查全量回归测试', () => {
     const port = typeof addr === 'object' && addr ? addr.port : 0
 
     try {
+      let lookupCalled = 0
       const adapter = new SafePageFetchAdapter({
         allowLoopbackForTest: true,
         timeoutMs: 5000,
+        dnsLookup: async () => {
+          lookupCalled += 1
+          return [{ address: '127.0.0.1', family: 4 }]
+        },
       })
       const ac = new AbortController()
       const abortTimer = setTimeout(() => ac.abort(), 80)
       const t0 = performance.now()
-      await expect(adapter.fetchUrl(`http://127.0.0.1:${port}/slow`, ac.signal)).rejects.toThrow()
+      // 使用域名 + dnsLookup 强制走真实的 fetchWithPinnedIps -> fetchWithPinnedIp 路径
+      await expect(
+        adapter.fetchUrl(`http://pinned-slow.test:${port}/slow`, ac.signal),
+      ).rejects.toThrow()
       clearTimeout(abortTimer)
+      expect(lookupCalled).toBe(1)
       expect(performance.now() - t0).toBeLessThan(1500)
     } finally {
       server.closeAllConnections?.()
@@ -341,15 +365,17 @@ describe('第三轮对抗式审查全量回归测试', () => {
     expect(parsedBom.frontmatterValid).toBe(true)
     expect(parsedBom.hasManagedMarkers).toBe(true)
 
-    // 4 反引号代码块内包含伪造标记不干扰正文真实托管块合并
+    // 4 反引号代码块内嵌套 3 反引号（含 info string）与伪造标记时，必须遵守 CommonMark fenceLen 规则不被提前闭合
     const noteWithFourBackticks = [
       '---',
       'glossae_id: obs-h9',
       '---',
       '````markdown',
+      '```ts',
       GLOSSAE_BLOCK_BEGIN,
       '示例代码块里的伪标记',
       GLOSSAE_BLOCK_END,
+      '```',
       '````',
       '',
       GLOSSAE_BLOCK_BEGIN,
@@ -497,16 +523,17 @@ describe('第三轮对抗式审查全量回归测试', () => {
       translationTargetLanguage: '简体中文',
       instruction: '最新追问问题',
       history: [
-        { role: 'user', content: '很老的第一轮提问 ' + '旧'.repeat(3000) },
         { role: 'assistant', content: '很老的第一轮回答 ' + '答'.repeat(3000) },
-        { role: 'user', content: '最近一轮提问' },
+        { role: 'user', content: '很老的第二轮追问 ' + '旧'.repeat(3000) },
         { role: 'assistant', content: '最近一轮回答' },
       ],
-      maxInputTokens: 1200,
+      maxInputTokens: 2800,
     })
     const combinedHistory = trimmedPrompt.messages.map((m) => m.content).join('\n')
     expect(combinedHistory).toContain('最新追问问题')
-    expect(combinedHistory).not.toContain('很老的第一轮提问')
+    expect(combinedHistory).toContain('最近一轮回答')
+    expect(combinedHistory).not.toContain('很老的第一轮回答')
+    expect(combinedHistory).not.toContain('很老的第二轮追问')
 
     // H12 Reduce 裁剪
     const reducePrompt = buildSegmentReducePrompt({
@@ -528,7 +555,9 @@ describe('第三轮对抗式审查全量回归测试', () => {
       actionId: 'translate',
       translationTargetLanguage: 'English',
     })
+    expect(translateMap.system).toContain('长文分片翻译助手')
     expect(translateMap.system).toContain('翻译为 English')
+    expect(translateMap.system).not.toContain('用简洁清晰的中文输出本节摘要')
     const polishMap = buildSegmentMapPrompt({
       segment: { index: 1, total: 3, text: 'Hello world', estimatedTokens: 10 },
       actionId: 'polish',
@@ -558,21 +587,22 @@ describe('第三轮对抗式审查全量回归测试', () => {
   })
 
   it('M5, M7 & M8: 日志脱敏覆盖 Basic/Token/JWT/Fragment/Password，SSE 尾事件不丢失，UNC 混合斜杠拦截', async () => {
-    // M5
+    // M5（包含 ApiKey 认证方案与不含敏感键名的纯 URL #fragment）
     const sanitized = sanitizeLogMessage(
-      'Authorization: Basic dXNlcjpwYXNz Token tok_abc123456 https://a.com/cb#access_token=secret eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.signature123456 password=mySecret99',
+      'Authorization: Basic dXNlcjpwYXNz Authorization: ApiKey myApiKeySecret99 Token tok_abc123456 https://a.com/cb#pureHashSecret123 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.signature123456 password=mySecret99',
     )
     expect(sanitized).not.toContain('dXNlcjpwYXNz')
+    expect(sanitized).not.toContain('myApiKeySecret99')
     expect(sanitized).not.toContain('tok_abc123456')
-    expect(sanitized).not.toContain('access_token=secret')
+    expect(sanitized).not.toContain('pureHashSecret123')
     expect(sanitized).not.toContain('signature123456')
     expect(sanitized).not.toContain('mySecret99')
 
-    // M7: 末尾缺少空行的 SSE event: error 仍保留 event 类型
+    // M7: 整个事件位于无 \n 尾缓冲（使用单 \r 分隔）时，EOF 尾缓冲仍须解析并保留 event: error
     const encoder = new TextEncoder()
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(encoder.encode('event: error\ndata: {"message":"rate_limit"}'))
+        controller.enqueue(encoder.encode('event: error\rdata: {"message":"rate_limit"}'))
         controller.close()
       },
     })

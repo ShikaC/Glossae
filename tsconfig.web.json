@@ -19,5 +19,5 @@
       "@renderer/*": ["src/renderer/*"]
     }
   },
-  "include": ["src/contracts/**/*", "src/renderer/**/*"]
+  "include": ["src/contracts/**/*", "src/renderer/**/*", "tests/**/*.test.tsx"]
 }

@@ -154,11 +154,16 @@ describe('第二轮对抗式审查全量回归测试', () => {
     }
     expect(events).toEqual(['{"a":1}', '[DONE]'])
 
-    // 中止时丢弃半截尾缓冲
+    // 中止时丢弃半截尾缓冲：先让 parseSseStream 实际消费半截数据进入 buffer，再在下一轮拉取时触发 abort
     const abortCtrl = new AbortController()
+    let pullStep = 0
     const partialStream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(encoder.encode('data: {"partial":true'))
+      pull(controller) {
+        pullStep += 1
+        if (pullStep === 1) {
+          controller.enqueue(encoder.encode('data: {"partial":true'))
+          return
+        }
         abortCtrl.abort()
         controller.close()
       },
@@ -167,6 +172,7 @@ describe('第二轮对抗式审查全量回归测试', () => {
     for await (const evt of parseSseStream(partialStream, { signal: abortCtrl.signal })) {
       abortedEvents.push(evt.data)
     }
+    expect(pullStep).toBeGreaterThanOrEqual(2)
     expect(abortedEvents).toEqual([])
   })
 
@@ -293,14 +299,36 @@ describe('第二轮对抗式审查全量回归测试', () => {
       revisions: [],
       occurrences: [],
     }
-    index.rebuild([sample])
+    const makeTermEntry = (id: string, term: string, domain = '系统架构'): GlossaryEntry => ({
+      ...sample,
+      id,
+      term,
+      normalizedTerm: term.toLowerCase(),
+      domain,
+      coreMeaning: `${term} 核心定义`,
+      evidenceQuote: term,
+      draftId: `d-${id}`,
+    })
+    // 构造 1 条 FTS5 整词命中（alpha）+ 5 条仅子串 LIKE 命中（prealpha1..5），真实检验 offset > 0 不穿透 LIKE
+    index.rebuild([
+      sample,
+      makeTermEntry('e-alpha-exact', 'alpha'),
+      makeTermEntry('e-alpha-sub-1', 'prealpha1'),
+      makeTermEntry('e-alpha-sub-2', 'prealpha2'),
+      makeTermEntry('e-alpha-sub-3', 'prealpha3'),
+      makeTermEntry('e-alpha-sub-4', 'prealpha4'),
+      makeTermEntry('e-alpha-sub-5', 'prealpha5'),
+      makeTermEntry('e-alpha-other-domain', 'alpha', '金融'),
+    ])
 
     // 中文多词检索命中
     const multiWord = index.search({ query: '数据库 索引', limit: 10, offset: 0 })
     expect(multiWord.map((e) => e.id)).toEqual(['e-cjk'])
 
-    // 英文/分词命中后分页越界（offset > 0）返回空数组，不穿透 LIKE 返回重复项
-    const page2 = index.search({ query: 'B+树数据库索引', limit: 10, offset: 5 })
+    // 英文分词命中第 1 页返回精确 FTS5 命中项；第 2 页（offset = 1）越界返回空数组，不穿透 LIKE 返回 prealpha*
+    const page1 = index.search({ query: 'alpha', domain: '系统架构', limit: 10, offset: 0 })
+    expect(page1.map((e) => e.id)).toEqual(['e-alpha-exact'])
+    const page2 = index.search({ query: 'alpha', domain: '系统架构', limit: 10, offset: 1 })
     expect(page2).toEqual([])
     index.close()
   })
