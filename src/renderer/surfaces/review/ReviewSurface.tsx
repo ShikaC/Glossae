@@ -101,10 +101,17 @@ export function ReviewSurface() {
 
   const activeDraftIdRef = useRef<string | null>(null)
   const saveSeqRef = useRef(0)
+  const editSeqRef = useRef(0)
   const pendingSaveRef = useRef<Promise<DraftEntryView | null> | null>(null)
   const dirtyRef = useRef(false)
   const persistDraftEditsRef = useRef<(() => Promise<DraftEntryView | null>) | null>(null)
   const autoCloseTimerRef = useRef<number | null>(null)
+
+  const markDirty = useCallback(() => {
+    editSeqRef.current += 1
+    dirtyRef.current = true
+    setDirty(true)
+  }, [])
 
   const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
   const isZh = locale === 'zh-CN'
@@ -282,8 +289,14 @@ export function ReviewSurface() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return
-      if (e.key === 'Escape' && !busy) {
-        void window.glossae.invoke('review:close')
+      if (e.key === 'Escape' && !busy && !actionBusyRef.current) {
+        if (dirtyRef.current && persistDraftEditsRef.current) {
+          void persistDraftEditsRef.current().finally(() => {
+            void window.glossae.invoke('review:close').catch(() => undefined)
+          })
+        } else {
+          void window.glossae.invoke('review:close').catch(() => undefined)
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -310,6 +323,7 @@ export function ReviewSurface() {
       const effectiveDomain = override?.domain !== undefined ? override.domain : domain
       const effectiveSite = override?.site !== undefined ? override.site : site
       const mySeq = ++saveSeqRef.current
+      const capturedEditSeq = editSeqRef.current
       const previous = pendingSaveRef.current
 
       const task = (async (): Promise<DraftEntryView | null> => {
@@ -335,11 +349,14 @@ export function ReviewSurface() {
             return updated
           }
           setDraft(updated)
-          setDomain(updated.review.domain ?? '')
-          setSite(updated.review.site ?? '')
-          setMergeMode(updated.mergeMode)
-          setDirty(false)
-          dirtyRef.current = false
+          // 仅当保存期间用户未继续键入新内容时才回写服务端字段并清除脏标记，防止在途失焦保存吞掉后续编辑
+          if (editSeqRef.current === capturedEditSeq) {
+            setDomain(updated.review.domain ?? '')
+            setSite(updated.review.site ?? '')
+            setMergeMode(updated.mergeMode)
+            setDirty(false)
+            dirtyRef.current = false
+          }
           await loadDuplicateEntry(updated.duplicateOf, targetDraftId)
           return updated
         } catch (err) {
@@ -400,7 +417,9 @@ export function ReviewSurface() {
         if (awaited) latest = awaited
       }
       if (dirtyRef.current) {
-        latest = await persistDraftEdits()
+        latest = await (persistDraftEditsRef.current
+          ? persistDraftEditsRef.current()
+          : persistDraftEdits())
         if (activeDraftIdRef.current !== targetDraftId) return
       }
       if (!latest) return
@@ -437,6 +456,13 @@ export function ReviewSurface() {
         if (allOk) {
           scheduleAutoClose(180)
         }
+      } else if (res.skipped > 0) {
+        const refreshed = await window.glossae.invoke('draft:get', { draftId: latest.id })
+        if (activeDraftIdRef.current !== targetDraftId) return
+        applyDraftToForm(refreshed)
+        showToast(
+          isZh ? '草稿状态已变更，已同步最新记录' : 'Draft state changed, synced latest status',
+        )
       }
     } catch (err) {
       if (activeDraftIdRef.current !== targetDraftId) return
@@ -737,6 +763,7 @@ export function ReviewSurface() {
                         checked={mergeMode === 'merge'}
                         onChange={() => {
                           setMergeMode('merge')
+                          markDirty()
                           void persistDraftEdits({ mergeMode: 'merge' })
                         }}
                       />
@@ -751,6 +778,7 @@ export function ReviewSurface() {
                         checked={mergeMode === 'create'}
                         onChange={() => {
                           setMergeMode('create')
+                          markDirty()
                           void persistDraftEdits({ mergeMode: 'create' })
                         }}
                       />
@@ -779,7 +807,7 @@ export function ReviewSurface() {
                   value={term}
                   onChange={(e) => {
                     setTerm(e.target.value)
-                    setDirty(true)
+                    markDirty()
                   }}
                   onBlur={() => void persistDraftEdits()}
                 />
@@ -803,10 +831,11 @@ export function ReviewSurface() {
                   isZh={isZh}
                   onChange={(nextDomain) => {
                     setDomain(nextDomain)
-                    setDirty(true)
+                    markDirty()
                   }}
                   onCommit={(nextDomain) => {
                     setDomain(nextDomain)
+                    markDirty()
                     void persistDraftEdits({ domain: nextDomain })
                   }}
                 />
@@ -830,10 +859,11 @@ export function ReviewSurface() {
                   isZh={isZh}
                   onChange={(nextSite) => {
                     setSite(nextSite)
-                    setDirty(true)
+                    markDirty()
                   }}
                   onCommit={(nextSite) => {
                     setSite(nextSite)
+                    markDirty()
                     void persistDraftEdits({ site: nextSite })
                   }}
                 />
@@ -851,7 +881,7 @@ export function ReviewSurface() {
                   value={coreMeaning}
                   onChange={(e) => {
                     setCoreMeaning(e.target.value)
-                    setDirty(true)
+                    markDirty()
                   }}
                   onBlur={() => void persistDraftEdits()}
                 />
@@ -871,7 +901,7 @@ export function ReviewSurface() {
                   value={keyPointsText}
                   onChange={(e) => {
                     setKeyPointsText(e.target.value)
-                    setDirty(true)
+                    markDirty()
                   }}
                   onBlur={() => void persistDraftEdits()}
                 />
@@ -889,7 +919,7 @@ export function ReviewSurface() {
                   value={evidenceQuote}
                   onChange={(e) => {
                     setEvidenceQuote(e.target.value)
-                    setDirty(true)
+                    markDirty()
                   }}
                   onBlur={() => void persistDraftEdits()}
                 />

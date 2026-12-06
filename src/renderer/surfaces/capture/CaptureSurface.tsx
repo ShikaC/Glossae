@@ -52,6 +52,11 @@ export function CaptureSurface() {
   const [selectionRect, setSelectionRect] = useState<Rect | null>(null)
   const [completion, setCompletion] = useState<CaptureCompletion | null>(null)
   const [busyAction, setBusyAction] = useState<'capturing' | 'ocr' | 'explaining' | null>(null)
+  const busyActionRef = useRef<'capturing' | 'ocr' | 'explaining' | null>(null)
+  const setBusy = useCallback((next: 'capturing' | 'ocr' | 'explaining' | null) => {
+    busyActionRef.current = next
+    setBusyAction(next)
+  }, [])
   const [askBoxOpen, setAskBoxOpen] = useState(false)
   const [questionText, setQuestionText] = useState('')
   const [ocrPanelMode, setOcrPanelMode] = useState<
@@ -98,6 +103,10 @@ export function CaptureSurface() {
   }, [session, myDisplayId])
 
   const effectiveDisplayId = myDisplay?.displayId ?? myDisplayId
+  const effectiveDisplayIdRef = useRef<number | null>(effectiveDisplayId)
+  useEffect(() => {
+    effectiveDisplayIdRef.current = effectiveDisplayId
+  }, [effectiveDisplayId])
   const isActiveOwner =
     session !== null && effectiveDisplayId !== null && activeDisplayId === effectiveDisplayId
 
@@ -134,7 +143,7 @@ export function CaptureSurface() {
       setDragStart(null)
       setSelectionRect(null)
       setCompletion(null)
-      setBusyAction(null)
+      setBusy(null)
       setAskBoxOpen(false)
       setQuestionText('')
       setOcrPanelMode(null)
@@ -146,6 +155,11 @@ export function CaptureSurface() {
     const unsubActivate = window.glossae.on('capture:activate', ({ sessionId, displayId }) => {
       if (sessionRef.current && sessionRef.current.sessionId !== sessionId) return
       setActiveDisplayId(displayId)
+      const selfDisplayId = effectiveDisplayIdRef.current
+      if (selfDisplayId !== null && displayId !== selfDisplayId) {
+        setDragStart(null)
+        setSelectionRect(null)
+      }
     })
 
     const unsubCompleted = window.glossae.on('capture:completed', (payload) => {
@@ -154,7 +168,7 @@ export function CaptureSurface() {
       }
       completionRef.current = payload
       setCompletion(payload)
-      setBusyAction(null)
+      setBusy(null)
       setAskBoxOpen(false)
       setQuestionText('')
       setOcrPanelMode(null)
@@ -174,7 +188,7 @@ export function CaptureSurface() {
       ) {
         return
       }
-      setBusyAction(null)
+      setBusy(null)
       if (payload.error) {
         setOcrError(payload.error)
         setOcrPanelMode((prev) => prev ?? 'extract')
@@ -194,7 +208,7 @@ export function CaptureSurface() {
       unsubCompleted()
       unsubOcr()
     }
-  }, [])
+  }, [setBusy])
 
   useDocumentTheme(config?.theme)
 
@@ -206,9 +220,9 @@ export function CaptureSurface() {
     async (targetDisplay?: DisplayGeometry) => {
       const curSession = sessionRef.current
       const display = targetDisplay ?? myDisplay
-      if (!curSession || !display) return
+      if (!curSession || !display || busyActionRef.current !== null) return
       const scale = display.scaleFactor > 0 ? display.scaleFactor : 1
-      setBusyAction('capturing')
+      setBusy('capturing')
       setSelectionRect({
         x: 0,
         y: 0,
@@ -223,24 +237,25 @@ export function CaptureSurface() {
           mode: 'fullscreen',
         })
       } catch (err) {
-        setBusyAction(null)
+        if (sessionRef.current?.sessionId !== curSession.sessionId) return
+        setBusy(null)
         const appErr = err as AppError
         showTempStatus(appErr.message || (isZh ? '整屏抓取失败' : 'Fullscreen capture failed'))
       }
     },
-    [myDisplay, isZh, showTempStatus],
+    [myDisplay, isZh, setBusy, showTempStatus],
   )
 
   const submitRegion = useCallback(
     async (localRect: Rect) => {
       const curSession = sessionRef.current
-      if (!curSession || !myDisplay) return
+      if (!curSession || !myDisplay || busyActionRef.current !== null) return
       const displayRect = buildSingleDisplayRectFromDip(localRect, myDisplay)
       if (!displayRect) {
         setSelectionRect(null)
         return
       }
-      setBusyAction('capturing')
+      setBusy('capturing')
       try {
         await window.glossae.invoke('capture:complete', {
           sessionId: curSession.sessionId,
@@ -248,12 +263,13 @@ export function CaptureSurface() {
           mode: 'region',
         })
       } catch (err) {
-        setBusyAction(null)
+        if (sessionRef.current?.sessionId !== curSession.sessionId) return
+        setBusy(null)
         const appErr = err as AppError
         showTempStatus(appErr.message || (isZh ? '截图抓取失败' : 'Capture failed'))
       }
     },
-    [myDisplay, isZh, showTempStatus],
+    [myDisplay, isZh, setBusy, showTempStatus],
   )
 
   const cancelledSessionIdRef = useRef<string | null>(null)
@@ -271,15 +287,15 @@ export function CaptureSurface() {
 
   const handleExplainInitial = useCallback(async () => {
     const curSession = sessionRef.current
-    if (!curSession) return
+    if (!curSession || busyActionRef.current !== null) return
     setAskBoxOpen(false)
     const isVision = Boolean(config?.model.activeProfileVision)
     if (!isVision) {
       setOcrPanelMode('confirmExplain')
       setOcrError(null)
-      setBusyAction('ocr')
+      setBusy('ocr')
     } else {
-      setBusyAction('explaining')
+      setBusy('explaining')
     }
     try {
       await window.glossae.invoke('capture:explain', {
@@ -287,18 +303,19 @@ export function CaptureSurface() {
         enableWebSearch: webSearchOn,
       })
     } catch (err) {
-      setBusyAction(null)
+      if (sessionRef.current?.sessionId !== curSession.sessionId) return
+      setBusy(null)
       if (!isVision) {
         setOcrPanelMode((prev) => (prev === 'confirmExplain' ? null : prev))
       }
       const appErr = err as AppError
       showTempStatus(appErr.message || (isZh ? '发起解释失败' : 'Failed to explain'))
     }
-  }, [config?.model.activeProfileVision, webSearchOn, isZh, showTempStatus])
+  }, [config?.model.activeProfileVision, webSearchOn, isZh, setBusy, showTempStatus])
 
   const handleOpenAsk = useCallback(async () => {
     const curSession = sessionRef.current
-    if (!curSession) return
+    if (!curSession || busyActionRef.current !== null) return
     const isVision = Boolean(config?.model.activeProfileVision)
     if (isVision) {
       setAskBoxOpen((prev) => !prev)
@@ -308,19 +325,20 @@ export function CaptureSurface() {
     setAskBoxOpen(false)
     setOcrPanelMode('askExplain')
     setOcrError(null)
-    setBusyAction('ocr')
+    setBusy('ocr')
     try {
       await window.glossae.invoke('capture:ocr', { sessionId: curSession.sessionId })
     } catch (err) {
-      setBusyAction(null)
+      if (sessionRef.current?.sessionId !== curSession.sessionId) return
+      setBusy(null)
       const appErr = err as AppError
       setOcrError(appErr)
     }
-  }, [config?.model.activeProfileVision])
+  }, [config?.model.activeProfileVision, setBusy])
 
   const handleSubmitVisionAsk = useCallback(async () => {
     const curSession = sessionRef.current
-    if (!curSession) return
+    if (!curSession || busyActionRef.current !== null) return
     const q = questionText.trim()
     if (!q) {
       showTempStatus(
@@ -328,7 +346,7 @@ export function CaptureSurface() {
       )
       return
     }
-    setBusyAction('explaining')
+    setBusy('explaining')
     try {
       await window.glossae.invoke('capture:explain', {
         sessionId: curSession.sessionId,
@@ -336,15 +354,16 @@ export function CaptureSurface() {
         enableWebSearch: webSearchOn,
       })
     } catch (err) {
-      setBusyAction(null)
+      if (sessionRef.current?.sessionId !== curSession.sessionId) return
+      setBusy(null)
       const appErr = err as AppError
       showTempStatus(appErr.message || (isZh ? '发送提问失败' : 'Failed to send question'))
     }
-  }, [questionText, webSearchOn, isZh, showTempStatus])
+  }, [questionText, webSearchOn, isZh, setBusy, showTempStatus])
 
   const handleConfirmExplainWithOcr = useCallback(async () => {
     const curSession = sessionRef.current
-    if (!curSession) return
+    if (!curSession || busyActionRef.current !== null) return
     const trimmed = ocrText.trim()
     if (!trimmed) {
       showTempStatus(isZh ? '识别文本为空，请补充或重新识别' : 'OCR text is empty')
@@ -355,7 +374,7 @@ export function CaptureSurface() {
       showTempStatus(isZh ? '请输入你想基于截图提出的问题' : 'Please enter your question')
       return
     }
-    setBusyAction('explaining')
+    setBusy('explaining')
     try {
       await window.glossae.invoke('capture:explain', {
         sessionId: curSession.sessionId,
@@ -364,41 +383,44 @@ export function CaptureSurface() {
         enableWebSearch: webSearchOn,
       })
     } catch (err) {
-      setBusyAction(null)
+      if (sessionRef.current?.sessionId !== curSession.sessionId) return
+      setBusy(null)
       const appErr = err as AppError
       showTempStatus(appErr.message || (isZh ? '发起解释失败' : 'Failed to explain'))
     }
-  }, [ocrText, questionText, ocrPanelMode, webSearchOn, isZh, showTempStatus])
+  }, [ocrText, questionText, ocrPanelMode, webSearchOn, isZh, setBusy, showTempStatus])
 
   const handleRetryOcr = useCallback(async () => {
     const curSession = sessionRef.current
-    if (!curSession) return
+    if (!curSession || busyActionRef.current !== null) return
     setOcrError(null)
-    setBusyAction('ocr')
+    setBusy('ocr')
     try {
       await window.glossae.invoke('capture:ocr', { sessionId: curSession.sessionId })
     } catch (err) {
-      setBusyAction(null)
+      if (sessionRef.current?.sessionId !== curSession.sessionId) return
+      setBusy(null)
       const appErr = err as AppError
       setOcrError(appErr)
     }
-  }, [])
+  }, [setBusy])
 
   const handleExtractText = useCallback(async () => {
     const curSession = sessionRef.current
-    if (!curSession) return
+    if (!curSession || busyActionRef.current !== null) return
     setAskBoxOpen(false)
     setOcrPanelMode('extract')
     setOcrError(null)
-    setBusyAction('ocr')
+    setBusy('ocr')
     try {
       await window.glossae.invoke('capture:ocr', { sessionId: curSession.sessionId })
     } catch (err) {
-      setBusyAction(null)
+      if (sessionRef.current?.sessionId !== curSession.sessionId) return
+      setBusy(null)
       const appErr = err as AppError
       setOcrError(appErr)
     }
-  }, [])
+  }, [setBusy])
 
   const handleCopyImage = useCallback(async () => {
     const curSession = sessionRef.current
@@ -436,7 +458,15 @@ export function CaptureSurface() {
     setOcrPanelMode(null)
     setOcrText('')
     setOcrError(null)
-    setBusyAction(null)
+    setBusy(null)
+  }, [setBusy])
+
+  useEffect(() => {
+    const onBlur = () => {
+      setDragStart(null)
+    }
+    window.addEventListener('blur', onBlur)
+    return () => window.removeEventListener('blur', onBlur)
   }, [])
 
   useEffect(() => {
@@ -450,7 +480,7 @@ export function CaptureSurface() {
       const target = event.target as HTMLElement | null
       const inEditable = target?.tagName === 'TEXTAREA' || target?.tagName === 'INPUT'
       if (event.key === 'Enter' && inEditable && (event.metaKey || event.ctrlKey)) {
-        if (busyAction !== null) return
+        if (busyActionRef.current !== null) return
         event.preventDefault()
         if (ocrPanelMode) {
           void handleConfirmExplainWithOcr()
@@ -459,7 +489,13 @@ export function CaptureSurface() {
         }
         return
       }
-      if (event.key === 'Enter' && !inEditable && isActiveOwner && !completion && !busyAction) {
+      if (
+        event.key === 'Enter' &&
+        !inEditable &&
+        isActiveOwner &&
+        !completion &&
+        busyActionRef.current === null
+      ) {
         event.preventDefault()
         if (selectionRect && selectionRect.width >= 12 && selectionRect.height >= 12) {
           void submitRegion(selectionRect)
@@ -491,7 +527,7 @@ export function CaptureSurface() {
 
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return
-    if (ocrPanelMode || busyAction) return
+    if (!isActiveOwner || ocrPanelMode || busyActionRef.current !== null) return
     if (event.target !== event.currentTarget) return
 
     const point = clampViewportPoint(event.clientX, event.clientY)
@@ -520,7 +556,7 @@ export function CaptureSurface() {
   const handlePointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!dragStart) return
     const curSessionId = sessionRef.current?.sessionId ?? null
-    if (curSessionId && cancelledSessionIdRef.current === curSessionId) {
+    if (!isActiveOwner || (curSessionId && cancelledSessionIdRef.current === curSessionId)) {
       setDragStart(null)
       setSelectionRect(null)
       return
@@ -754,9 +790,17 @@ export function CaptureSurface() {
                       : 'Ask a question about this image (Enter to send, Shift+Enter for newline)'
                   }
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    if (
+                      e.key === 'Enter' &&
+                      !e.shiftKey &&
+                      !e.nativeEvent.isComposing &&
+                      e.nativeEvent.keyCode !== 229
+                    ) {
                       e.preventDefault()
-                      void handleSubmitVisionAsk()
+                      e.stopPropagation()
+                      if (busyActionRef.current === null) {
+                        void handleSubmitVisionAsk()
+                      }
                     }
                   }}
                 />

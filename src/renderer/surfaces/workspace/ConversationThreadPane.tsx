@@ -150,8 +150,20 @@ export function ConversationThreadPane({
   const endRef = useRef<HTMLDivElement | null>(null)
   const submittingRef = useRef(false)
   const prevConvIdRef = useRef<string | null>(conversation?.id ?? null)
+  const currentConvIdRef = useRef<string | null>(conversation?.id ?? null)
+  const draftRef = useRef(draft)
+  const attachedLongTextRef = useRef<string | null>(attachedLongText)
 
   const currentConvId = conversation?.id ?? null
+  useEffect(() => {
+    currentConvIdRef.current = currentConvId
+  }, [currentConvId])
+  useEffect(() => {
+    draftRef.current = draft
+  }, [draft])
+  useEffect(() => {
+    attachedLongTextRef.current = attachedLongText
+  }, [attachedLongText])
   useEffect(() => {
     const prevId = prevConvIdRef.current
     prevConvIdRef.current = currentConvId
@@ -194,13 +206,24 @@ export function ConversationThreadPane({
         : baseText
     if (!combined) return
     submittingRef.current = true
+    const submittedConvId = currentConvIdRef.current
+    const submittedDraft = draftRef.current
+    const submittedAttachment = attachedLongTextRef.current
     try {
       const ok = await onSendMessage({
         ...(conversation ? { conversationId: conversation.id } : {}),
         instruction: combined,
         enableWebSearch: forceWebSearch ?? webSearchOn,
       })
-      if (ok && !customInstruction) {
+      // 仅当未切离原会话（或空白态首次发消息且草稿与附件均未被用户改写）时清空输入框，防止异步返回误删新会话草稿
+      if (
+        ok &&
+        !customInstruction &&
+        (currentConvIdRef.current === submittedConvId ||
+          (submittedConvId === null &&
+            draftRef.current === submittedDraft &&
+            attachedLongTextRef.current === submittedAttachment))
+      ) {
         setDraft('')
         setAttachedLongText(null)
       }
@@ -221,8 +244,18 @@ export function ConversationThreadPane({
     ? extractStreamingAnswerPreview(activeStreaming.rawTextBuffer)
     : null
   const isBusy = Boolean(activeStreaming && !activeStreaming.error)
+  const otherConversationBusy = Boolean(
+    streamingState &&
+    !streamingState.error &&
+    streamingState.conversationId !== (conversation?.id ?? null),
+  )
+  const composerDisabled = !hasActiveModel || isBusy || otherConversationBusy
   const canVerifyOnWeb = Boolean(
-    conversation && conversation.turns.some((t) => Boolean(t.answer)) && !isBusy && hasActiveModel,
+    conversation &&
+    conversation.turns.some((t) => Boolean(t.answer)) &&
+    !isBusy &&
+    !otherConversationBusy &&
+    hasActiveModel,
   )
 
   return (
@@ -541,15 +574,19 @@ export function ConversationThreadPane({
             className={styles.composerInput}
             aria-label={isZh ? '会话输入框' : 'Conversation input'}
             maxHeight={180}
-            disabled={!hasActiveModel || isBusy}
+            disabled={composerDisabled}
             placeholder={
               !hasActiveModel
                 ? isZh
                   ? '请先点击左侧底部“设置”配置模型档案…'
                   : 'Configure a model in Settings first…'
-                : isZh
-                  ? '输入任意问题或继续追问（Enter 发送，Shift+Enter 换行，长文自动转为文档卡片）'
-                  : 'Ask anything or paste long text (Enter to send, Shift+Enter for newline)'
+                : otherConversationBusy
+                  ? isZh
+                    ? '另一条会话正在生成中，请稍候或先停止生成…'
+                    : 'Another conversation is generating, please wait or pause it…'
+                  : isZh
+                    ? '输入任意问题或继续追问（Enter 发送，Shift+Enter 换行，长文自动转为文档卡片）'
+                    : 'Ask anything or paste long text (Enter to send, Shift+Enter for newline)'
             }
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
@@ -581,7 +618,7 @@ export function ConversationThreadPane({
                   aria-label={isZh ? '联网' : 'Web'}
                   aria-pressed={webSearchOn}
                   aria-describedby="workspace-web-toggle-tip"
-                  disabled={!hasActiveModel || isBusy}
+                  disabled={composerDisabled}
                   onClick={() =>
                     setWebSearchOverride({ convId: currentConvId, value: !webSearchOn })
                   }
@@ -683,7 +720,7 @@ export function ConversationThreadPane({
                     className={`${styles.iconBtn} ${styles.iconBtnSend}`}
                     aria-label={isZh ? '发送' : 'Send'}
                     aria-describedby="workspace-send-tip"
-                    disabled={!hasActiveModel || (!draft.trim() && !attachedLongText)}
+                    disabled={composerDisabled || (!draft.trim() && !attachedLongText)}
                     onClick={() => void handleSubmit()}
                   >
                     <svg

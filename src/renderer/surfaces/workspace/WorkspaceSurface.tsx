@@ -90,6 +90,7 @@ export function WorkspaceSurface() {
   const setStreamingState = updateStreamingState
   const selectedIdRef = useRef<string | null>(null)
   const detailLoadSeqRef = useRef(0)
+  const sendingMessageRef = useRef(false)
   const hasExplicitNavigationRef = useRef(false)
   const earlyStreamBufferRef = useRef(new Map<string, { text: string; reasoning: string }>())
   const settledStreamRef = useRef(
@@ -242,9 +243,11 @@ export function WorkspaceSurface() {
         streamingStateRef.current = null
       }
       setStreamingState((prev) => (prev?.requestId === payload.requestId ? null : prev))
-      setActiveConversation((prev) =>
-        selectedIdRef.current === payload.conversationId ? payload.conversation : prev,
-      )
+      if (selectedIdRef.current === payload.conversationId) {
+        // 递增详情加载序号，阻断先发后至的 conversations:get 覆盖刚完成的最新会话快照
+        detailLoadSeqRef.current += 1
+        setActiveConversation(payload.conversation)
+      }
     })
 
     const unsubWsError = window.glossae.on('workspace:aiError', (payload) => {
@@ -325,8 +328,11 @@ export function WorkspaceSurface() {
       })
       selectConversationId(conversation.id)
       setActiveConversation(conversation)
-      streamingStateRef.current = null
-      setStreamingState(null)
+      // 仅清理非流式错误占位，保留正在后台流式生成的其他会话单槽锁
+      if (streamingStateRef.current?.error) {
+        streamingStateRef.current = null
+        setStreamingState(null)
+      }
       setView('conversations')
     } catch {
       setView('conversations')
@@ -341,6 +347,11 @@ export function WorkspaceSurface() {
   }
 
   async function handleArchiveConversation(conversationId: string): Promise<void> {
+    // 提前捕获当前选中态与候选下一会话，避免归档期间 conversations:changed 先将 selectedIdRef 置空导致失焦
+    const wasSelected = selectedIdRef.current === conversationId
+    const nextCandidate = wasSelected
+      ? (summaries.find((s) => s.id !== conversationId) ?? null)
+      : null
     try {
       await window.glossae.invoke('conversations:archive', { conversationId })
       if (streamingStateRef.current?.conversationId === conversationId) {
@@ -348,11 +359,13 @@ export function WorkspaceSurface() {
         streamingStateRef.current = null
         setStreamingState(null)
       }
-      if (selectedIdRef.current === conversationId) {
-        const next = summaries.find((s) => s.id !== conversationId) ?? null
-        selectConversationId(next?.id ?? null)
-        if (next) {
-          void loadConversationDetail(next.id)
+      if (
+        wasSelected &&
+        (selectedIdRef.current === conversationId || selectedIdRef.current === null)
+      ) {
+        selectConversationId(nextCandidate?.id ?? null)
+        if (nextCandidate) {
+          void loadConversationDetail(nextCandidate.id)
         } else {
           setActiveConversation(null)
         }
@@ -367,7 +380,14 @@ export function WorkspaceSurface() {
     instruction: string
     enableWebSearch: boolean
   }): Promise<boolean> {
+    // 主进程工作台流式通道为单槽执行，已有其他会话正在创建或流式输出时阻止并发抢占
+    const activeStream = streamingStateRef.current
+    if (sendingMessageRef.current || (activeStream && !activeStream.error)) {
+      return false
+    }
+    sendingMessageRef.current = true
     hasExplicitNavigationRef.current = true
+    const initialSelectedId = selectedIdRef.current
     let targetId = params.conversationId
     try {
       if (!targetId) {
@@ -375,8 +395,11 @@ export function WorkspaceSurface() {
           title: params.instruction.slice(0, 40),
         })
         targetId = conversation.id
-        selectConversationId(conversation.id)
-        setActiveConversation(conversation)
+        // 仅当用户在创建等待期间未主动切往其他会话时绑定焦点，避免异步抢占当前视角
+        if (selectedIdRef.current === initialSelectedId) {
+          selectConversationId(conversation.id)
+          setActiveConversation(conversation)
+        }
       }
 
       const res = await window.glossae.invoke('conversations:sendMessage', {
@@ -434,6 +457,8 @@ export function WorkspaceSurface() {
       streamingStateRef.current = errState
       setStreamingState(errState)
       return false
+    } finally {
+      sendingMessageRef.current = false
     }
   }
 
@@ -739,7 +764,7 @@ export function WorkspaceSurface() {
             requestedSection={settingsSection}
             externalTheme={settings?.theme}
             onSectionChange={setSettingsSection}
-            onSettingsChanged={(next) => setSettings(next)}
+            onSettingsChanged={setSettings}
           />
         )}
       </main>

@@ -102,15 +102,26 @@ export function ConfirmDialog({
   function handleConfirmClick(): void {
     if (busy || submittingRef.current) return
     submittingRef.current = true
+    let ret: unknown
     try {
-      onConfirm()
-    } finally {
-      // 若调用方未通过 busy 切换态或同步关闭弹窗，下一微任务后自动释放防连点锁，避免按钮永久锁死
-      queueMicrotask(() => {
+      ret = onConfirm()
+    } catch (err) {
+      submittingRef.current = false
+      throw err
+    }
+    // 若调用方返回 Promise，保持锁直至异步任务 settle；若为同步回调则延后一帧检查 busyRef 避免 React 19 提交前提前解锁
+    if (ret && typeof (ret as PromiseLike<unknown>).then === 'function') {
+      void Promise.resolve(ret).finally(() => {
         if (!busyRef.current) {
           submittingRef.current = false
         }
       })
+    } else {
+      window.setTimeout(() => {
+        if (!busyRef.current) {
+          submittingRef.current = false
+        }
+      }, 0)
     }
   }
 

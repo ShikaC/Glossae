@@ -81,6 +81,10 @@ export function ModelEditorModal({
     return availableModels.filter((id) => id.toLowerCase().includes(q))
   }, [availableModels, modelFilter])
 
+  const submittingRef = useRef(false)
+  const mountedRef = useRef(true)
+  const fetchSeqRef = useRef(0)
+
   async function handleFetchAvailableModels(): Promise<void> {
     const trimmedUrl = draft.baseUrl.trim()
     if (!trimmedUrl) {
@@ -101,6 +105,8 @@ export function ModelEditorModal({
       return
     }
 
+    const reqSeq = ++fetchSeqRef.current
+    const targetProfileId = draft.id
     setFetchingModels(true)
     setFetchFeedback(null)
     try {
@@ -108,11 +114,12 @@ export function ModelEditorModal({
         protocol: draft.protocol,
         baseUrl: trimmedUrl,
         ...(trimmedKey ? { apiKey: trimmedKey } : {}),
-        ...(canReuseStoredKey ? { profileId: draft.id } : {}),
+        ...(canReuseStoredKey ? { profileId: targetProfileId } : {}),
       })
+      if (!mountedRef.current || fetchSeqRef.current !== reqSeq) return
       setLocalFetchedModels(models)
       setModelFilter('')
-      onModelsFetched?.(draft.id, models)
+      onModelsFetched?.(targetProfileId, models)
       if (models.length === 0) {
         setFetchFeedback({
           kind: 'error',
@@ -130,6 +137,7 @@ export function ModelEditorModal({
         setDraft((prev) => (prev.model.trim() ? prev : { ...prev, model: models[0]! }))
       }
     } catch (err) {
+      if (!mountedRef.current || fetchSeqRef.current !== reqSeq) return
       const appErr = err as AppError
       setFetchFeedback({
         kind: 'error',
@@ -138,12 +146,11 @@ export function ModelEditorModal({
           (isZh ? '获取模型列表失败，请检查地址与密钥' : 'Failed to fetch available models'),
       })
     } finally {
-      setFetchingModels(false)
+      if (mountedRef.current && fetchSeqRef.current === reqSeq) {
+        setFetchingModels(false)
+      }
     }
   }
-
-  const submittingRef = useRef(false)
-  const mountedRef = useRef(true)
 
   useEffect(() => {
     mountedRef.current = true
@@ -317,7 +324,7 @@ export function ModelEditorModal({
             <span className={styles.label}>
               {t.model.apiKey} —{' '}
               {effectiveLastFour
-                ? `${t.model.apiKeyStored}${effectiveLastFour}）`
+                ? `${t.model.apiKeyStored}${effectiveLastFour}${isZh ? '）' : ')'}`
                 : t.model.apiKeyNotSet}
             </span>
             <div className={styles.inlineRow}>
@@ -556,7 +563,14 @@ export function ModelEditorModal({
         </div>
 
         <div className={styles.modalFooter}>
-          <button type="button" className={styles.btn} onClick={onClose}>
+          <button
+            type="button"
+            className={styles.btn}
+            disabled={saving}
+            onClick={() => {
+              if (!saving && !submittingRef.current) onClose()
+            }}
+          >
             {t.app.cancel}
           </button>
           <button

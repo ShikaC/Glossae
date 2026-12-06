@@ -108,6 +108,14 @@ export function KnowledgeBrowser({
   const [sinkReportsByDraftId, setSinkReportsByDraftId] = useState<Record<string, SinkReport>>({})
   const [selectedDraftIds, setSelectedDraftIds] = useState<string[]>([])
   const [selectedHistoryIds, setSelectedHistoryIds] = useState<string[]>([])
+  const selectedDraftIdsRef = useRef<string[]>([])
+  const selectedHistoryIdsRef = useRef<string[]>([])
+  useEffect(() => {
+    selectedDraftIdsRef.current = selectedDraftIds
+  }, [selectedDraftIds])
+  useEffect(() => {
+    selectedHistoryIdsRef.current = selectedHistoryIds
+  }, [selectedHistoryIds])
   const [indexStatus, setIndexStatus] = useState<KnowledgeStatus | null>(null)
   const [batchMessage, setBatchMessage] = useState<string | null>(null)
   const [batchInvalids, setBatchInvalids] = useState<ReviewFieldError[]>([])
@@ -598,32 +606,31 @@ export function KnowledgeBrowser({
         .slice(0, 12)
       const normalizedDomain = manualDomain.trim() ? manualDomain.trim() : null
       const normalizedSite = manualSite.trim() ? manualSite.trim() : null
-      // 若前一次尝试因校验失败已生成草稿，原地复用该草稿避免产生孤儿重复草稿
-      let draftId = manualDraftIdRef.current
-      if (draftId) {
-        await window.glossae.invoke('draft:update', {
-          draftId,
-          patch: {
-            term: trimmedTerm,
-            domain: normalizedDomain,
-            site: normalizedSite,
-            coreMeaning: trimmedMeaning,
-            keyPoints,
-            evidenceQuote: manualEvidence.trim(),
-          },
+      // 遵守 AC-57（非审核窗不调用 draft:update）：若前一次提交因校验失败已留下手动草稿，
+      // 先尝试将其移出待审核队列；仅当确实放弃了该待审核草稿（rejected > 0）时才执行 purge，
+      // 避免误删已在独立审核窗收录（written）的历史记录，且在放弃失败时中止提交以免产生重复孤儿草稿
+      const prevDraftId = manualDraftIdRef.current
+      if (prevDraftId) {
+        const rejectRes = await window.glossae.invoke('knowledge:reject', {
+          draftIds: [prevDraftId],
         })
-      } else {
-        const created = await window.glossae.invoke('draft:createManual', {
-          term: trimmedTerm,
-          domain: normalizedDomain,
-          site: normalizedSite,
-          coreMeaning: trimmedMeaning,
-          keyPoints,
-          evidenceQuote: manualEvidence.trim(),
-        })
-        draftId = created.draftId
-        manualDraftIdRef.current = draftId
+        if (rejectRes.rejected > 0) {
+          await window.glossae
+            .invoke('draft:purge', { draftIds: [prevDraftId] })
+            .catch(() => undefined)
+        }
+        manualDraftIdRef.current = null
       }
+      const created = await window.glossae.invoke('draft:createManual', {
+        term: trimmedTerm,
+        domain: normalizedDomain,
+        site: normalizedSite,
+        coreMeaning: trimmedMeaning,
+        keyPoints,
+        evidenceQuote: manualEvidence.trim(),
+      })
+      const draftId = created.draftId
+      manualDraftIdRef.current = draftId
 
       if (approveImmediately) {
         const res = await window.glossae.invoke('knowledge:approve', { draftIds: [draftId] })
@@ -679,6 +686,8 @@ export function KnowledgeBrowser({
   }
 
   async function handleEditEntryAsDraft(entryId: string): Promise<void> {
+    if (actionBusyRef.current) return
+    actionBusyRef.current = true
     setBusy(true)
     try {
       const { draftId } = await window.glossae.invoke('draft:createFromEntry', { entryId })
@@ -688,18 +697,21 @@ export function KnowledgeBrowser({
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '创建修订草稿失败' : 'Failed to create revision draft'))
     } finally {
+      actionBusyRef.current = false
       setBusy(false)
     }
   }
 
   async function handleBatchApprove(): Promise<void> {
-    if (selectedDraftIds.length === 0) return
+    const targetIds = selectedDraftIdsRef.current
+    if (targetIds.length === 0 || actionBusyRef.current) return
+    actionBusyRef.current = true
     setBusy(true)
     setBatchMessage(null)
     setBatchInvalids([])
     try {
       const res = await window.glossae.invoke('knowledge:approve', {
-        draftIds: selectedDraftIds,
+        draftIds: targetIds,
       })
       const writtenCount = res.reports.filter((r) =>
         r.results.every((item) => item.status === 'ok'),
@@ -717,18 +729,21 @@ export function KnowledgeBrowser({
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '批量确认失败' : 'Batch approve failed'))
     } finally {
+      actionBusyRef.current = false
       setBusy(false)
     }
   }
 
   async function handleBatchReject(): Promise<void> {
-    if (selectedDraftIds.length === 0) return
+    const targetIds = selectedDraftIdsRef.current
+    if (targetIds.length === 0 || actionBusyRef.current) return
+    actionBusyRef.current = true
     setBusy(true)
     setBatchMessage(null)
     setBatchInvalids([])
     try {
       const res = await window.glossae.invoke('knowledge:reject', {
-        draftIds: selectedDraftIds,
+        draftIds: targetIds,
       })
       const summary = isZh
         ? `已放弃 ${res.rejected} 条，跳过受保护/不可放弃 ${res.skipped} 条。`
@@ -741,16 +756,19 @@ export function KnowledgeBrowser({
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '批量放弃失败' : 'Batch reject failed'))
     } finally {
+      actionBusyRef.current = false
       setBusy(false)
     }
   }
 
   async function handlePurgeHistory(): Promise<void> {
-    if (selectedHistoryIds.length === 0) return
+    const targetIds = selectedHistoryIdsRef.current
+    if (targetIds.length === 0 || actionBusyRef.current) return
+    actionBusyRef.current = true
     setBusy(true)
     try {
       const res = await window.glossae.invoke('draft:purge', {
-        draftIds: selectedHistoryIds,
+        draftIds: targetIds,
       })
       setSelectedHistoryIds([])
       await loadDrafts()
@@ -763,11 +781,14 @@ export function KnowledgeBrowser({
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '清理历史草稿失败' : 'Purge failed'))
     } finally {
+      actionBusyRef.current = false
       setBusy(false)
     }
   }
 
   async function handleRetrySink(entryId: string): Promise<void> {
+    if (actionBusyRef.current) return
+    actionBusyRef.current = true
     setBusy(true)
     try {
       const report = await window.glossae.invoke('knowledge:retrySink', { entryId })
@@ -778,11 +799,14 @@ export function KnowledgeBrowser({
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '重试写入失败' : 'Retry failed'))
     } finally {
+      actionBusyRef.current = false
       setBusy(false)
     }
   }
 
   async function handleStopRetry(entryId: string): Promise<void> {
+    if (actionBusyRef.current) return
+    actionBusyRef.current = true
     setBusy(true)
     try {
       const report = await window.glossae.invoke('knowledge:stopRetry', { entryId })
@@ -793,6 +817,7 @@ export function KnowledgeBrowser({
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '停止重试失败' : 'Stop retry failed'))
     } finally {
+      actionBusyRef.current = false
       setBusy(false)
     }
   }
@@ -1677,10 +1702,10 @@ export function KnowledgeBrowser({
         cancelLabel={isZh ? '取消' : 'Cancel'}
         busy={busy}
         onCancel={() => {
-          if (!busy) setPendingConfirm(null)
+          if (!busy && !actionBusyRef.current) setPendingConfirm(null)
         }}
         onConfirm={() => {
-          if (!pendingConfirm || busy) return
+          if (!pendingConfirm || busy || actionBusyRef.current) return
           const action = pendingConfirm.onConfirm
           void action().finally(() => {
             setPendingConfirm(null)

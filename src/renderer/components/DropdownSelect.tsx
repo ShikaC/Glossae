@@ -46,6 +46,13 @@ export function DropdownSelect({
   className,
 }: DropdownSelectProps) {
   const [open, setOpen] = useState(false)
+  const [prevDisabled, setPrevDisabled] = useState(disabled)
+  if (disabled !== prevDisabled) {
+    setPrevDisabled(disabled)
+    if (disabled && open) {
+      setOpen(false)
+    }
+  }
   const [highlightIndex, setHighlightIndex] = useState(-1)
   const [coords, setCoords] = useState<MenuCoords | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
@@ -88,8 +95,10 @@ export function DropdownSelect({
     }
   }, [])
 
+  const isOpen = open && !disabled
+
   useEffect(() => {
-    if (!open) return
+    if (!isOpen) return
 
     const handlePointerDown = (e: MouseEvent) => {
       const target = e.target as Node | null
@@ -143,13 +152,13 @@ export function DropdownSelect({
       window.removeEventListener('resize', handleReposition)
       window.removeEventListener('scroll', handleReposition, true)
     }
-  }, [open, computeCoords])
+  }, [isOpen, computeCoords])
 
   useEffect(() => {
-    if (!open || highlightIndex < 0 || !menuRef.current) return
+    if (!isOpen || highlightIndex < 0 || !menuRef.current) return
     const items = menuRef.current.querySelectorAll<HTMLButtonElement>('[role="option"]')
     items[highlightIndex]?.scrollIntoView({ block: 'nearest' })
-  }, [open, highlightIndex])
+  }, [isOpen, highlightIndex])
 
   function openMenu(): void {
     if (disabled) return
@@ -161,7 +170,7 @@ export function DropdownSelect({
   }
 
   function handleSelect(opt: DropdownOption): void {
-    if (opt.disabled) return
+    if (disabled || opt.disabled) return
     setOpen(false)
     if (opt.value !== value) {
       onChange(opt.value)
@@ -171,7 +180,7 @@ export function DropdownSelect({
 
   function moveHighlight(delta: 1 | -1): void {
     if (options.length === 0) return
-    let idx = highlightIndex
+    let idx = highlightIndex === -1 ? (delta === 1 ? -1 : options.length) : highlightIndex
     for (let step = 0; step < options.length; step += 1) {
       idx = (idx + delta + options.length) % options.length
       if (!options[idx]?.disabled) {
@@ -188,30 +197,30 @@ export function DropdownSelect({
         type="button"
         role="combobox"
         aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-controls={open ? listboxId : undefined}
+        aria-expanded={isOpen}
+        aria-controls={isOpen ? listboxId : undefined}
         aria-label={ariaLabel}
         data-value={value}
         disabled={disabled}
         className={`${styles.trigger} ${compact ? styles.triggerCompact : ''} ${
-          open ? styles.triggerOpen : ''
+          isOpen ? styles.triggerOpen : ''
         } ${className ?? ''}`}
         onClick={() => {
-          if (open) setOpen(false)
+          if (isOpen) setOpen(false)
           else openMenu()
         }}
         onKeyDown={(e) => {
           if (e.key === 'ArrowDown') {
             e.preventDefault()
-            if (!open) openMenu()
+            if (!isOpen) openMenu()
             else moveHighlight(1)
           } else if (e.key === 'ArrowUp') {
             e.preventDefault()
-            if (!open) openMenu()
+            if (!isOpen) openMenu()
             else moveHighlight(-1)
           } else if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
-            if (!open) {
+            if (!isOpen) {
               openMenu()
             } else if (highlightIndex >= 0 && options[highlightIndex]) {
               handleSelect(options[highlightIndex]!)
@@ -221,7 +230,7 @@ export function DropdownSelect({
       >
         <span className={styles.triggerText}>{displayLabel}</span>
         <svg
-          className={`${styles.chevron} ${open ? styles.chevronOpen : ''}`}
+          className={`${styles.chevron} ${isOpen ? styles.chevronOpen : ''}`}
           viewBox="0 0 12 12"
           fill="none"
           aria-hidden="true"
@@ -236,7 +245,7 @@ export function DropdownSelect({
         </svg>
       </button>
 
-      {open &&
+      {isOpen &&
         coords &&
         createPortal(
           <div

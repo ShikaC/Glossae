@@ -40,6 +40,8 @@ export function SearchSurface() {
   const inputRef = useRef<HTMLInputElement | null>(null)
   const lastStateUrlRef = useRef<string>('')
   const lastStateQueryRef = useRef<string>('')
+  const extractBusyRef = useRef(false)
+  const explainBusyRef = useRef(false)
 
   function showToast(text: string): void {
     setToast(text)
@@ -62,9 +64,10 @@ export function SearchSurface() {
     })
 
     const unsubState = window.glossae.on('search:state', (next) => {
-      const urlChanged = Boolean(next.url && next.url !== lastStateUrlRef.current)
+      const urlChanged = next.url !== lastStateUrlRef.current
       const queryChanged = Boolean(next.query !== lastStateQueryRef.current)
       if (urlChanged || queryChanged) {
+        extractBusyRef.current = false
         setExtractedForUrl(null)
         setExtractedPreview(null)
         setExtracting(false)
@@ -82,6 +85,7 @@ export function SearchSurface() {
       if (payload.url && lastStateUrlRef.current && payload.url !== lastStateUrlRef.current) {
         return
       }
+      extractBusyRef.current = false
       setExtracting(false)
       setExtractedPreview(payload)
       if (!payload.error && payload.text) {
@@ -199,13 +203,18 @@ export function SearchSurface() {
   }
 
   async function handleExtractPage(): Promise<void> {
+    if (extractBusyRef.current) return
+    extractBusyRef.current = true
     setExtracting(true)
     try {
       await window.glossae.invoke('search:extract', { action: 'extract' })
     } catch (err) {
-      setExtracting(false)
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '正文提取失败' : 'Failed to extract page'))
+    } finally {
+      // 无论 search:extracted 事件是否因 URL 规范化差异被过滤，invoke 结束后都必须释放提取锁
+      extractBusyRef.current = false
+      setExtracting(false)
     }
   }
 
@@ -215,11 +224,15 @@ export function SearchSurface() {
   }
 
   async function handleExplainPage(): Promise<void> {
+    if (explainBusyRef.current) return
+    explainBusyRef.current = true
     try {
       await window.glossae.invoke('search:explainPage')
     } catch (err) {
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '解释当前页面失败' : 'Failed to explain page'))
+    } finally {
+      explainBusyRef.current = false
     }
   }
 
@@ -299,7 +312,7 @@ export function SearchSurface() {
           value={queryInput}
           onChange={(e) => setQueryInput(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
               e.preventDefault()
               void handleSubmitQuery()
             }

@@ -266,6 +266,11 @@ export function ResultSurface() {
           },
         ])
       } else {
+        // 面板崩溃重载后若直接重放追问请求，需以主进程权威 payload.baseRequestId 同步根请求 ID
+        if (payload.baseRequestId) {
+          conversationRequestIdsRef.current.add(payload.baseRequestId)
+          setBaseRequestId(payload.baseRequestId)
+        }
         conversationRequestIdsRef.current.add(payload.requestId)
         const promptText = pendingFollowUpTextRef.current?.trim() || ''
         pendingFollowUpTextRef.current = null
@@ -520,12 +525,25 @@ export function ResultSurface() {
   const retryingRef = useRef(false)
 
   const handleClosePanel = useCallback((requestId: string) => {
-    // 面板关闭即刻清空渲染态中的截图 preview DataURL 与轮次缓存，释放隐藏窗口常驻位图内存
+    // 面板关闭即刻清空渲染态中的截图 preview DataURL、轮次缓存与同步 ref，释放内存并阻断旧响应串扰
+    if (savedAutoCloseTimerRef.current !== null) {
+      window.clearTimeout(savedAutoCloseTimerRef.current)
+      savedAutoCloseTimerRef.current = null
+    }
+    currentRequestIdRef.current = null
+    conversationRequestIdsRef.current.clear()
+    submittingFollowUpRef.current = false
+    pendingFollowUpTextRef.current = null
+    userOpenedReviewRef.current = false
+    setSubmittingFollowUp(false)
     setOpenPayload(null)
+    setBaseRequestId(null)
     setTurns([])
     setActiveDraft(null)
     activeDraftIdRef.current = null
     setSinkReport(null)
+    setDraftError(null)
+    setAutoSavedInResult(false)
     void window.glossae.invoke('result:close', { requestId }).catch(() => undefined)
   }, [])
 
@@ -622,7 +640,11 @@ export function ResultSurface() {
   const canRetry =
     (!streaming && Boolean(activeError?.retryable)) ||
     (!streaming && Boolean(activeAnswer?.interrupted))
-  const canFollowUp = !streaming && Boolean(firstTurn?.answer) && Boolean(baseRequestId)
+  const canFollowUp =
+    !streaming &&
+    Boolean(firstTurn?.answer) &&
+    !firstTurn?.answer?.interrupted &&
+    Boolean(baseRequestId)
 
   async function handleCancel(): Promise<void> {
     if (!openPayload) return
@@ -704,6 +726,7 @@ export function ResultSurface() {
       const instruction = isZh
         ? '请联网搜索并核验上述内容，严格结合上一轮提问所属的领域与场景，只聚焦最吻合的含义并补充准确背景与参考来源，过滤无关同名义项。'
         : 'Please search the web to verify the above within the exact domain of the previous context, focusing only on the matching meaning and filtering out unrelated homonyms.'
+      const targetReqId = openPayload.requestId
       submittingFollowUpRef.current = true
       setSubmittingFollowUp(true)
       pendingFollowUpTextRef.current = displayLabel
@@ -714,6 +737,7 @@ export function ResultSurface() {
           enableWebSearch: true,
         })
       } catch (err) {
+        if (currentRequestIdRef.current !== targetReqId) return
         pendingFollowUpTextRef.current = null
         submittingFollowUpRef.current = false
         setSubmittingFollowUp(false)
@@ -726,9 +750,10 @@ export function ResultSurface() {
   }
 
   async function handleSendFollowUp(): Promise<void> {
-    if (!baseRequestId || submittingFollowUpRef.current) return
+    if (!baseRequestId || !openPayload || submittingFollowUpRef.current) return
     const instruction = followUpText.trim()
     if (!instruction) return
+    const targetReqId = openPayload.requestId
     submittingFollowUpRef.current = true
     setSubmittingFollowUp(true)
     pendingFollowUpTextRef.current = instruction
@@ -738,8 +763,14 @@ export function ResultSurface() {
         instruction,
         enableWebSearch: followUpWebSearch,
       })
-      setFollowUpText('')
+      if (
+        currentRequestIdRef.current === targetReqId ||
+        conversationRequestIdsRef.current.has(targetReqId)
+      ) {
+        setFollowUpText('')
+      }
     } catch (err) {
+      if (currentRequestIdRef.current !== targetReqId) return
       pendingFollowUpTextRef.current = null
       submittingFollowUpRef.current = false
       setSubmittingFollowUp(false)
@@ -835,10 +866,13 @@ export function ResultSurface() {
 
   async function handleRetrySinkInResult(): Promise<void> {
     if (!sinkReport) return
+    const targetEntryId = sinkReport.entryId
+    const targetReqId = currentRequestIdRef.current
     try {
       const next = await window.glossae.invoke('knowledge:retrySink', {
-        entryId: sinkReport.entryId,
+        entryId: targetEntryId,
       })
+      if (currentRequestIdRef.current !== targetReqId) return
       setSinkReport(next)
       const okCount = next.results.filter((r) => r.status === 'ok').length
       const total = next.results.length
@@ -853,6 +887,7 @@ export function ResultSurface() {
             : `Still partial (${okCount}/${total})`,
       )
     } catch (err) {
+      if (currentRequestIdRef.current !== targetReqId) return
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '重试写入失败' : 'Retry failed'))
     }
@@ -860,13 +895,17 @@ export function ResultSurface() {
 
   async function handleStopRetryInResult(): Promise<void> {
     if (!sinkReport) return
+    const targetEntryId = sinkReport.entryId
+    const targetReqId = currentRequestIdRef.current
     try {
       const next = await window.glossae.invoke('knowledge:stopRetry', {
-        entryId: sinkReport.entryId,
+        entryId: targetEntryId,
       })
+      if (currentRequestIdRef.current !== targetReqId) return
       setSinkReport(next)
       showToast(isZh ? '已停止重试，JSONL 已保留' : 'Retry stopped')
     } catch (err) {
+      if (currentRequestIdRef.current !== targetReqId) return
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '停止重试失败' : 'Stop retry failed'))
     }

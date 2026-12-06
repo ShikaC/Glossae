@@ -167,11 +167,12 @@ export function SettingsSurface({
   const [saving, setSaving] = useState(false)
   const savingCountRef = useRef(0)
   const saveQueueRef = useRef<Promise<unknown>>(Promise.resolve())
+  /** 仅保存最后一份经服务端确认持久化的设置快照，确保失败回滚与串行补丁不受未保存草稿或乐观态污染 */
   const settingsRef = useRef<AppSettingsView | null>(null)
-
+  const onSettingsChangedRef = useRef(onSettingsChanged)
   useEffect(() => {
-    settingsRef.current = settings
-  }, [settings])
+    onSettingsChangedRef.current = onSettingsChanged
+  }, [onSettingsChanged])
 
   // 模型编辑弹窗与测试拉取到的可用模型 ID 缓存
   const [editingModal, setEditingModal] = useState<{
@@ -252,6 +253,7 @@ export function SettingsSurface({
           window.glossae.invoke('conversations:list', { archived: true }),
         ])
         if (!active) return
+        settingsRef.current = view
         setSettings(view)
         setPermissions(perm)
         setModelUsage(usageRes.byProfile)
@@ -292,7 +294,7 @@ export function SettingsSurface({
           if (!active || savingCountRef.current > 0) return
           settingsRef.current = fresh
           setSettings(fresh)
-          onSettingsChanged?.(fresh)
+          onSettingsChangedRef.current?.(fresh)
         })
         .catch(() => undefined)
     })
@@ -310,7 +312,7 @@ export function SettingsSurface({
       unsubscribeRuntimeConfig()
       window.removeEventListener('focus', onFocus)
     }
-  }, [showToast, refreshModelUsage, refreshArchivedConversations, selectSection, onSettingsChanged])
+  }, [showToast, refreshModelUsage, refreshArchivedConversations, selectSection])
 
   useEffect(() => {
     let active = true
@@ -404,7 +406,7 @@ export function SettingsSurface({
           const updated = await window.glossae.invoke('settings:update', patch)
           settingsRef.current = updated
           setSettings(updated)
-          onSettingsChanged?.(updated)
+          onSettingsChangedRef.current?.(updated)
           showToast('success', successMessage ?? t.app.saved)
           return true
         } catch (err) {
@@ -427,7 +429,7 @@ export function SettingsSurface({
       saveQueueRef.current = chained.catch(() => false)
       return chained
     },
-    [onSettingsChanged, showToast, t.app.saved],
+    [showToast, t.app.saved],
   )
 
   // 仅在快捷键页签激活时生效快捷键录制，避免切页后捕获监听继续劫持全页按键
@@ -435,10 +437,25 @@ export function SettingsSurface({
 
   // 快捷键按键录制监听
   useEffect(() => {
-    if (!activeRecordingShortcut || !settings) return
+    if (!activeRecordingShortcut) return
     const field = activeRecordingShortcut
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
+      // Tab 焦点迁移或焦点已落在非当前录制按钮的其他交互控件上时，自动退出录制并放行原生键盘交互
+      const target = e.target as HTMLElement | null
+      const onOtherInteractive =
+        target !== null &&
+        !target.closest('[data-shortcut-recorder]') &&
+        Boolean(
+          target.closest(
+            'button, a, input, textarea, select, [role="combobox"], [role="listbox"], [role="option"], [role="button"]',
+          ),
+        )
+      if (e.key === 'Tab' || onOtherInteractive) {
+        setRecordingShortcut(null)
+        return
+      }
       e.preventDefault()
       e.stopPropagation()
 
@@ -454,13 +471,12 @@ export function SettingsSurface({
       if (!accel) return
 
       setRecordingShortcut(null)
-      const nextShortcuts = { ...settings.shortcuts, [field]: accel }
-      void savePatch({ shortcuts: nextShortcuts })
+      void savePatch((latest) => ({ shortcuts: { ...latest.shortcuts, [field]: accel } }))
     }
 
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [activeRecordingShortcut, settings, savePatch])
+  }, [activeRecordingShortcut, savePatch])
 
   function handleOpenCreateModel(): void {
     const fresh: ModelProfileView = {
@@ -2465,6 +2481,35 @@ export function SettingsSurface({
                     }
                   }}
                 />
+                {customFilenameMode && (
+                  <div className={styles.inlineRow}>
+                    <input
+                      className={styles.input}
+                      aria-label={t.knowledge.obsidianTemplate}
+                      value={settings.knowledge.obsidian.fileNameTemplate}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          knowledge: {
+                            ...settings.knowledge,
+                            obsidian: {
+                              ...settings.knowledge.obsidian,
+                              fileNameTemplate: e.target.value,
+                            },
+                          },
+                        })
+                      }
+                    />
+                    <button
+                      type="button"
+                      className={`${styles.btn} ${styles.btnSm}`}
+                      disabled={saving}
+                      onClick={() => void savePatch({ knowledge: settings.knowledge })}
+                    >
+                      {t.app.save}
+                    </button>
+                  </div>
+                )}
               </div>
 
               <details className={styles.detailsBox}>
@@ -2491,28 +2536,6 @@ export function SettingsSurface({
                       }
                     />
                   </label>
-
-                  {customFilenameMode && (
-                    <label className={styles.field}>
-                      <span className={styles.label}>{t.knowledge.obsidianTemplate}</span>
-                      <input
-                        className={styles.input}
-                        value={settings.knowledge.obsidian.fileNameTemplate}
-                        onChange={(e) =>
-                          setSettings({
-                            ...settings,
-                            knowledge: {
-                              ...settings.knowledge,
-                              obsidian: {
-                                ...settings.knowledge.obsidian,
-                                fileNameTemplate: e.target.value,
-                              },
-                            },
-                          })
-                        }
-                      />
-                    </label>
-                  )}
 
                   <div className={styles.actions}>
                     <button
@@ -2917,6 +2940,7 @@ export function SettingsSurface({
                     <div className={styles.recorderRow}>
                       <button
                         type="button"
+                        data-shortcut-recorder={isRecording ? field : undefined}
                         className={`${styles.recorderBtn} ${isRecording ? styles.recorderBtnRecording : ''}`}
                         aria-label={label}
                         onClick={() => setRecordingShortcut(isRecording ? null : field)}
