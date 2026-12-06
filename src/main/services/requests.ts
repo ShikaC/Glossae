@@ -289,6 +289,7 @@ export class RequestPipelineService {
 
     const hadPendingL2 = this.selectionService.hasPendingL2(params.selectionId)
     const frozenRecord = this.selectionService.freezeForRun(params.selectionId)
+    const shouldAwaitPendingL2 = hadPendingL2 && !frozenRecord.userEditedL2
 
     // 新的首轮请求先中止并释放旧对话
     this.disposeActiveConversation()
@@ -321,7 +322,7 @@ export class RequestPipelineService {
       }
       preparation = 'fetching'
       preparationReason = 'linkFetch'
-    } else if (hadPendingL2 && frozenRecord.context.mode === 'selection') {
+    } else if (shouldAwaitPendingL2 && frozenRecord.context.mode === 'selection') {
       preparation = 'fetching'
       preparationReason = 'contextL2'
     }
@@ -338,7 +339,7 @@ export class RequestPipelineService {
       preparation,
       ...(preparationReason ? { preparationReason } : {}),
       ...(linkUrl ? { pendingLinkUrl: linkUrl } : {}),
-      ...(!linkUrl && hadPendingL2 && frozenRecord.context.mode === 'selection'
+      ...(!linkUrl && shouldAwaitPendingL2 && frozenRecord.context.mode === 'selection'
         ? {
             pendingL2SelectionId: params.selectionId,
             ...(frozenRecord.l2Task ? { pendingL2Task: frozenRecord.l2Task } : {}),
@@ -1012,6 +1013,7 @@ export class RequestPipelineService {
             }
           } else {
             let l2Timer: ReturnType<typeof setTimeout> | null = null
+            let onL2Abort: (() => void) | null = null
             try {
               l2Result = await Promise.race([
                 l2Task.promise.then((surrounding) => ({ surrounding, timedOut: false })),
@@ -1021,15 +1023,25 @@ export class RequestPipelineService {
                     this.l2WaitTimeoutMs,
                   )
                 }),
+                new Promise<{ surrounding: null; timedOut: false }>((resolve) => {
+                  if (abortController.signal.aborted) {
+                    resolve({ surrounding: null, timedOut: false })
+                    return
+                  }
+                  onL2Abort = () => resolve({ surrounding: null, timedOut: false })
+                  abortController.signal.addEventListener('abort', onL2Abort, { once: true })
+                }),
               ])
             } finally {
               if (l2Timer) clearTimeout(l2Timer)
+              if (onL2Abort) abortController.signal.removeEventListener('abort', onL2Abort)
             }
           }
         } else if (l2SelectionId) {
           l2Result = await this.selectionService.waitForPendingL2(
             l2SelectionId,
             this.l2WaitTimeoutMs,
+            abortController.signal,
           )
         } else {
           l2Result = { surrounding: null, timedOut: false }
@@ -1303,8 +1315,11 @@ export class RequestPipelineService {
             if (reasoningStartedAt !== null && reasoningEndedAt === null) {
               reasoningEndedAt = Date.now()
             }
-            if (record.rawStreamBuffer.length < 512 * 1024) {
-              record.rawStreamBuffer += delta.text
+            if (typeof delta.text === 'string' && record.rawStreamBuffer.length < 512 * 1024) {
+              record.rawStreamBuffer += delta.text.slice(
+                0,
+                512 * 1024 - record.rawStreamBuffer.length,
+              )
             }
             if (firstJsonKey === null && record.rawStreamBuffer.length <= 2048) {
               const keyMatch = /"([a-zA-Z0-9_]+)"\s*:/.exec(record.rawStreamBuffer)
@@ -1331,7 +1346,7 @@ export class RequestPipelineService {
             if (firstChunkMs === null) firstChunkMs = nowTs - startedAt
             if (reasoningStartedAt === null) reasoningStartedAt = nowTs
             reasoningEndedAt = nowTs
-            if (reasoningChars.length < 512 * 1024) {
+            if (typeof delta.text === 'string' && reasoningChars.length < 512 * 1024) {
               reasoningChars += delta.text.slice(0, 512 * 1024 - reasoningChars.length)
             }
             if (streamEnabled) {
@@ -1400,6 +1415,7 @@ export class RequestPipelineService {
       const baseUseNativeWebSearch = useNativeWebSearch
       const baseDegradedReasons = [...degradedReasons]
       const baseWebSources = [...webSources]
+      const baseCaptureOcrText = conv.captureOcrText
 
       // 按模型优先级顺序依次尝试：当前模型尚未向界面输出正文或思考过程前失败（非用户取消）自动故障转移至下一备选模型
       for (let candidateIndex = 0; candidateIndex < failoverChain.length; candidateIndex += 1) {
@@ -1407,6 +1423,7 @@ export class RequestPipelineService {
         let candidateNativeWebSearch = baseUseNativeWebSearch
         const candidateDegradedReasons = [...baseDegradedReasons]
         let candidateWebSources = [...baseWebSources]
+        let candidateCaptureOcrText = baseCaptureOcrText
         const addCandidateDegraded = (reason: DegradationReason) => {
           if (!candidateDegradedReasons.includes(reason)) {
             candidateDegradedReasons.push(reason)
@@ -1425,7 +1442,7 @@ export class RequestPipelineService {
           candidateSnapshot.origin === 'capture' &&
           !candidateSnapshot.selection.trim()
         ) {
-          let fallbackOcr: string | null = conv.captureOcrText?.trim() || null
+          let fallbackOcr: string | null = candidateCaptureOcrText?.trim() || null
           if (!fallbackOcr && conv.session.captureSessionId) {
             fallbackOcr =
               (await this.callbacks.resolveOcrForVisionFallback?.(conv.session.captureSessionId)) ??
@@ -1459,7 +1476,7 @@ export class RequestPipelineService {
             )
           }
           const normalizedFallback = fallbackOcr.trim()
-          conv.captureOcrText = normalizedFallback
+          candidateCaptureOcrText = normalizedFallback
           candidateSnapshot = {
             ...candidateSnapshot,
             selection: normalizedFallback,
@@ -1603,7 +1620,7 @@ export class RequestPipelineService {
                 }
 
                 attemptedVisionDowngrade = true
-                const existingOcr = conv.captureOcrText?.trim() || ''
+                const existingOcr = candidateCaptureOcrText?.trim() || ''
                 let fallbackOcr: string | null = existingOcr || null
                 if (!fallbackOcr && conv.session.captureSessionId) {
                   fallbackOcr =
@@ -1631,7 +1648,7 @@ export class RequestPipelineService {
                 }
 
                 const normalizedFallback = fallbackOcr.trim()
-                conv.captureOcrText = normalizedFallback
+                candidateCaptureOcrText = normalizedFallback
                 if (!candidateSnapshot.selection.trim()) {
                   candidateSnapshot = {
                     ...candidateSnapshot,
@@ -1651,9 +1668,12 @@ export class RequestPipelineService {
             }
           }
 
-          // 当前候选成功后才提交其降级状态与语境快照
+          // 当前候选成功后才提交其降级状态、语境快照与 OCR 回退文本，防止失败候选污染后续视觉候选
           snapshot = candidateSnapshot
           conv.session.contextSnapshot = candidateSnapshot
+          if (candidateCaptureOcrText !== undefined) {
+            conv.captureOcrText = candidateCaptureOcrText
+          }
           useNativeWebSearch = candidateNativeWebSearch
           webSources = candidateWebSources
           degradedReasons.length = 0
@@ -1906,29 +1926,39 @@ export class RequestPipelineService {
         ? finalAnswer
         : stripOcrTextFromAnswer(finalAnswer)
 
-      this.conversationArchive?.upsertTurn({
-        conversationId: conv.session.baseRequestId,
-        origin: snapshot.origin === 'clipboard' ? 'selection' : snapshot.origin,
-        titleHint: finalAnswer.title || snapshot.windowTitle,
-        sourceApp: snapshot.sourceApp,
-        windowTitle: snapshot.windowTitle,
-        pageUrl: snapshot.pageUrl,
-        ...(!isCaptureZeroDisk ? { selectionText: snapshot.selection } : {}),
-        ...(archivedDocText ? { documentText: archivedDocText } : {}),
-        ...(allowCaptureMediaArchive ? { ocrText: conv.captureOcrText } : {}),
-        ...(allowCaptureMediaArchive ? { captureImageDataUrl: conv.captureImageDataUrl } : {}),
-        turn: {
+      try {
+        this.conversationArchive?.upsertTurn({
+          conversationId: conv.session.baseRequestId,
+          origin: snapshot.origin === 'clipboard' ? 'selection' : snapshot.origin,
+          titleHint: finalAnswer.title || snapshot.windowTitle,
+          sourceApp: snapshot.sourceApp,
+          windowTitle: snapshot.windowTitle,
+          pageUrl: snapshot.pageUrl,
+          ...(!isCaptureZeroDisk ? { selectionText: snapshot.selection } : {}),
+          ...(archivedDocText ? { documentText: archivedDocText } : {}),
+          ...(allowCaptureMediaArchive ? { ocrText: conv.captureOcrText } : {}),
+          ...(allowCaptureMediaArchive ? { captureImageDataUrl: conv.captureImageDataUrl } : {}),
+          turn: {
+            requestId: record.requestId,
+            requestKind: record.requestKind,
+            actionId: record.actionId,
+            promptText: archivedPromptText,
+            answer: archivedAnswer,
+            ...(wantsWebSearch ? { enableWebSearch: true } : {}),
+            durationMs,
+            ...(reasoningDurationMs !== undefined ? { reasoningDurationMs } : {}),
+            createdAt: new Date().toISOString(),
+          },
+        })
+      } catch (archiveErr) {
+        this.logger?.warn('requests', {
           requestId: record.requestId,
-          requestKind: record.requestKind,
-          actionId: record.actionId,
-          promptText: archivedPromptText,
-          answer: archivedAnswer,
-          ...(wantsWebSearch ? { enableWebSearch: true } : {}),
-          durationMs,
-          ...(reasoningDurationMs !== undefined ? { reasoningDurationMs } : {}),
-          createdAt: new Date().toISOString(),
-        },
-      })
+          code: 'E_STORE_CORRUPT',
+          message: `会话留档写入失败，已跳过留档并继续返回本次回答: ${
+            archiveErr instanceof Error ? archiveErr.message : String(archiveErr)
+          }`,
+        })
+      }
 
       this.callbacks.sendAiDone({
         requestId: record.requestId,
@@ -2397,7 +2427,9 @@ export class RequestPipelineService {
       for await (const delta of this.providerPort.stream(effectiveReq, signal)) {
         if (signal.aborted) break
         if (delta.type === 'text') {
-          out += delta.text
+          if (typeof delta.text === 'string' && out.length < 512 * 1024) {
+            out += delta.text.slice(0, 512 * 1024 - out.length)
+          }
         } else if (delta.type === 'usage') {
           sawUsage = true
           promptTok = Math.max(promptTok, delta.promptTokens)
@@ -2560,6 +2592,7 @@ export class RequestPipelineService {
     enableWebSearch?: boolean
     abortController: AbortController
   }): Promise<void> {
+    const { abortController, conversationId, requestId, instruction } = params
     const failoverChain =
       typeof this.settingsService.getFailoverProfiles === 'function'
         ? this.settingsService.getFailoverProfiles()
@@ -2567,14 +2600,26 @@ export class RequestPipelineService {
             const active = this.settingsService.getActiveProfile()
             return active ? [active] : []
           })()
-    if (failoverChain.length === 0 || !this.conversationArchive) return
+    if (failoverChain.length === 0 || !this.conversationArchive) {
+      if (this.activeWorkspaceChat?.requestId === requestId) {
+        this.activeWorkspaceChat = null
+      }
+      const err = createAppError(
+        'E_MODEL_PROFILE_INVALID',
+        failoverChain.length === 0 ? '请先在设置中配置并启用可用模型档案' : '会话存储服务尚未就绪',
+        { retryable: false },
+      )
+      this.callbacks.sendWorkspaceAiError?.({ conversationId, requestId, error: err })
+      return
+    }
     let profile = failoverChain[0]!
 
     const settings = this.settingsService.getSettingsView()
     const streamEnabled = settings.streamOutput ?? true
     const deepThinkingEnabled = settings.deepThinking ?? false
     const startedAt = Date.now()
-    const { abortController, conversationId, requestId, instruction } = params
+    let enteredModelPhase = false
+    let recordedSuccess = false
 
     this.callbacks.sendWorkspaceAiStarted?.({ conversationId, requestId })
 
@@ -2771,6 +2816,7 @@ export class RequestPipelineService {
       const baseWsNative = useNativeWebSearch
       const baseWsDegraded = [...degradedReasons]
       const baseWsSources = [...webSources]
+      enteredModelPhase = true
 
       for (let candidateIndex = 0; candidateIndex < failoverChain.length; candidateIndex += 1) {
         profile = failoverChain[candidateIndex]!
@@ -2901,6 +2947,7 @@ export class RequestPipelineService {
         totalTokens: promptTokens + completionTokens,
         estimated: estimatedUsage,
       })
+      recordedSuccess = true
 
       const durationMs = Math.max(1, Date.now() - startedAt)
       const turn: ArchivedConversationTurn = {
@@ -2916,9 +2963,12 @@ export class RequestPipelineService {
           : {}),
         createdAt: new Date().toISOString(),
       }
-      const stillExists = Boolean(this.conversationArchive.getById(conversationId))
-      const updated = stillExists
-        ? this.conversationArchive.upsertTurn({
+      let stillExists = false
+      let updated: ArchivedConversationRecord | null = null
+      try {
+        stillExists = Boolean(this.conversationArchive.getById(conversationId))
+        if (stillExists) {
+          updated = this.conversationArchive.upsertTurn({
             conversationId,
             origin: params.record.origin,
             titleHint: answer.title || instruction,
@@ -2929,7 +2979,17 @@ export class RequestPipelineService {
             ocrText: params.record.ocrText,
             turn,
           })
-        : null
+        }
+      } catch (archiveErr) {
+        stillExists = true
+        this.logger?.warn('requests', {
+          requestId,
+          code: 'E_STORE_CORRUPT',
+          message: `工作台会话留档写入失败，已降级返回内存回执: ${
+            archiveErr instanceof Error ? archiveErr.message : String(archiveErr)
+          }`,
+        })
+      }
 
       if (this.activeWorkspaceChat?.requestId === requestId) {
         this.activeWorkspaceChat = null
@@ -2966,6 +3026,7 @@ export class RequestPipelineService {
       if (this.activeWorkspaceChat?.requestId === requestId) {
         this.activeWorkspaceChat = null
       }
+      abortController.abort()
       const appError =
         err instanceof GlossaeError
           ? err.appError
@@ -2973,7 +3034,9 @@ export class RequestPipelineService {
               'E_PROVIDER_TIMEOUT',
               err instanceof Error ? err.message : '模型请求失败',
             )
-      this.usageService?.recordFailure({ profileId: profile.id })
+      if (enteredModelPhase && !recordedSuccess) {
+        this.usageService?.recordFailure({ profileId: profile.id })
+      }
       this.logger?.error('requests', {
         requestId,
         code: appError.code,

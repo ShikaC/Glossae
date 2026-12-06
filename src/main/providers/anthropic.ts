@@ -178,12 +178,20 @@ export class AnthropicMessagesProvider implements ProviderPort {
         if (json.error) {
           throw mapAnthropicBodyError(json.error)
         }
+        let emittedAny = false
         for (const block of json.content ?? []) {
           if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking) {
+            emittedAny = true
             yield { type: 'reasoning', text: block.thinking }
           } else if (block.type === 'text' && typeof block.text === 'string' && block.text) {
+            emittedAny = true
             yield { type: 'text', text: block.text }
           }
+        }
+        if (!emittedAny) {
+          throw new GlossaeError('E_PROVIDER_TIMEOUT', 'Anthropic 非流式响应内容为空，请重试', {
+            retryable: true,
+          })
         }
         const promptTokens =
           (typeof json.usage?.input_tokens === 'number' ? json.usage.input_tokens : 0) +

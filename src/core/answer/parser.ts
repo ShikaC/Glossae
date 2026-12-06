@@ -92,12 +92,13 @@ function scanBalancedJsonObjectsFrom(
 ): {
   ranges: Array<{ start: number; end: number }>
   firstUnclosedOpen: number | null
-  endedInString: boolean
+  sawQuoteInsideOpen: boolean
 } {
   const openStack: number[] = []
   const closedRanges: Array<{ start: number; end: number }> = []
   let inString = false
   let escaped = false
+  let sawQuoteInsideOpen = false
 
   for (let i = startOffset; i < text.length; i += 1) {
     const ch = text[i]!
@@ -114,6 +115,7 @@ function scanBalancedJsonObjectsFrom(
 
     if (ch === '"' && openStack.length > 0) {
       inString = true
+      sawQuoteInsideOpen = true
       continue
     }
 
@@ -132,14 +134,14 @@ function scanBalancedJsonObjectsFrom(
   return {
     ranges: closedRanges,
     firstUnclosedOpen: openStack.length > 0 ? openStack[0]! : null,
-    endedInString: inString,
+    sawQuoteInsideOpen,
   }
 }
 
 /**
  * 单遍 O(N) 栈扫描提取括号配对的 `{ ... }` JSON 对象片段：
  * - 仅在 `openStack.length > 0`（对象内部）才进入 JSON 字符串引号状态机，避免前言中的英寸符号（14"）翻转状态
- * - 若前言出现孤立 `{` 与奇数个 `"` 导致引号奇偶错位，执行最多 8 次跳过首个未闭合 `{` 的有界重扫，兼顾恢复能力与 O(N) 线性上限
+ * - 若前言出现孤立 `{` 且后续出现任何 `"`（无论奇偶，均可能吞掉中间合法 JSON），执行最多 8 次跳过首个未闭合 `{` 的有界重扫，兼顾恢复能力与 O(N) 线性上限
  */
 function extractBalancedJsonObjects(text: string): string[] {
   let offset = 0
@@ -148,7 +150,7 @@ function extractBalancedJsonObjects(text: string): string[] {
     if (res.ranges.length > 0) {
       return res.ranges.map(({ start, end }) => text.slice(start, end + 1).trim())
     }
-    if (!res.endedInString || res.firstUnclosedOpen === null) {
+    if (!res.sawQuoteInsideOpen || res.firstUnclosedOpen === null) {
       return []
     }
     const nextOpen = text.indexOf('{', res.firstUnclosedOpen + 1)
@@ -158,13 +160,17 @@ function extractBalancedJsonObjects(text: string): string[] {
   return []
 }
 
-function pickBestJsonCandidate(slices: readonly string[]): string | null {
+function pickBestJsonCandidate(
+  slices: readonly string[],
+  requireNonEmptyCoreMeaning = false,
+): string | null {
   let firstValidObj: string | null = null
   for (const slice of slices) {
     try {
       const parsed = JSON.parse(slice) as unknown
       if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-        if (typeof (parsed as Record<string, unknown>).coreMeaning === 'string') {
+        const cm = (parsed as Record<string, unknown>).coreMeaning
+        if (typeof cm === 'string' && cm.trim().length > 0) {
           return slice
         }
         if (!firstValidObj) {
@@ -175,7 +181,7 @@ function pickBestJsonCandidate(slices: readonly string[]): string | null {
       // 尝试下一个候选片段
     }
   }
-  return firstValidObj
+  return requireNonEmptyCoreMeaning ? null : firstValidObj
 }
 
 /**
@@ -200,16 +206,24 @@ export function repairRawJsonLocally(rawText: string): string | null {
     }
   }
 
+  // 非整段围栏仅当命中含非空 coreMeaning 的契约回答对象时提前返回，防止前言示例 JSON 遮蔽后文真实回答
   if (fencedCandidates.length > 0) {
-    const fromFence = pickBestJsonCandidate(fencedCandidates)
-    if (fromFence) return fromFence
+    const exactFromFence = pickBestJsonCandidate(fencedCandidates, true)
+    if (exactFromFence) return exactFromFence
   }
 
   const balanced = extractBalancedJsonObjects(candidate)
   if (balanced.length > 0) {
-    const best = pickBestJsonCandidate(balanced)
+    const best = pickBestJsonCandidate(balanced, true)
     if (best) return best
+    const fallbackObj = pickBestJsonCandidate([...fencedCandidates, ...balanced], false)
+    if (fallbackObj) return fallbackObj
     return balanced[0]!
+  }
+
+  if (fencedCandidates.length > 0) {
+    const fallbackFence = pickBestJsonCandidate(fencedCandidates, false)
+    if (fallbackFence) return fallbackFence
   }
 
   const firstBrace = candidate.indexOf('{')

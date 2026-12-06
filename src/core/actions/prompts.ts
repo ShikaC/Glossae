@@ -231,9 +231,12 @@ export function buildActionPrompt(params: {
       used += cost
     }
     kept.reverse()
-    // 保持历史从 assistant 起始（与首条 user 上下文交替）
-    while (kept.length > 0 && kept[0]!.role !== 'assistant') {
-      kept.shift()
+    // 悬浮结果面板历史以 assistant 起始；仅在发生超窗裁剪且原历史以 assistant 开头时向后对齐，
+    // 避免工作台自由对话（历史以首轮 user 提问开头）在续聊时无条件丢失首轮原始提问
+    if (kept.length < rawHistory.length && rawHistory[0]!.role === 'assistant') {
+      while (kept.length > 0 && kept[0]!.role !== 'assistant') {
+        kept.shift()
+      }
     }
     history = kept
   }

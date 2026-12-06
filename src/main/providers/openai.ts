@@ -80,7 +80,7 @@ function buildOpenAiMessages(request: ProviderRequest): Array<Record<string, unk
 }
 
 function isResponseFormatRejected(status: number, bodyText: string): boolean {
-  if (status !== 400) return false
+  if (status !== 400 && status !== 422) return false
   const lower = bodyText.toLowerCase()
   return (
     lower.includes('response_format') ||
@@ -91,7 +91,7 @@ function isResponseFormatRejected(status: number, bodyText: string): boolean {
 }
 
 function isStreamOptionsRejected(status: number, bodyText: string): boolean {
-  if (status !== 400) return false
+  if (status !== 400 && status !== 422) return false
   const lower = bodyText.toLowerCase()
   return lower.includes('stream_options') || lower.includes('include_usage')
 }
@@ -292,11 +292,19 @@ export class OpenAiCompatibleProvider implements ProviderPort {
           const firstChoice = json.choices?.[0]
           const msg = firstChoice?.message
           const reasoning = msg?.reasoning_content ?? msg?.reasoning
+          let emittedAny = false
           if (typeof reasoning === 'string' && reasoning.length > 0) {
+            emittedAny = true
             yield { type: 'reasoning', text: reasoning }
           }
           if (typeof msg?.content === 'string' && msg.content.length > 0) {
+            emittedAny = true
             yield { type: 'text', text: msg.content }
+          }
+          if (!emittedAny) {
+            throw new GlossaeError('E_PROVIDER_TIMEOUT', '模型非流式响应内容为空，请重试', {
+              retryable: true,
+            })
           }
           const usageDelta = extractOpenAiUsageDelta(json.usage)
           if (usageDelta) {

@@ -207,22 +207,25 @@ export class SelectionContextService {
   }
 
   /**
-   * M3 AC-56：判断指定选区是否存在尚未完成的后台 L2 采集任务。
+   * M3 AC-56：判断指定选区是否存在尚未完成的后台 L2 采集任务（用户已手动编辑或关闭 L2 时不再等待覆盖）。
    */
   hasPendingL2(selectionId: string): boolean {
     if (!this.current || this.current.selection.id !== selectionId) return false
+    if (this.current.userEditedL2) return false
     return Boolean(this.current.l2Task && !this.current.l2Task.settled)
   }
 
   /**
    * M3 AC-56：最多等待 timeoutMs（默认 1.5s）让在途 L2 完成，超时返回 timedOut = true。
+   * 支持外部 AbortSignal 及时唤醒取消，并在用户已手动修改/关闭 L2 时直接跳过。
    */
   async waitForPendingL2(
     selectionId: string,
     timeoutMs = 1500,
+    signal?: AbortSignal,
   ): Promise<{ surrounding: string | null; timedOut: boolean }> {
     const rec = this.current
-    if (!rec || rec.selection.id !== selectionId) {
+    if (!rec || rec.selection.id !== selectionId || rec.userEditedL2) {
       return { surrounding: null, timedOut: false }
     }
     if (!rec.l2Task) {
@@ -234,18 +237,32 @@ export class SelectionContextService {
         timedOut: false,
       }
     }
+    if (signal?.aborted) {
+      return { surrounding: null, timedOut: false }
+    }
 
     let timer: ReturnType<typeof setTimeout> | null = null
+    let onAbort: (() => void) | null = null
     try {
-      const result = await Promise.race([
+      const racers: Array<Promise<{ surrounding: string | null; timedOut: boolean }>> = [
         rec.l2Task.promise.then((surrounding) => ({ surrounding, timedOut: false })),
         new Promise<{ surrounding: null; timedOut: true }>((resolve) => {
           timer = setTimeout(() => resolve({ surrounding: null, timedOut: true }), timeoutMs)
         }),
-      ])
+      ]
+      if (signal) {
+        racers.push(
+          new Promise<{ surrounding: null; timedOut: false }>((resolve) => {
+            onAbort = () => resolve({ surrounding: null, timedOut: false })
+            signal.addEventListener('abort', onAbort, { once: true })
+          }),
+        )
+      }
+      const result = await Promise.race(racers)
       return result
     } finally {
       if (timer) clearTimeout(timer)
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort)
     }
   }
 
@@ -357,7 +374,10 @@ export class SelectionContextService {
   isExcludedWindowInfo(
     win: { appName: string; appId?: string; executableName?: string } | null,
   ): boolean {
-    if (!win) return false
+    if (!win) {
+      // 前台窗口信息缺失时仍先检查焦点是否处于 Glossae 自身窗口，避免对自家外壳注入模拟复制
+      return Boolean(this.isOwnWindowFocused?.())
+    }
     const probe: SelectionSnapshot = {
       id: '__probe__',
       text: '',
