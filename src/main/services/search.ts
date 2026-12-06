@@ -147,7 +147,12 @@ export class SearchService {
       lastUrl: targetUrl,
     })
 
-    await this.windowBridge.openAndLoadUrl(targetUrl, anchorBounds)
+    try {
+      await this.windowBridge.openAndLoadUrl(targetUrl, anchorBounds)
+    } catch (err) {
+      this.updateState({ loading: false, failed: true, reason: 'load' })
+      throw err
+    }
     this.logger?.info('search', {
       message: `search:open engine=${picked.engine.id} persisted=${String(picked.shouldPersistAsDefault)}`,
     })
@@ -182,7 +187,14 @@ export class SearchService {
       })
     }
 
-    await this.windowBridge.showBlankOrUrl(urlToRestore, currentSelection?.selection.bounds)
+    try {
+      await this.windowBridge.showBlankOrUrl(urlToRestore, currentSelection?.selection.bounds)
+    } catch (err) {
+      if (urlToRestore) {
+        this.updateState({ loading: false, failed: true, reason: 'load' })
+      }
+      throw err
+    }
   }
 
   /**
@@ -206,7 +218,12 @@ export class SearchService {
       return
     }
 
-    const requestedEngineId = params.engineId ?? this.state.engineId ?? undefined
+    // 仅当记忆的 engineId 仍在当前已启用引擎中时才沿用，否则交由 pickEffectiveSearchEngine 自动回退默认启用引擎
+    const currentStateEngineValid =
+      this.state.engineId !== null &&
+      settings.search.engines.some((e) => e.id === this.state.engineId && e.enabled)
+    const requestedEngineId =
+      params.engineId ?? (currentStateEngineValid ? (this.state.engineId ?? undefined) : undefined)
     const picked = pickEffectiveSearchEngine({
       engines: settings.search.engines,
       activeEngineId: settings.search.activeEngineId,
@@ -244,7 +261,12 @@ export class SearchService {
       lastUrl: targetUrl,
     })
 
-    await this.windowBridge.openAndLoadUrl(targetUrl)
+    try {
+      await this.windowBridge.openAndLoadUrl(targetUrl)
+    } catch (err) {
+      this.updateState({ loading: false, failed: true, reason: 'load' })
+      throw err
+    }
   }
 
   /**

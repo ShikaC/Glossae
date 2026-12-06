@@ -19,6 +19,8 @@ import {
   type ProviderHttpOptions,
 } from './http'
 import { FirstTokenTimeoutError, parseSseStream } from './sse'
+import { assertSafeServiceBaseUrl } from '../platform/page-fetch'
+import { sanitizeLogMessage } from '../services/logger'
 
 /**
  * OpenAI 兼容协议适配器：
@@ -159,6 +161,7 @@ export class OpenAiCompatibleProvider implements ProviderPort {
 
   async *stream(request: ProviderRequest, signal: AbortSignal): AsyncIterable<ProviderDelta> {
     const apiKey = this.requireApiKey(request.profile)
+    assertSafeServiceBaseUrl(request.profile.baseUrl, 'E_MODEL_PROFILE_INVALID')
     const url = `${stripTrailingSlashes(request.profile.baseUrl)}/chat/completions`
     const firstTokenTimeoutMs =
       this.httpOptions?.firstTokenTimeoutMs ?? DEFAULT_HTTP_OPTIONS.firstTokenTimeoutMs
@@ -267,16 +270,22 @@ export class OpenAiCompatibleProvider implements ProviderPort {
       if (!useStream) {
         try {
           const json = await readBoundedResponseJson<{
+            error?: { message?: string; type?: string; code?: string | number } | string
             choices?: Array<{
               message?: {
                 content?: string | null
                 reasoning_content?: string | null
                 reasoning?: string | null
               }
+              finish_reason?: string | null
             }>
             usage?: OpenAiUsage | null
           }>(response, MAX_PROVIDER_JSON_BYTES)
-          const msg = json.choices?.[0]?.message
+          if (json.error) {
+            throw mapOpenAiBodyError(json.error)
+          }
+          const firstChoice = json.choices?.[0]
+          const msg = firstChoice?.message
           const reasoning = msg?.reasoning_content ?? msg?.reasoning
           if (typeof reasoning === 'string' && reasoning.length > 0) {
             yield { type: 'reasoning', text: reasoning }
@@ -315,13 +324,32 @@ export class OpenAiCompatibleProvider implements ProviderPort {
         throw new GlossaeError('E_PROVIDER_BAD_REQUEST', '模型服务未返回流式响应体')
       }
 
-      let emittedPayload = false
+      let emittedText = false
       let sawDoneMarker = false
+      let lastFinishReason: string | null = null
       try {
         for await (const sse of parseSseStream(response.body, {
           signal: controller.signal,
           firstChunkTimeoutMs: firstTokenTimeoutMs,
+          isMeaningfulEvent: (evt) => {
+            if (evt.data === '[DONE]') return true
+            try {
+              const parsed = JSON.parse(evt.data) as OpenAiChatChunk
+              if (parsed.error) return true
+              const d = parsed.choices?.[0]?.delta
+              return Boolean(
+                (typeof d?.content === 'string' && d.content.length > 0) ||
+                (typeof d?.reasoning_content === 'string' && d.reasoning_content.length > 0) ||
+                (typeof d?.reasoning === 'string' && d.reasoning.length > 0),
+              )
+            } catch {
+              return false
+            }
+          },
         })) {
+          if (signal.aborted) {
+            return
+          }
           if (sse.data === '[DONE]') {
             sawDoneMarker = true
             yield { type: 'done' }
@@ -334,40 +362,45 @@ export class OpenAiCompatibleProvider implements ProviderPort {
             continue
           }
           if (chunk.error) {
-            const msg = chunk.error.message?.trim() || '模型流式响应返回错误'
-            const code =
-              chunk.error.type === 'rate_limit_error' || chunk.error.code === 429
-                ? 'E_PROVIDER_RATE_LIMIT'
-                : 'E_PROVIDER_BAD_REQUEST'
-            throw new GlossaeError(code, msg, { retryable: code === 'E_PROVIDER_RATE_LIMIT' })
+            throw mapOpenAiBodyError(chunk.error)
           }
           const usageDelta = extractOpenAiUsageDelta(chunk.usage)
           if (usageDelta) {
             yield usageDelta
           }
-          const delta = chunk.choices?.[0]?.delta
+          const choice = chunk.choices?.[0]
+          if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+            lastFinishReason = choice.finish_reason
+          }
+          const delta = choice?.delta
           if (!delta) continue
 
           const reasoning = delta.reasoning_content ?? delta.reasoning
           if (typeof reasoning === 'string' && reasoning.length > 0) {
-            emittedPayload = true
             yield { type: 'reasoning', text: reasoning }
           }
           if (typeof delta.content === 'string' && delta.content.length > 0) {
-            emittedPayload = true
+            emittedText = true
             yield { type: 'text', text: delta.content }
           }
         }
 
+        if (signal.aborted) {
+          return
+        }
         if (isTimedOut()) {
           throw new GlossaeError('E_PROVIDER_TIMEOUT', '模型流式生成总耗时超时', {
             retryable: true,
           })
         }
-        if (!sawDoneMarker && !emittedPayload && !signal.aborted) {
-          throw new GlossaeError('E_PROVIDER_TIMEOUT', '模型流式连接提前断开，未收到有效内容', {
-            retryable: true,
-          })
+        if (!sawDoneMarker && !lastFinishReason) {
+          throw new GlossaeError(
+            'E_PROVIDER_TIMEOUT',
+            emittedText
+              ? '模型流式连接中途断开，输出不完整'
+              : '模型流式连接提前断开，未收到有效内容',
+            { retryable: true },
+          )
         }
         yield { type: 'done' }
         return
@@ -392,6 +425,7 @@ export class OpenAiCompatibleProvider implements ProviderPort {
 
   async listModels(profile: ModelProfile, apiKeyOverride?: string): Promise<string[]> {
     const apiKey = apiKeyOverride?.trim() || this.requireApiKey(profile)
+    assertSafeServiceBaseUrl(profile.baseUrl, 'E_MODEL_PROFILE_INVALID')
     const url = `${stripTrailingSlashes(profile.baseUrl)}/models`
     const { response, clearTotalTimeout, isTimedOut } = await fetchWithRetryAndTimeout({
       url,
@@ -413,10 +447,9 @@ export class OpenAiCompatibleProvider implements ProviderPort {
         throw mapHttpStatusToGlossaeError(response.status, text)
       }
       const json = await readBoundedResponseJson<
-        | { data?: Array<{ id?: string }>; models?: Array<{ id?: string; name?: string }> }
-        | Array<{ id?: string }>
+        { data?: unknown[]; models?: unknown[] } | unknown[]
       >(response, MAX_PROVIDER_JSON_BYTES)
-      const rawList = Array.isArray(json)
+      const rawList: unknown[] = Array.isArray(json)
         ? json
         : Array.isArray(json.data)
           ? json.data
@@ -426,11 +459,21 @@ export class OpenAiCompatibleProvider implements ProviderPort {
       const seen = new Set<string>()
       const ids: string[] = []
       for (const item of rawList) {
+        if (typeof item === 'string') {
+          const trimmed = item.trim()
+          if (trimmed && !seen.has(trimmed)) {
+            seen.add(trimmed)
+            ids.push(trimmed)
+          }
+          continue
+        }
+        if (!item || typeof item !== 'object') continue
+        const obj = item as { id?: unknown; name?: unknown }
         const candidate =
-          typeof item?.id === 'string'
-            ? item.id.trim()
-            : 'name' in item && typeof item.name === 'string'
-              ? item.name.trim()
+          typeof obj.id === 'string'
+            ? obj.id.trim()
+            : typeof obj.name === 'string'
+              ? obj.name.trim()
               : ''
         if (candidate && !seen.has(candidate)) {
           seen.add(candidate)
@@ -480,4 +523,26 @@ export class OpenAiCompatibleProvider implements ProviderPort {
     }
     return key
   }
+}
+
+function mapOpenAiBodyError(
+  rawErr: { message?: string; type?: string; code?: string | number } | string,
+): GlossaeError {
+  if (typeof rawErr === 'string') {
+    const msg = sanitizeLogMessage(rawErr.trim() || '模型响应返回错误').slice(0, 180)
+    return new GlossaeError('E_PROVIDER_BAD_REQUEST', msg, { retryable: false })
+  }
+  const msg = sanitizeLogMessage(rawErr.message?.trim() || '模型响应返回错误').slice(0, 180)
+  const codeStr = String(rawErr.code ?? '').toLowerCase()
+  const typeStr = String(rawErr.type ?? '').toLowerCase()
+  if (typeStr === 'rate_limit_error' || codeStr === '429' || codeStr === 'rate_limit_exceeded') {
+    return new GlossaeError('E_PROVIDER_RATE_LIMIT', msg, { retryable: true })
+  }
+  if (codeStr === 'context_length_exceeded' || typeStr === 'context_length_exceeded') {
+    return new GlossaeError('E_CONTEXT_TOO_LARGE', msg, { retryable: false })
+  }
+  if (codeStr === '401' || codeStr === '403' || typeStr === 'authentication_error') {
+    return new GlossaeError('E_PROVIDER_AUTH', msg, { retryable: false })
+  }
+  return new GlossaeError('E_PROVIDER_BAD_REQUEST', msg, { retryable: false })
 }

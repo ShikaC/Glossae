@@ -59,6 +59,9 @@ export function collectEnabledEvidenceCorpus(
   if (snapshot.layers.l2 && snapshot.surrounding?.trim()) {
     sources.push(snapshot.surrounding)
   }
+  if (snapshot.layers.l3 && snapshot.pageUrl?.trim()) {
+    sources.push(snapshot.pageUrl)
+  }
   if (includeDoc && snapshot.layers.l4 && snapshot.documentText?.trim()) {
     sources.push(snapshot.documentText)
   }
@@ -68,6 +71,7 @@ export function collectEnabledEvidenceCorpus(
 export function verifyEvidenceAgainstContext(
   evidenceSpan: string,
   snapshot: ContextSnapshot,
+  options?: { includeDocumentText?: boolean },
 ): EvidenceVerificationResult {
   const trimmed = evidenceSpan.trim()
   if (!trimmed) {
@@ -79,7 +83,7 @@ export function verifyEvidenceAgainstContext(
     }
   }
 
-  const corpus = collectEnabledEvidenceCorpus(snapshot)
+  const corpus = collectEnabledEvidenceCorpus(snapshot, options)
   if (corpus.length === 0) {
     return {
       status: 'mismatch',

@@ -19,6 +19,8 @@ import {
   type ProviderHttpOptions,
 } from './http'
 import { FirstTokenTimeoutError, parseSseStream } from './sse'
+import { assertSafeServiceBaseUrl } from '../platform/page-fetch'
+import { sanitizeLogMessage } from '../services/logger'
 
 /**
  * Anthropic Messages 协议适配器：
@@ -45,23 +47,35 @@ interface AnthropicDeltaEvent {
     usage?: {
       input_tokens?: number
       output_tokens?: number
+      cache_creation_input_tokens?: number
+      cache_read_input_tokens?: number
     }
   }
   usage?: {
     input_tokens?: number
     output_tokens?: number
+    cache_creation_input_tokens?: number
+    cache_read_input_tokens?: number
   }
   delta?: {
     type?: string
     text?: string
     thinking?: string
+    stop_reason?: string | null
   }
 }
 
+function normalizeAnthropicBaseUrl(baseUrl: string): string {
+  const cleaned = stripTrailingSlashes(baseUrl)
+  return cleaned.replace(/\/v1$/i, '')
+}
+
 function parseDataUrl(dataUrl: string): { mediaType: string; data: string } | null {
-  const match = /^data:([^;]+);base64,(.+)$/i.exec(dataUrl)
+  const match = /^data:([^;]+);base64,([\s\S]+)$/i.exec(dataUrl.trim())
   if (!match || !match[1] || !match[2]) return null
-  return { mediaType: match[1], data: match[2] }
+  const normalizedData = match[2].replace(/\s+/g, '')
+  if (!normalizedData) return null
+  return { mediaType: match[1].trim(), data: normalizedData }
 }
 
 function buildAnthropicMessages(request: ProviderRequest): Array<Record<string, unknown>> {
@@ -101,7 +115,8 @@ export class AnthropicMessagesProvider implements ProviderPort {
 
   async *stream(request: ProviderRequest, signal: AbortSignal): AsyncIterable<ProviderDelta> {
     const apiKey = this.requireApiKey(request.profile)
-    const url = `${stripTrailingSlashes(request.profile.baseUrl)}/v1/messages`
+    assertSafeServiceBaseUrl(request.profile.baseUrl, 'E_MODEL_PROFILE_INVALID')
+    const url = `${normalizeAnthropicBaseUrl(request.profile.baseUrl)}/v1/messages`
     const firstTokenTimeoutMs =
       this.httpOptions?.firstTokenTimeoutMs ?? DEFAULT_HTTP_OPTIONS.firstTokenTimeoutMs
 
@@ -145,9 +160,27 @@ export class AnthropicMessagesProvider implements ProviderPort {
     if (!useStream) {
       try {
         const json = await readBoundedResponseJson<{
+          error?: { type?: string; message?: string }
           content?: Array<{ type?: string; text?: string; thinking?: string }>
-          usage?: { input_tokens?: number; output_tokens?: number }
+          usage?: {
+            input_tokens?: number
+            output_tokens?: number
+            cache_creation_input_tokens?: number
+            cache_read_input_tokens?: number
+          }
         }>(response, MAX_PROVIDER_JSON_BYTES)
+        if (json.error) {
+          const msg = sanitizeLogMessage(
+            json.error.message?.trim() || 'Anthropic 响应返回错误',
+          ).slice(0, 180)
+          const isRateLimit =
+            json.error.type === 'rate_limit_error' || json.error.type === 'overloaded_error'
+          throw new GlossaeError(
+            isRateLimit ? 'E_PROVIDER_RATE_LIMIT' : 'E_PROVIDER_BAD_REQUEST',
+            msg,
+            { retryable: isRateLimit },
+          )
+        }
         for (const block of json.content ?? []) {
           if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking) {
             yield { type: 'reasoning', text: block.thinking }
@@ -156,7 +189,13 @@ export class AnthropicMessagesProvider implements ProviderPort {
           }
         }
         const promptTokens =
-          typeof json.usage?.input_tokens === 'number' ? json.usage.input_tokens : 0
+          (typeof json.usage?.input_tokens === 'number' ? json.usage.input_tokens : 0) +
+          (typeof json.usage?.cache_creation_input_tokens === 'number'
+            ? json.usage.cache_creation_input_tokens
+            : 0) +
+          (typeof json.usage?.cache_read_input_tokens === 'number'
+            ? json.usage.cache_read_input_tokens
+            : 0)
         const completionTokens =
           typeof json.usage?.output_tokens === 'number' ? json.usage.output_tokens : 0
         if (promptTokens > 0 || completionTokens > 0) {
@@ -196,14 +235,37 @@ export class AnthropicMessagesProvider implements ProviderPort {
 
     let promptTokens = 0
     let completionTokens = 0
-    let emittedPayload = false
+    let emittedText = false
     let sawMessageStop = false
+    let stopReason: string | null = null
 
     try {
       for await (const sse of parseSseStream(response.body, {
         signal: controller.signal,
         firstChunkTimeoutMs: firstTokenTimeoutMs,
+        isMeaningfulEvent: (evt) => {
+          if (!evt.data || evt.data === '[DONE]') return false
+          try {
+            const parsed = JSON.parse(evt.data) as AnthropicDeltaEvent
+            if (parsed.type === 'error' || parsed.error || parsed.type === 'message_stop')
+              return true
+            if (parsed.type === 'content_block_delta' && parsed.delta) {
+              return Boolean(
+                (parsed.delta.type === 'text_delta' &&
+                  typeof parsed.delta.text === 'string' &&
+                  parsed.delta.text.length > 0) ||
+                (parsed.delta.type === 'thinking_delta' &&
+                  typeof parsed.delta.thinking === 'string' &&
+                  parsed.delta.thinking.length > 0),
+              )
+            }
+            return false
+          } catch {
+            return false
+          }
+        },
       })) {
+        if (signal.aborted) return
         if (!sse.data || sse.data === '[DONE]') continue
         let evt: AnthropicDeltaEvent
         try {
@@ -213,7 +275,9 @@ export class AnthropicMessagesProvider implements ProviderPort {
         }
 
         if (evt.type === 'error' || evt.error) {
-          const msg = evt.error?.message?.trim() || 'Anthropic 流式响应返回错误'
+          const msg = sanitizeLogMessage(
+            evt.error?.message?.trim() || 'Anthropic 流式响应返回错误',
+          ).slice(0, 180)
           const isRateLimit =
             evt.error?.type === 'rate_limit_error' || evt.error?.type === 'overloaded_error'
           throw new GlossaeError(
@@ -226,20 +290,40 @@ export class AnthropicMessagesProvider implements ProviderPort {
         }
 
         if (evt.type === 'message_start' && evt.message?.usage) {
-          if (typeof evt.message.usage.input_tokens === 'number') {
-            promptTokens = evt.message.usage.input_tokens
+          const u = evt.message.usage
+          const totalIn =
+            (typeof u.input_tokens === 'number' ? u.input_tokens : 0) +
+            (typeof u.cache_creation_input_tokens === 'number'
+              ? u.cache_creation_input_tokens
+              : 0) +
+            (typeof u.cache_read_input_tokens === 'number' ? u.cache_read_input_tokens : 0)
+          if (totalIn > 0) {
+            promptTokens = Math.max(promptTokens, totalIn)
           }
-          if (typeof evt.message.usage.output_tokens === 'number') {
-            completionTokens = Math.max(completionTokens, evt.message.usage.output_tokens)
+          if (typeof u.output_tokens === 'number') {
+            completionTokens = Math.max(completionTokens, u.output_tokens)
           }
         }
 
-        if (evt.type === 'message_delta' && evt.usage) {
-          if (typeof evt.usage.output_tokens === 'number') {
-            completionTokens = evt.usage.output_tokens
+        if (evt.type === 'message_delta') {
+          if (typeof evt.delta?.stop_reason === 'string' && evt.delta.stop_reason) {
+            stopReason = evt.delta.stop_reason
           }
-          if (typeof evt.usage.input_tokens === 'number') {
-            promptTokens = Math.max(promptTokens, evt.usage.input_tokens)
+          if (evt.usage) {
+            if (typeof evt.usage.output_tokens === 'number') {
+              completionTokens = evt.usage.output_tokens
+            }
+            const totalIn =
+              (typeof evt.usage.input_tokens === 'number' ? evt.usage.input_tokens : 0) +
+              (typeof evt.usage.cache_creation_input_tokens === 'number'
+                ? evt.usage.cache_creation_input_tokens
+                : 0) +
+              (typeof evt.usage.cache_read_input_tokens === 'number'
+                ? evt.usage.cache_read_input_tokens
+                : 0)
+            if (totalIn > 0) {
+              promptTokens = Math.max(promptTokens, totalIn)
+            }
           }
         }
 
@@ -258,25 +342,39 @@ export class AnthropicMessagesProvider implements ProviderPort {
         }
 
         if (evt.type === 'content_block_delta' && evt.delta) {
-          if (evt.delta.type === 'thinking_delta' && typeof evt.delta.thinking === 'string') {
-            emittedPayload = true
+          if (
+            evt.delta.type === 'thinking_delta' &&
+            typeof evt.delta.thinking === 'string' &&
+            evt.delta.thinking.length > 0
+          ) {
             yield { type: 'reasoning', text: evt.delta.thinking }
-          } else if (evt.delta.type === 'text_delta' && typeof evt.delta.text === 'string') {
-            emittedPayload = true
+          } else if (
+            evt.delta.type === 'text_delta' &&
+            typeof evt.delta.text === 'string' &&
+            evt.delta.text.length > 0
+          ) {
+            emittedText = true
             yield { type: 'text', text: evt.delta.text }
           }
         }
       }
 
+      if (signal.aborted) {
+        return
+      }
       if (isTimedOut()) {
         throw new GlossaeError('E_PROVIDER_TIMEOUT', 'Anthropic 流式生成总耗时超时', {
           retryable: true,
         })
       }
-      if (!sawMessageStop && !emittedPayload && !signal.aborted) {
-        throw new GlossaeError('E_PROVIDER_TIMEOUT', 'Anthropic 流式连接提前断开，未收到有效内容', {
-          retryable: true,
-        })
+      if (!sawMessageStop && !stopReason) {
+        throw new GlossaeError(
+          'E_PROVIDER_TIMEOUT',
+          emittedText
+            ? 'Anthropic 流式连接中途断开，输出不完整'
+            : 'Anthropic 流式连接提前断开，未收到有效内容',
+          { retryable: true },
+        )
       }
       if (promptTokens > 0 || completionTokens > 0) {
         yield {
@@ -307,7 +405,8 @@ export class AnthropicMessagesProvider implements ProviderPort {
 
   async listModels(profile: ModelProfile, apiKeyOverride?: string): Promise<string[]> {
     const apiKey = apiKeyOverride?.trim() || this.requireApiKey(profile)
-    const url = `${stripTrailingSlashes(profile.baseUrl)}/v1/models`
+    assertSafeServiceBaseUrl(profile.baseUrl, 'E_MODEL_PROFILE_INVALID')
+    const url = `${normalizeAnthropicBaseUrl(profile.baseUrl)}/v1/models`
     const { response, clearTotalTimeout, isTimedOut } = await fetchWithRetryAndTimeout({
       url,
       init: {

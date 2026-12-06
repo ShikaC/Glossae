@@ -74,9 +74,9 @@ export function extractSearchQueryFromContext(params: {
     }
   }
 
-  // 2. 提取裸域名（例如 pebrel.com、trendshift.io、linux.do），排除常见文件扩展名
+  // 2. 提取裸域名（例如 pebrel.com、trendshift.io、linux.do），剔除与源码/二进制文件名冲突的后缀（.sh/.rs/.so/.cc/.app）与路径前缀
   const bareDomainRe =
-    /\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:com|org|net|io|dev|ai|app|co|cn|me|gg|xyz|sh|rs|do|edu|gov|info|tech|cloud|so|to|cc|tv|uk|jp|de))\b/gi
+    /(?<![a-z0-9_./\\-])([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.(?:com|org|net|io|dev|ai|cn|do|gg|xyz|edu|gov|info|tech|cloud|co\.uk|com\.cn|org\.cn))\b/gi
   for (const match of combinedSource.matchAll(bareDomainRe)) {
     const domain = match[1]?.toLowerCase()
     if (!domain) continue
@@ -168,7 +168,11 @@ export function splitDocumentIntoSegments(
     const candidate = currentText ? `${currentText}\n\n${block.text}` : block.text
     if (currentText && estimateTokens(candidate) > safeTarget) {
       pushChunk(currentText, currentHeading)
-      const overlap = takeTailByTokens(currentText, Math.floor(safeTarget * SEGMENT_OVERLAP_RATIO))
+      const maxOverlapTokens = Math.min(
+        Math.floor(safeTarget * SEGMENT_OVERLAP_RATIO),
+        Math.max(0, safeHard - blockTokens - 8),
+      )
+      const overlap = maxOverlapTokens > 0 ? takeTailByTokens(currentText, maxOverlapTokens) : ''
       currentText = overlap ? `${overlap}\n\n${block.text}` : block.text
       currentHeading = block.heading ?? currentHeading
     } else {

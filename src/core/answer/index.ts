@@ -294,7 +294,7 @@ export function extractStreamingAnswerPreview(rawBuffer: string): StreamingAnswe
  * 未解析出 coreMeaning 前返回 null（界面显示“生成中”）。
  */
 export function extractStreamingCoreMeaning(rawBuffer: string): string | null {
-  return extractStreamingJsonStringField(rawBuffer, 'coreMeaning').value
+  return extractStreamingAnswerPreview(rawBuffer).coreMeaning
 }
 
 /**

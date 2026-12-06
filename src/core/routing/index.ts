@@ -93,12 +93,14 @@ export function validateModelProfileInput(profile: ModelProfileInput): AppError 
   if (
     !Number.isFinite(profile.contextWindow) ||
     !Number.isFinite(profile.maxOutputTokens) ||
+    profile.contextWindow <= 0 ||
+    profile.maxOutputTokens <= 0 ||
     profile.contextWindow <= profile.maxOutputTokens ||
     profile.contextWindow - profile.maxOutputTokens < MIN_AVAILABLE_CONTEXT_WINDOW
   ) {
     return createAppError(
       'E_MODEL_PROFILE_INVALID',
-      `上下文窗口必须大于最大输出 token，且可用窗口至少为 ${MIN_AVAILABLE_CONTEXT_WINDOW} token`,
+      `上下文窗口与最大输出 token 必须为正数，且可用窗口至少为 ${MIN_AVAILABLE_CONTEXT_WINDOW} token`,
     )
   }
 

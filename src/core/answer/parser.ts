@@ -87,51 +87,82 @@ function normalizeParsedObject(
 }
 
 /**
- * 按 JSON 字符串转义规则扫描最外层括号配对的 `{ ... }` 对象片段，
- * 避免内嵌 Markdown 代码块（```...```）或字段文本中的花括号导致截断。
+ * 按 JSON 字符串转义规则扫描括号配对的 `{ ... }` 对象片段：
+ * - 仅在 `depth > 0`（对象内部）才进入 JSON 字符串引号状态机，避免前言中的英寸符号（14"）或中英混排引号翻转状态
+ * - 若某个 `{` 直到末尾仍未闭合（如前言出现单个孤立左花括号），从下一个 `{` 重新扫描提取后续合法 JSON 对象
  */
 function extractBalancedJsonObjects(text: string): string[] {
   const results: string[] = []
-  let depth = 0
-  let start = -1
-  let inString = false
-  let escaped = false
+  let searchFrom = 0
 
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i]!
-    if (inString) {
-      if (escaped) {
-        escaped = false
-      } else if (ch === '\\') {
-        escaped = true
-      } else if (ch === '"') {
-        inString = false
+  while (searchFrom < text.length) {
+    const firstOpen = text.indexOf('{', searchFrom)
+    if (firstOpen === -1) break
+
+    let depth = 0
+    let inString = false
+    let escaped = false
+    let closedAt = -1
+
+    for (let i = firstOpen; i < text.length; i += 1) {
+      const ch = text[i]!
+      if (inString) {
+        if (escaped) {
+          escaped = false
+        } else if (ch === '\\') {
+          escaped = true
+        } else if (ch === '"') {
+          inString = false
+        }
+        continue
       }
-      continue
-    }
 
-    if (ch === '"') {
-      inString = true
-      continue
-    }
-
-    if (ch === '{') {
-      if (depth === 0) {
-        start = i
+      if (ch === '"' && depth > 0) {
+        inString = true
+        continue
       }
-      depth += 1
-    } else if (ch === '}') {
-      if (depth > 0) {
+
+      if (ch === '{') {
+        depth += 1
+      } else if (ch === '}') {
         depth -= 1
-        if (depth === 0 && start !== -1) {
-          results.push(text.slice(start, i + 1).trim())
-          start = -1
+        if (depth === 0) {
+          closedAt = i
+          break
         }
       }
+    }
+
+    if (closedAt !== -1) {
+      results.push(text.slice(firstOpen, closedAt + 1).trim())
+      searchFrom = closedAt + 1
+    } else {
+      // 当前起点为孤立未闭合 `{`，跳过它继续扫描后续真正的 JSON 起点
+      searchFrom = firstOpen + 1
     }
   }
 
   return results
+}
+
+function pickBestJsonCandidate(slices: readonly string[]): string | null {
+  let firstValidObj: string | null = null
+  for (const slice of slices) {
+    try {
+      const parsed = JSON.parse(slice) as unknown
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        if (typeof (parsed as Record<string, unknown>).coreMeaning === 'string') {
+          return slice
+        }
+        if (!firstValidObj) {
+          firstValidObj = slice
+        }
+      }
+    } catch {
+      // 尝试下一个候选片段
+    }
+  }
+  return firstValidObj
 }
 
 /**
@@ -141,33 +172,30 @@ export function repairRawJsonLocally(rawText: string): string | null {
   let candidate = rawText.trim()
   if (!candidate) return null
 
-  // 仅剥离包裹整段输出的首尾 ```json ... ``` 围栏，避免非贪婪正则误截断 JSON 字符串内嵌代码块
+  // 1. 优先尝试提取整段或内嵌的 ```json ... ``` 围栏内容作为候选
+  const fencedCandidates: string[] = []
   if (/^```(?:json)?\s*(?:\r?\n|$)/i.test(candidate) && /```\s*$/.test(candidate)) {
     candidate = candidate
       .replace(/^```(?:json)?\s*(?:\r?\n)?/i, '')
       .replace(/(?:\r?\n)?\s*```\s*$/, '')
       .trim()
+  } else {
+    for (const match of candidate.matchAll(/```json\s*\r?\n([\s\S]*?)```/gi)) {
+      if (match[1]?.trim()) {
+        fencedCandidates.push(match[1].trim())
+      }
+    }
+  }
+
+  if (fencedCandidates.length > 0) {
+    const fromFence = pickBestJsonCandidate(fencedCandidates)
+    if (fromFence) return fromFence
   }
 
   const balanced = extractBalancedJsonObjects(candidate)
   if (balanced.length > 0) {
-    let firstValidObj: string | null = null
-    for (const slice of balanced) {
-      try {
-        const parsed = JSON.parse(slice) as unknown
-        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-          if (typeof (parsed as Record<string, unknown>).coreMeaning === 'string') {
-            return slice
-          }
-          if (!firstValidObj) {
-            firstValidObj = slice
-          }
-        }
-      } catch {
-        // 尝试下一个括号配对片段
-      }
-    }
-    if (firstValidObj) return firstValidObj
+    const best = pickBestJsonCandidate(balanced)
+    if (best) return best
     return balanced[0]!
   }
 

@@ -52,6 +52,7 @@ function getActionInstruction(
   translationTargetLanguage: string,
   instruction?: string,
   isCaptureOrigin?: boolean,
+  isFollowUp?: boolean,
 ): string {
   switch (actionId) {
     case 'explain':
@@ -60,7 +61,9 @@ function getActionInstruction(
       }
       return '任务：先根据所给背景信息与对话历史判断选中词条所属领域，再在 coreMeaning 中仅用 1–2 句词典式定义直接说明该词条的核心含义（不夹杂帖子/页面/版块背景叙述），将其他延伸说明与场景补充写入 keyPoints，并忽略跨领域无关义项。'
     case 'translate': {
-      const target = instruction?.trim() || translationTargetLanguage
+      // 仅首轮将 instruction 视为目标语言覆盖；追问轮次保留原目标语言，追问文本走末尾 user 消息
+      const target =
+        !isFollowUp && instruction?.trim() ? instruction.trim() : translationTargetLanguage
       return `任务：将选中文本准确自然地翻译为 ${target}，保留原文语气与专业术语准确性。`
     }
     case 'summarize':
@@ -121,6 +124,9 @@ export function buildActionPrompt(params: {
     params.webSources && params.webSources.length > 0
       ? '下方附带了实时互联网检索结果（[互联网参考来源]）。请结合原问题与对话历史所属领域筛选相关来源，只采纳并正面解释与该领域吻合的实体或概念，直接忽略跨领域同名结果且无需在回答中提及无关来源，严格基于已获取信息作答。'
       : ''
+  const history = normalizeConversationHistory(params.history)
+  const isFollowUp = history.length > 0
+
   const system = [
     '你是 Glossae 桌面阅读助手，专注于结合阅读现场语境提供准确、简洁、可查证的释义与文本处理。',
     getActionInstruction(
@@ -128,6 +134,7 @@ export function buildActionPrompt(params: {
       params.translationTargetLanguage,
       params.instruction,
       params.context.origin === 'capture',
+      isFollowUp,
     ),
     ...(imageHint ? [imageHint] : []),
     ...(webHint ? [webHint] : []),
@@ -181,7 +188,6 @@ export function buildActionPrompt(params: {
   const baseUserMessage = contextBlocks.join('\n\n')
   const messages: ProviderMessage[] = [{ role: 'user', content: baseUserMessage }]
 
-  const history = normalizeConversationHistory(params.history)
   if (history.length > 0) {
     for (const turn of history) {
       const last = messages[messages.length - 1]
@@ -193,22 +199,34 @@ export function buildActionPrompt(params: {
     }
   }
 
-  if (params.instruction?.trim() && params.actionId !== 'translate') {
+  const trimmedInstruction = params.instruction?.trim()
+  const shouldAppendInstruction = Boolean(
+    trimmedInstruction && (params.actionId !== 'translate' || isFollowUp),
+  )
+  if (shouldAppendInstruction && trimmedInstruction) {
     const label =
-      params.context.origin === 'capture' && history.length === 0 ? '[用户提问]' : '[用户补充指令]'
-    const followUpPrompt = `${label}\n${params.instruction.trim()}`
+      params.context.origin === 'capture' && !isFollowUp ? '[用户提问]' : '[用户补充指令]'
+    const followUpPrompt = `${label}\n${trimmedInstruction}`
     const last = messages[messages.length - 1]
     if (last && last.role === 'user') {
       last.content = `${last.content}\n\n${followUpPrompt}`
     } else {
       messages.push({ role: 'user', content: followUpPrompt })
     }
+  } else if (messages[messages.length - 1]?.role === 'assistant') {
+    // 保证发往模型的消息列表始终以 user 结尾，兼容严格校验角色交替与禁止 assistant prefill 的协议
+    messages.push({ role: 'user', content: '[用户补充指令]\n请基于以上内容继续补充说明。' })
   }
+
+  const totalEstimatedTokens = Math.max(
+    allocated.usedTokens,
+    estimateTokens(system) + messages.reduce((sum, item) => sum + estimateTokens(item.content), 0),
+  )
 
   return {
     system,
     messages,
-    estimatedInputTokens: allocated.usedTokens,
+    estimatedInputTokens: totalEstimatedTokens,
   }
 }
 

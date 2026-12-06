@@ -5,6 +5,8 @@
  * - 按空行提交事件，合并多行 data 字段，并限制单事件与缓冲最大体积防止 OOM
  */
 
+import { GlossaeError } from '@contracts/errors'
+
 const MAX_SSE_BUFFER_BYTES = 2 * 1024 * 1024
 
 export interface SseEvent {
@@ -18,6 +20,8 @@ export async function* parseSseStream(
     signal?: AbortSignal
     firstChunkTimeoutMs?: number
     onFirstChunk?: () => void
+    /** 可选判断函数：返回 true 时才解除首 token 超时（用于忽略 ping/message_start/空 role 帧） */
+    isMeaningfulEvent?: (event: SseEvent) => boolean
   },
 ): AsyncIterable<SseEvent> {
   const reader = stream.getReader()
@@ -74,20 +78,30 @@ export async function* parseSseStream(
       }
 
       buffer += decoder.decode(value, { stream: true })
+      // 兼容 WHATWG SSE §9.2.6：先归一化 \r\n -> \n，并将非末尾的孤立 \r 转为 \n（保留末尾单个 \r 待跨包确认）
+      if (buffer.includes('\r')) {
+        const endsWithCr = buffer.endsWith('\r')
+        const bodyPart = endsWithCr ? buffer.slice(0, -1) : buffer
+        buffer = `${bodyPart.replace(/\r\n/g, '\n').replace(/\r/g, '\n')}${endsWithCr ? '\r' : ''}`
+      }
       if (buffer.length > MAX_SSE_BUFFER_BYTES) {
-        throw new Error('SSE 响应单行缓冲超出安全上限')
+        throw new GlossaeError('E_PROVIDER_BAD_REQUEST', 'SSE 响应单行缓冲超出安全上限', {
+          retryable: false,
+        })
       }
 
       let newlineIdx = buffer.indexOf('\n')
       while (newlineIdx !== -1) {
-        const rawLine = buffer.slice(0, newlineIdx)
+        const line = buffer.slice(0, newlineIdx)
         buffer = buffer.slice(newlineIdx + 1)
-        const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
 
         if (line === '') {
           const evt = flushEvent()
           if (evt) {
-            if (!receivedFirstEvent) {
+            if (
+              !receivedFirstEvent &&
+              (!options?.isMeaningfulEvent || options.isMeaningfulEvent(evt))
+            ) {
               receivedFirstEvent = true
               options?.onFirstChunk?.()
             }
@@ -102,7 +116,9 @@ export async function* parseSseStream(
           const normalizedVal = val.startsWith(' ') ? val.slice(1) : val
           dataChars += normalizedVal.length
           if (dataChars > MAX_SSE_BUFFER_BYTES) {
-            throw new Error('SSE 单事件数据体积超出安全上限')
+            throw new GlossaeError('E_PROVIDER_BAD_REQUEST', 'SSE 单事件数据体积超出安全上限', {
+              retryable: false,
+            })
           }
           dataLines.push(normalizedVal)
         }
@@ -111,18 +127,27 @@ export async function* parseSseStream(
       }
     }
 
+    // 中止退出时立即返回，禁止刷出未收全的残缺尾事件
+    if (options?.signal?.aborted) {
+      return
+    }
+
     // 处理解码器剩余尾部字节与未以空行结束的最后一行
-    const tail = buffer + decoder.decode()
+    const tail = (buffer + decoder.decode()).replace(/\r\n/g, '\n').replace(/\r/g, '\n')
     if (tail.trim()) {
-      const line = tail.endsWith('\r') ? tail.slice(0, -1) : tail
-      if (line.startsWith('data:')) {
-        const val = line.slice(5)
-        dataLines.push(val.startsWith(' ') ? val.slice(1) : val)
+      for (const rawLine of tail.split('\n')) {
+        if (rawLine.startsWith('data:')) {
+          const val = rawLine.slice(5)
+          dataLines.push(val.startsWith(' ') ? val.slice(1) : val)
+        }
       }
     }
     const lastEvt = flushEvent()
     if (lastEvt) {
-      if (!receivedFirstEvent) {
+      if (
+        !receivedFirstEvent &&
+        (!options?.isMeaningfulEvent || options.isMeaningfulEvent(lastEvt))
+      ) {
         receivedFirstEvent = true
         options?.onFirstChunk?.()
       }
@@ -150,7 +175,8 @@ async function waitWithOptionalTimeout<T>(
   timeoutMs?: number,
   signal?: AbortSignal,
 ): Promise<T> {
-  if (!timeoutMs || timeoutMs <= 0) {
+  const hasTimeout = Boolean(timeoutMs && timeoutMs > 0)
+  if (!hasTimeout && !signal) {
     return promise
   }
 
@@ -160,9 +186,11 @@ async function waitWithOptionalTimeout<T>(
     return await Promise.race([
       promise,
       new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => {
-          reject(new FirstTokenTimeoutError())
-        }, timeoutMs)
+        if (hasTimeout && timeoutMs) {
+          timer = setTimeout(() => {
+            reject(new FirstTokenTimeoutError())
+          }, timeoutMs)
+        }
 
         if (signal) {
           onAbort = () => {

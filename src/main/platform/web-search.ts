@@ -1,8 +1,10 @@
+import { parseHTML } from 'linkedom'
 import { GlossaeError } from '@contracts/errors'
 import type { WebSourceRef } from '@contracts/types'
+import { sliceByCodePoints } from '@core/context/index'
 import type { WebSearchOptions, WebSearchPort } from '@core/ports/index'
 import type { StructuredLogger } from '../services/logger'
-import { decodeHtmlEntities } from './page-fetch'
+import { assertSafeServiceBaseUrl, decodeHtmlEntities } from './page-fetch'
 
 /**
  * M3 混合联网搜索适配器（内置 4 种跨模型搜索源）：
@@ -135,6 +137,7 @@ export class HybridWebSearchAdapter implements WebSearchPort {
       signal,
     })
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
       throw new GlossaeError('E_PROVIDER_TIMEOUT', `DuckDuckGo 检索返回 HTTP ${response.status}`, {
         retryable: true,
       })
@@ -153,6 +156,7 @@ export class HybridWebSearchAdapter implements WebSearchPort {
     if (!trimmed) {
       throw new GlossaeError('E_CONTRACT_INVALID', '请先在设置中填写 SearXNG 实例地址')
     }
+    assertSafeServiceBaseUrl(trimmed, 'E_CONTRACT_INVALID')
     const url = `${trimmed}/search?q=${encodeURIComponent(query)}&format=json`
     const response = await this.fetchImpl(url, {
       method: 'GET',
@@ -164,6 +168,7 @@ export class HybridWebSearchAdapter implements WebSearchPort {
       signal,
     })
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
       throw new GlossaeError('E_PROVIDER_TIMEOUT', `SearXNG 检索返回 HTTP ${response.status}`, {
         retryable: true,
       })
@@ -203,9 +208,11 @@ export class HybridWebSearchAdapter implements WebSearchPort {
       signal,
     })
     if (response.status === 401 || response.status === 403) {
+      await response.body?.cancel().catch(() => undefined)
       throw new GlossaeError('E_PROVIDER_AUTH', 'Tavily API Key 无效或无权限')
     }
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
       throw new GlossaeError('E_PROVIDER_TIMEOUT', `Tavily 检索返回 HTTP ${response.status}`, {
         retryable: true,
       })
@@ -240,9 +247,11 @@ export class HybridWebSearchAdapter implements WebSearchPort {
       signal,
     })
     if (response.status === 401 || response.status === 403) {
+      await response.body?.cancel().catch(() => undefined)
       throw new GlossaeError('E_PROVIDER_AUTH', 'Brave Search API Key 无效或无权限')
     }
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
       throw new GlossaeError('E_PROVIDER_TIMEOUT', `Brave Search 返回 HTTP ${response.status}`, {
         retryable: true,
       })
@@ -260,42 +269,41 @@ export class HybridWebSearchAdapter implements WebSearchPort {
   }
 }
 
+/**
+ * 使用 linkedom 解析 DuckDuckGo HTML 精简页，消除属性顺序依赖与恶意 HTML 下的二次方正则回溯。
+ */
 export function parseDuckDuckGoHtml(html: string, limit: number): WebSourceRef[] {
   const results: WebSourceRef[] = []
-  const linkRe = /<a\b[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi
-  const snippetRe =
-    /<(?:a|div|span)\b[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/gi
-
-  const links: Array<{ href: string; title: string; index: number }> = []
-  for (const m of html.matchAll(linkRe)) {
-    const href = decodeHtmlEntities(m[1] ?? '').trim()
-    const title = decodeHtmlEntities((m[2] ?? '').replace(/<[^>]+>/g, ' '))
-      .replace(/\s+/g, ' ')
-      .trim()
-    if (href && title) {
-      links.push({ href: unwrapDuckDuckGoUrl(href), title, index: m.index ?? 0 })
+  try {
+    const { document } = parseHTML(html)
+    interface DdgElementLike {
+      getAttribute(name: string): string | null
+      textContent: string | null
+      closest(selector: string): DdgElementLike | null
+      parentElement?: DdgElementLike | null
+      querySelector(selector: string): DdgElementLike | null
     }
-  }
-
-  const snippets: Array<{ text: string; index: number }> = []
-  for (const m of html.matchAll(snippetRe)) {
-    const text = decodeHtmlEntities((m[1] ?? '').replace(/<[^>]+>/g, ' '))
-      .replace(/\s+/g, ' ')
-      .trim()
-    if (text) {
-      snippets.push({ text, index: m.index ?? 0 })
+    const anchors = Array.from(document.querySelectorAll('a.result__a')) as DdgElementLike[]
+    for (const anchor of anchors) {
+      const rawHref = (anchor.getAttribute('href') ?? '').trim()
+      const title = decodeHtmlEntities(anchor.textContent ?? '')
+        .replace(/\s+/g, ' ')
+        .trim()
+      if (!rawHref || !title) continue
+      const href = unwrapDuckDuckGoUrl(decodeHtmlEntities(rawHref))
+      const container =
+        anchor.closest('.result, .results_links, .web-result') ??
+        anchor.parentElement?.parentElement
+      const snippetEl = container?.querySelector('.result__snippet')
+      const snippet = snippetEl
+        ? decodeHtmlEntities(snippetEl.textContent ?? '')
+            .replace(/\s+/g, ' ')
+            .trim()
+        : ''
+      results.push({ title, url: href, snippet })
     }
-  }
-
-  for (let i = 0; i < links.length; i += 1) {
-    const item = links[i]!
-    const nextIndex = links[i + 1]?.index ?? Number.MAX_SAFE_INTEGER
-    const matchedSnippet = snippets.find((s) => s.index > item.index && s.index < nextIndex)
-    results.push({
-      title: item.title,
-      url: item.href,
-      snippet: matchedSnippet?.text ?? '',
-    })
+  } catch {
+    return []
   }
 
   return deduplicateAndSanitizeSources(results, limit)
@@ -337,9 +345,10 @@ function deduplicateAndSanitizeSources(
 
     const title = item.title.replace(/\s+/g, ' ').trim() || parsed.hostname
     const rawSnippet = item.snippet.replace(/\s+/g, ' ').trim()
+    const snippetChars = Array.from(rawSnippet)
     const snippet =
-      rawSnippet.length > MAX_SNIPPET_LENGTH
-        ? `${rawSnippet.slice(0, MAX_SNIPPET_LENGTH)}…`
+      snippetChars.length > MAX_SNIPPET_LENGTH
+        ? `${sliceByCodePoints(rawSnippet, MAX_SNIPPET_LENGTH)}…`
         : rawSnippet
     out.push({
       title,
