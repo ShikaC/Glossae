@@ -276,8 +276,12 @@ export function assertSafeServiceBaseUrl(
 export async function assertSafeServiceBaseUrlAsync(
   rawUrl: string,
   errorCode: 'E_MODEL_PROFILE_INVALID' | 'E_CONTRACT_INVALID' = 'E_MODEL_PROFILE_INVALID',
+  options?: { skipDnsLookup?: boolean },
 ): Promise<URL> {
   const parsed = assertSafeServiceBaseUrl(rawUrl, errorCode)
+  if (options?.skipDnsLookup) {
+    return parsed
+  }
   const cleanHost = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '')
   if (net.isIP(cleanHost) === 0 && cleanHost.toLowerCase() !== 'localhost') {
     try {
@@ -420,7 +424,7 @@ export class SafePageFetchAdapter implements PageFetchPort {
         finalUrl === currentUrl.toString() ? currentUrl : (await this.assertSafeUrl(finalUrl)).url
 
       const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
-      const rawText = await readLimitedText(response, MAX_HTML_BYTES)
+      const rawText = await readLimitedText(response, MAX_HTML_BYTES, controller.signal)
 
       if (contentType.includes('text/plain') || contentType.includes('text/markdown')) {
         const cleanPlain = rawText.replace(/\r\n/g, '\n').trim()
@@ -469,12 +473,8 @@ export class SafePageFetchAdapter implements PageFetchPort {
     const readabilityResult = extractWithReadability(html, safeUrl)
     if (readabilityResult && readabilityResult.text.length >= 60) {
       const resolvedTitle =
-        decodeHtmlEntities(readabilityResult.title || rawTitle)
-          .replace(/\s+/g, ' ')
-          .trim() || safeUrl
-      const resolvedSiteName = decodeHtmlEntities(
-        readabilityResult.siteName || rawSiteName || '',
-      ).trim()
+        (readabilityResult.title || rawTitle).replace(/\s+/g, ' ').trim() || safeUrl
+      const resolvedSiteName = (readabilityResult.siteName || rawSiteName || '').trim()
       return {
         title: resolvedTitle,
         url: safeUrl,
@@ -506,10 +506,10 @@ export class SafePageFetchAdapter implements PageFetchPort {
     }
 
     return {
-      title: decodeHtmlEntities(rawTitle).replace(/\s+/g, ' ').trim() || safeUrl,
+      title: rawTitle.replace(/\s+/g, ' ').trim() || safeUrl,
       url: safeUrl,
       text: normalized,
-      ...(rawSiteName ? { siteName: decodeHtmlEntities(rawSiteName).trim() } : {}),
+      ...(rawSiteName ? { siteName: rawSiteName.trim() } : {}),
     }
   }
 }
@@ -634,16 +634,40 @@ function extractWithReadability(
   }
 }
 
-async function readLimitedText(response: Response, maxBytes: number): Promise<string> {
+async function readLimitedText(
+  response: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (signal?.aborted) {
+    await response.body?.cancel().catch(() => undefined)
+    const abortErr = new Error('Aborted')
+    abortErr.name = 'AbortError'
+    throw abortErr
+  }
   if (!response.body) {
     return (await response.text()).slice(0, maxBytes)
   }
   const reader = response.body.getReader()
   const chunks: Uint8Array[] = []
   let received = 0
+  const onAbort = () => {
+    void reader.cancel().catch(() => undefined)
+  }
+  signal?.addEventListener('abort', onAbort, { once: true })
   try {
     while (true) {
+      if (signal?.aborted) {
+        const abortErr = new Error('Aborted')
+        abortErr.name = 'AbortError'
+        throw abortErr
+      }
       const { done, value } = await reader.read()
+      if (signal?.aborted) {
+        const abortErr = new Error('Aborted')
+        abortErr.name = 'AbortError'
+        throw abortErr
+      }
       if (done) break
       if (value) {
         const remaining = maxBytes - received
@@ -658,6 +682,7 @@ async function readLimitedText(response: Response, maxBytes: number): Promise<st
       }
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort)
     await reader.cancel().catch(() => undefined)
   }
   const merged = Buffer.concat(chunks)
@@ -665,32 +690,61 @@ async function readLimitedText(response: Response, maxBytes: number): Promise<st
 }
 
 function extractHtmlTitle(html: string): string {
-  const ogTitle = extractMetaContent(html, 'og:title')
-  const titleTag = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1]?.trim() ?? ''
-  return titleTag || ogTitle || ''
+  try {
+    const { document } = parseHTML(html)
+    const titleEl = document.querySelector('title')
+    const titleText = (titleEl?.textContent ?? '').trim()
+    if (titleText) return titleText
+  } catch {
+    // 解析失败时回退 og:title
+  }
+  return extractMetaContent(html, 'og:title')
 }
 
+/**
+ * 使用 linkedom DOM 查询提取 meta 内容，消除大体积外部 HTML 下的二次方正则回溯（ReDoS）。
+ */
 function extractMetaContent(html: string, nameOrProp: string): string {
-  const escaped = nameOrProp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const re1 = new RegExp(
-    `<meta\\b[^>]*(?:name|property)=["']${escaped}["'][^>]*content=["']([^"']+)["'][^>]*>`,
-    'i',
-  )
-  const re2 = new RegExp(
-    `<meta\\b[^>]*content=["']([^"']+)["'][^>]*(?:name|property)=["']${escaped}["'][^>]*>`,
-    'i',
-  )
-  return (re1.exec(html)?.[1] ?? re2.exec(html)?.[1] ?? '').trim()
+  const target = nameOrProp.toLowerCase()
+  try {
+    const { document } = parseHTML(html)
+    const metas = Array.from(document.querySelectorAll('meta')) as Array<{
+      getAttribute(name: string): string | null
+    }>
+    for (const meta of metas) {
+      const name = (meta.getAttribute('name') ?? '').trim().toLowerCase()
+      const prop = (meta.getAttribute('property') ?? '').trim().toLowerCase()
+      if (name === target || prop === target) {
+        const content = (meta.getAttribute('content') ?? '').trim()
+        if (content) return content
+      }
+    }
+  } catch {
+    // 忽略异常 HTML 解析错误
+  }
+  return ''
 }
 
 export function htmlToCleanMarkdownText(fragment: string): string {
-  let s = fragment
-  // 移除注释与非正文噪音标签
-  s = s.replace(/<!--[\s\S]*?-->/g, ' ')
-  s = s.replace(
-    /<(script|style|noscript|svg|template|iframe|canvas|nav|footer|aside|form|button)\b[^>]*>[\s\S]*?<\/\1>/gi,
-    ' ',
-  )
+  // 优先使用 linkedom DOM 剔除噪音标签与注释，避免大文本下回溯正则冻结主进程事件循环
+  let s: string
+  try {
+    const wrapped = /<html\b/i.test(fragment)
+      ? fragment
+      : `<!doctype html><html><body>${fragment}</body></html>`
+    const { document } = parseHTML(wrapped)
+    const noiseEls = Array.from(
+      document.querySelectorAll(
+        'script, style, noscript, svg, template, iframe, canvas, nav, footer, aside, form, button',
+      ),
+    ) as Array<{ remove(): void }>
+    for (const el of noiseEls) {
+      el.remove()
+    }
+    s = document.body?.innerHTML ?? fragment
+  } catch {
+    s = fragment
+  }
   // 将 h1–h6 转换为 Markdown 标题行，便于长文分片按章节切块
   s = s.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, level: string, inner: string) => {
     const headingText = stripTags(inner).replace(/\s+/g, ' ').trim()
@@ -790,25 +844,53 @@ function fetchWithPinnedIp(
         autoSelectFamily: false,
       } as https.RequestOptions,
       (res) => {
-        const resHeaders = new Headers()
-        for (const [k, v] of Object.entries(res.headers)) {
-          if (v === undefined) continue
-          if (Array.isArray(v)) {
-            for (const item of v) resHeaders.append(k, item)
-          } else {
-            resHeaders.set(k, v)
+        try {
+          const resHeaders = new Headers()
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (v === undefined) continue
+            if (Array.isArray(v)) {
+              for (const item of v) resHeaders.append(k, item)
+            } else {
+              resHeaders.set(k, v)
+            }
           }
+          const rawStatus = res.statusCode ?? 500
+          const status = rawStatus >= 200 && rawStatus <= 599 ? rawStatus : 502
+          const nullBodyStatus = status === 204 || status === 205 || status === 304
+          const webStream = nullBodyStatus ? null : (Readable.toWeb(res) as ReadableStream)
+          const response = new Response(webStream, {
+            status,
+            statusText: res.statusMessage ?? '',
+            headers: resHeaders,
+          })
+          // 响应头抵达后改由流中止监听器持续守护响应体读取，防止慢速/挂起响应绕过 8 秒超时或取消信号
+          signal.removeEventListener('abort', onAbort)
+          if (!nullBodyStatus) {
+            const onBodyAbort = () => {
+              const abortErr = new Error('Aborted')
+              abortErr.name = 'AbortError'
+              res.destroy(abortErr)
+              req.destroy(abortErr)
+            }
+            const cleanupBodyAbort = () => {
+              signal.removeEventListener('abort', onBodyAbort)
+            }
+            if (signal.aborted) {
+              onBodyAbort()
+            } else {
+              signal.addEventListener('abort', onBodyAbort, { once: true })
+              res.once('end', cleanupBodyAbort)
+              res.once('close', cleanupBodyAbort)
+              res.once('error', cleanupBodyAbort)
+            }
+          }
+          resolve(response)
+        } catch (err) {
+          signal.removeEventListener('abort', onAbort)
+          res.destroy()
+          req.destroy()
+          reject(err)
         }
-        const status = res.statusCode ?? 500
-        const nullBodyStatus = status === 204 || status === 205 || status === 304
-        const webStream = nullBodyStatus ? null : (Readable.toWeb(res) as ReadableStream)
-        const response = new Response(webStream, {
-          status,
-          statusText: res.statusMessage ?? '',
-          headers: resHeaders,
-        })
-        signal.removeEventListener('abort', onAbort)
-        resolve(response)
       },
     )
 

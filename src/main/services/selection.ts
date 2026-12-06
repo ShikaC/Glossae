@@ -145,6 +145,10 @@ export class SelectionContextService {
       frozen: false,
     }
 
+    // 必须在启动异步 L2 采集之前提交 current，确保 captureSurroundingL2 同步首检 isSelectionActive(selection.id) 为 true
+    this.current = record
+    this.lastShownAt = Date.now()
+
     // M3：普通外部文字选区且开启 L2 开关时，后台异步采集选区前后文（链接与长文跳过）
     if (
       this.captureSurroundingL2 &&
@@ -197,9 +201,6 @@ export class SelectionContextService {
       }
       record.l2Task = task
     }
-
-    this.current = record
-    this.lastShownAt = Date.now()
 
     this.onSelectionShow(selection, context)
     return true

@@ -4,7 +4,7 @@ import type { WebSourceRef } from '@contracts/types'
 import { sliceByCodePoints } from '@core/context/index'
 import type { WebSearchOptions, WebSearchPort } from '@core/ports/index'
 import type { StructuredLogger } from '../services/logger'
-import { assertSafeServiceBaseUrl, decodeHtmlEntities } from './page-fetch'
+import { assertSafeServiceBaseUrlAsync } from './page-fetch'
 
 /**
  * M3 混合联网搜索适配器（内置 4 种跨模型搜索源）：
@@ -156,7 +156,9 @@ export class HybridWebSearchAdapter implements WebSearchPort {
     if (!trimmed) {
       throw new GlossaeError('E_CONTRACT_INVALID', '请先在设置中填写 SearXNG 实例地址')
     }
-    assertSafeServiceBaseUrl(trimmed, 'E_CONTRACT_INVALID')
+    await assertSafeServiceBaseUrlAsync(trimmed, 'E_CONTRACT_INVALID', {
+      skipDnsLookup: this.fetchImpl !== globalThis.fetch,
+    })
     const url = `${trimmed}/search?q=${encodeURIComponent(query)}&format=json`
     const response = await this.fetchImpl(url, {
       method: 'GET',
@@ -286,20 +288,15 @@ export function parseDuckDuckGoHtml(html: string, limit: number): WebSourceRef[]
     const anchors = Array.from(document.querySelectorAll('a.result__a')) as DdgElementLike[]
     for (const anchor of anchors) {
       const rawHref = (anchor.getAttribute('href') ?? '').trim()
-      const title = decodeHtmlEntities(anchor.textContent ?? '')
-        .replace(/\s+/g, ' ')
-        .trim()
+      // linkedom 已完成 HTML 实体解码，直接使用 textContent 与属性值避免二次解码
+      const title = (anchor.textContent ?? '').replace(/\s+/g, ' ').trim()
       if (!rawHref || !title) continue
-      const href = unwrapDuckDuckGoUrl(decodeHtmlEntities(rawHref))
+      const href = unwrapDuckDuckGoUrl(rawHref)
       const container =
         anchor.closest('.result, .results_links, .web-result') ??
         anchor.parentElement?.parentElement
       const snippetEl = container?.querySelector('.result__snippet')
-      const snippet = snippetEl
-        ? decodeHtmlEntities(snippetEl.textContent ?? '')
-            .replace(/\s+/g, ' ')
-            .trim()
-        : ''
+      const snippet = snippetEl ? (snippetEl.textContent ?? '').replace(/\s+/g, ' ').trim() : ''
       results.push({ title, url: href, snippet })
     }
   } catch {

@@ -132,13 +132,22 @@ export async function* parseSseStream(
       return
     }
 
-    // 处理解码器剩余尾部字节与未以空行结束的最后一行
+    // 处理解码器剩余尾部字节与未以空行结束的最后一行（同步解析 event: 与 data: 并受体积上限约束）
     const tail = (buffer + decoder.decode()).replace(/\r\n/g, '\n').replace(/\r/g, '\n')
     if (tail.trim()) {
       for (const rawLine of tail.split('\n')) {
-        if (rawLine.startsWith('data:')) {
+        if (rawLine.startsWith('event:')) {
+          currentEvent = rawLine.slice(6).trim()
+        } else if (rawLine.startsWith('data:')) {
           const val = rawLine.slice(5)
-          dataLines.push(val.startsWith(' ') ? val.slice(1) : val)
+          const normalizedVal = val.startsWith(' ') ? val.slice(1) : val
+          dataChars += normalizedVal.length
+          if (dataChars > MAX_SSE_BUFFER_BYTES) {
+            throw new GlossaeError('E_PROVIDER_BAD_REQUEST', 'SSE 单事件数据体积超出安全上限', {
+              retryable: false,
+            })
+          }
+          dataLines.push(normalizedVal)
         }
       }
     }

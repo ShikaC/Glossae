@@ -19,7 +19,7 @@ import {
   type ProviderHttpOptions,
 } from './http'
 import { FirstTokenTimeoutError, parseSseStream } from './sse'
-import { assertSafeServiceBaseUrl } from '../platform/page-fetch'
+import { assertSafeServiceBaseUrlAsync } from '../platform/page-fetch'
 import { sanitizeLogMessage } from '../services/logger'
 
 /**
@@ -115,7 +115,12 @@ export class AnthropicMessagesProvider implements ProviderPort {
 
   async *stream(request: ProviderRequest, signal: AbortSignal): AsyncIterable<ProviderDelta> {
     const apiKey = this.requireApiKey(request.profile)
-    assertSafeServiceBaseUrl(request.profile.baseUrl, 'E_MODEL_PROFILE_INVALID')
+    const isCustomFetch = Boolean(
+      this.httpOptions?.fetchImpl && this.httpOptions.fetchImpl !== globalThis.fetch,
+    )
+    await assertSafeServiceBaseUrlAsync(request.profile.baseUrl, 'E_MODEL_PROFILE_INVALID', {
+      skipDnsLookup: isCustomFetch,
+    })
     const url = `${normalizeAnthropicBaseUrl(request.profile.baseUrl)}/v1/messages`
     const firstTokenTimeoutMs =
       this.httpOptions?.firstTokenTimeoutMs ?? DEFAULT_HTTP_OPTIONS.firstTokenTimeoutMs
@@ -126,7 +131,8 @@ export class AnthropicMessagesProvider implements ProviderPort {
       stream: useStream,
       system: request.system,
       max_tokens: request.maxOutputTokens,
-      temperature: request.temperature,
+      // Anthropic Messages API 要求 temperature 在 [0, 1]，钳位避免 profile 允许 (1, 2] 时触发 400
+      temperature: Math.min(1, Math.max(0, request.temperature)),
       messages: buildAnthropicMessages(request),
     }
     if (request.enableNativeWebSearch) {
@@ -170,16 +176,7 @@ export class AnthropicMessagesProvider implements ProviderPort {
           }
         }>(response, MAX_PROVIDER_JSON_BYTES)
         if (json.error) {
-          const msg = sanitizeLogMessage(
-            json.error.message?.trim() || 'Anthropic 响应返回错误',
-          ).slice(0, 180)
-          const isRateLimit =
-            json.error.type === 'rate_limit_error' || json.error.type === 'overloaded_error'
-          throw new GlossaeError(
-            isRateLimit ? 'E_PROVIDER_RATE_LIMIT' : 'E_PROVIDER_BAD_REQUEST',
-            msg,
-            { retryable: isRateLimit },
-          )
+          throw mapAnthropicBodyError(json.error)
         }
         for (const block of json.content ?? []) {
           if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking) {
@@ -244,13 +241,25 @@ export class AnthropicMessagesProvider implements ProviderPort {
         signal: controller.signal,
         firstChunkTimeoutMs: firstTokenTimeoutMs,
         isMeaningfulEvent: (evt) => {
+          if (evt.event === 'error') return true
           if (!evt.data || evt.data === '[DONE]') return false
           try {
-            const parsed = JSON.parse(evt.data) as AnthropicDeltaEvent
+            const parsed = JSON.parse(evt.data) as AnthropicDeltaEvent & {
+              content_block?: { type?: string }
+            }
             if (parsed.type === 'error' || parsed.error || parsed.type === 'message_stop')
               return true
+            // 原生联网搜索会先下发 server_tool_use / web_search_tool_result 与 input_json_delta，应解除首 token 超时避免 15s 误杀
+            if (
+              parsed.type === 'content_block_start' &&
+              (parsed.content_block?.type === 'server_tool_use' ||
+                parsed.content_block?.type === 'web_search_tool_result')
+            ) {
+              return true
+            }
             if (parsed.type === 'content_block_delta' && parsed.delta) {
               return Boolean(
+                parsed.delta.type === 'input_json_delta' ||
                 (parsed.delta.type === 'text_delta' &&
                   typeof parsed.delta.text === 'string' &&
                   parsed.delta.text.length > 0) ||
@@ -271,22 +280,14 @@ export class AnthropicMessagesProvider implements ProviderPort {
         try {
           evt = JSON.parse(sse.data) as AnthropicDeltaEvent
         } catch {
+          if (sse.event === 'error') {
+            throw mapAnthropicBodyError({ message: sse.data })
+          }
           continue
         }
 
-        if (evt.type === 'error' || evt.error) {
-          const msg = sanitizeLogMessage(
-            evt.error?.message?.trim() || 'Anthropic 流式响应返回错误',
-          ).slice(0, 180)
-          const isRateLimit =
-            evt.error?.type === 'rate_limit_error' || evt.error?.type === 'overloaded_error'
-          throw new GlossaeError(
-            isRateLimit ? 'E_PROVIDER_RATE_LIMIT' : 'E_PROVIDER_BAD_REQUEST',
-            msg,
-            {
-              retryable: isRateLimit,
-            },
-          )
+        if (sse.event === 'error' || evt.type === 'error' || evt.error) {
+          throw mapAnthropicBodyError(evt.error ?? { message: sse.data })
         }
 
         if (evt.type === 'message_start' && evt.message?.usage) {
@@ -405,7 +406,12 @@ export class AnthropicMessagesProvider implements ProviderPort {
 
   async listModels(profile: ModelProfile, apiKeyOverride?: string): Promise<string[]> {
     const apiKey = apiKeyOverride?.trim() || this.requireApiKey(profile)
-    assertSafeServiceBaseUrl(profile.baseUrl, 'E_MODEL_PROFILE_INVALID')
+    const isCustomFetch = Boolean(
+      this.httpOptions?.fetchImpl && this.httpOptions.fetchImpl !== globalThis.fetch,
+    )
+    await assertSafeServiceBaseUrlAsync(profile.baseUrl, 'E_MODEL_PROFILE_INVALID', {
+      skipDnsLookup: isCustomFetch,
+    })
     const url = `${normalizeAnthropicBaseUrl(profile.baseUrl)}/v1/models`
     const { response, clearTotalTimeout, isTimedOut } = await fetchWithRetryAndTimeout({
       url,
@@ -483,4 +489,24 @@ export class AnthropicMessagesProvider implements ProviderPort {
     }
     return key
   }
+}
+
+function mapAnthropicBodyError(rawErr: { type?: string; message?: string }): GlossaeError {
+  const msg = sanitizeLogMessage(rawErr.message?.trim() || 'Anthropic 响应返回错误').slice(0, 180)
+  const lowerType = (rawErr.type ?? '').toLowerCase()
+  const lowerMsg = msg.toLowerCase()
+  if (lowerType === 'rate_limit_error' || lowerType === 'overloaded_error') {
+    return new GlossaeError('E_PROVIDER_RATE_LIMIT', msg, { retryable: true })
+  }
+  if (lowerType === 'authentication_error' || lowerType === 'permission_error') {
+    return new GlossaeError('E_PROVIDER_AUTH', msg, { retryable: false })
+  }
+  if (
+    lowerMsg.includes('prompt is too long') ||
+    lowerMsg.includes('context_length_exceeded') ||
+    lowerMsg.includes('too many tokens')
+  ) {
+    return new GlossaeError('E_CONTEXT_TOO_LARGE', msg, { retryable: false })
+  }
+  return new GlossaeError('E_PROVIDER_BAD_REQUEST', msg, { retryable: false })
 }

@@ -136,6 +136,7 @@ export class ElectronCaptureAdapter implements CapturePort {
       )
     }
     const canvas = Buffer.alloc(totalBytes)
+    let pastedPlacements = 0
 
     for (const placement of layout.placements) {
       const display = displayMap.get(placement.displayId)
@@ -168,6 +169,17 @@ export class ElectronCaptureAdapter implements CapturePort {
         const dstOffset = ((placement.destY + row) * canvasWidth + placement.destX) * 4
         srcBitmap.copy(canvas, dstOffset, srcOffset, srcOffset + rowBytes)
       }
+      pastedPlacements += 1
+    }
+
+    if (pastedPlacements === 0) {
+      throw new GlossaeError(
+        'E_CAPTURE_FAILED',
+        '未能从所选显示器获取有效画面，请检查屏幕录制权限',
+        {
+          retryable: true,
+        },
+      )
     }
 
     const composed = nativeImage.createFromBitmap(canvas, {

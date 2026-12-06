@@ -112,98 +112,153 @@ export class GutenOcrAdapter implements OcrPort {
     return this.ocrPromise
   }
 
-  private enqueueSerial<T>(task: () => Promise<T>): Promise<T> {
+  /**
+   * 串行调度器：task 返回 { resultPromise, donePromise }，
+   * 调用方等待 resultPromise（支持超时提前返回），而串行队列锁在底层 donePromise 真正 settle 后才释放，
+   * 杜绝超时的不可取消 ONNX/WASM 推理与后续任务并发访问同一实例。
+   */
+  private enqueueSerialWithSettle<T>(
+    task: () => { resultPromise: Promise<T>; donePromise: Promise<unknown> },
+  ): Promise<T> {
     const prev = this.serialQueue
     let release!: () => void
     this.serialQueue = new Promise<void>((resolve) => {
       release = resolve
     })
-    return prev.then(async () => {
+    return prev.then(() => {
+      let handles: { resultPromise: Promise<T>; donePromise: Promise<unknown> }
       try {
-        return await task()
-      } finally {
+        handles = task()
+      } catch (err) {
         release()
+        return Promise.reject(err)
       }
+      void handles.donePromise.then(
+        () => release(),
+        () => release(),
+      )
+      return handles.resultPromise
     })
   }
 
   async recognize(imageDataUrl: string, _languages: readonly string[]): Promise<string> {
     void _languages
-    const rawImg = nativeImage.createFromDataURL(imageDataUrl)
-    if (rawImg.isEmpty()) {
-      throw new GlossaeError('E_OCR_FAILED', '截图图像为空，无法执行文字识别', { retryable: true })
-    }
-
-    const rawSize = rawImg.getSize()
-    if (rawSize.width <= 0 || rawSize.height <= 0) {
-      throw new GlossaeError('E_OCR_FAILED', '截图尺寸无效，无法执行文字识别', { retryable: true })
-    }
-
-    // 对 4K/5K 超高分整屏图按最长边安全下采样至 1920px，防止 Det 模型与 BGRA/RGBA 缓冲触发原生内存尖峰
-    const longestEdge = Math.max(rawSize.width, rawSize.height)
-    const img =
-      longestEdge > MAX_OCR_LONG_EDGE_PX
-        ? rawImg.resize({
-            width: Math.max(1, Math.round((rawSize.width * MAX_OCR_LONG_EDGE_PX) / longestEdge)),
-            height: Math.max(1, Math.round((rawSize.height * MAX_OCR_LONG_EDGE_PX) / longestEdge)),
-            quality: 'good',
-          })
-        : rawImg
-    const size = img.getSize()
-
-    // Electron nativeImage.toBitmap() 在小端平台返回 BGRA，转换为 RGBA 供 Guten OCR 消费
-    const bgra = img.toBitmap()
-    const rgba = Buffer.allocUnsafe(bgra.length)
-    for (let i = 0; i + 3 < bgra.length; i += 4) {
-      rgba[i] = bgra[i + 2]!
-      rgba[i + 1] = bgra[i + 1]!
-      rgba[i + 2] = bgra[i]!
-      rgba[i + 3] = bgra[i + 3]!
-    }
-
-    return this.enqueueSerial(async () => {
-      let timer: ReturnType<typeof setTimeout> | null = null
-      try {
-        const ocr = await this.getOcrInstance()
-        const rawResult = await Promise.race([
-          ocr.detect({
-            data: rgba,
-            width: size.width,
-            height: size.height,
-          }),
-          new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(() => reject(new Error('本地 OCR 推理超时')), OCR_DETECT_TIMEOUT_MS)
-          }),
-        ])
-
-        const lines = Array.isArray(rawResult) ? rawResult : (rawResult?.texts ?? [])
-        const sorted = [...lines].sort((a, b) => {
-          const ay = a.box?.[0]?.[1] ?? 0
-          const by = b.box?.[0]?.[1] ?? 0
-          if (Math.abs(ay - by) > 10) return ay - by
-          const ax = a.box?.[0]?.[0] ?? 0
-          const bx = b.box?.[0]?.[0] ?? 0
-          return ax - bx
-        })
-
-        const text = sorted
-          .map((item) => (item.text ?? '').trim())
-          .filter((line) => line.length > 0)
-          .join('\n')
-          .trim()
-
-        return text
-      } catch (err) {
-        this.logger?.warn('ocr', {
-          code: 'E_OCR_FAILED',
-          message: err instanceof Error ? err.message : '本地 OCR 识别异常',
-        })
-        throw new GlossaeError('E_OCR_FAILED', '本地文字识别失败，请重试或重新框选', {
+    return this.enqueueSerialWithSettle(() => {
+      // 延迟至实际获得串行锁后再解码与转换 RGBA，防止排队任务堆积巨型像素缓冲
+      const rawImg = nativeImage.createFromDataURL(imageDataUrl)
+      if (rawImg.isEmpty()) {
+        const err = new GlossaeError('E_OCR_FAILED', '截图图像为空，无法执行文字识别', {
           retryable: true,
         })
-      } finally {
-        if (timer) clearTimeout(timer)
+        return { resultPromise: Promise.reject(err), donePromise: Promise.resolve() }
       }
+
+      const rawSize = rawImg.getSize()
+      if (rawSize.width <= 0 || rawSize.height <= 0) {
+        const err = new GlossaeError('E_OCR_FAILED', '截图尺寸无效，无法执行文字识别', {
+          retryable: true,
+        })
+        return { resultPromise: Promise.reject(err), donePromise: Promise.resolve() }
+      }
+
+      // 对 4K/5K 超高分整屏图按最长边安全下采样至 1920px，防止 Det 模型与 BGRA/RGBA 缓冲触发原生内存尖峰
+      const longestEdge = Math.max(rawSize.width, rawSize.height)
+      const img =
+        longestEdge > MAX_OCR_LONG_EDGE_PX
+          ? rawImg.resize({
+              width: Math.max(1, Math.round((rawSize.width * MAX_OCR_LONG_EDGE_PX) / longestEdge)),
+              height: Math.max(
+                1,
+                Math.round((rawSize.height * MAX_OCR_LONG_EDGE_PX) / longestEdge),
+              ),
+              quality: 'good',
+            })
+          : rawImg
+      const size = img.getSize()
+      if (img.isEmpty() || size.width <= 0 || size.height <= 0) {
+        const err = new GlossaeError('E_OCR_FAILED', '截图下采样后图像无效，无法执行文字识别', {
+          retryable: true,
+        })
+        return { resultPromise: Promise.reject(err), donePromise: Promise.resolve() }
+      }
+
+      // Electron nativeImage.toBitmap() 在小端平台返回 BGRA，转换为 RGBA 供 Guten OCR 消费
+      const bgra = img.toBitmap()
+      const rgba = Buffer.allocUnsafe(bgra.length)
+      for (let i = 0; i + 3 < bgra.length; i += 4) {
+        rgba[i] = bgra[i + 2]!
+        rgba[i + 1] = bgra[i + 1]!
+        rgba[i + 2] = bgra[i]!
+        rgba[i + 3] = bgra[i + 3]!
+      }
+
+      let timer: ReturnType<typeof setTimeout> | null = null
+      let timedOut = false
+      const detectPromise = (async () => {
+        const ocr = await this.getOcrInstance()
+        return ocr.detect({
+          data: rgba,
+          width: size.width,
+          height: size.height,
+        })
+      })()
+
+      // 为底层推理挂接静默捕获与状态自愈，防止超时后底层 reject 引发 UnhandledPromiseRejection 或永久缓存坏实例
+      const settledDetectPromise = detectPromise.then(
+        (res) => {
+          if (timedOut) {
+            this.ocrPromise = null
+          }
+          return res
+        },
+        (err) => {
+          this.ocrPromise = null
+          throw err
+        },
+      )
+      void settledDetectPromise.catch(() => undefined)
+
+      const resultPromise = (async () => {
+        try {
+          const rawResult = await Promise.race([
+            settledDetectPromise,
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => {
+                timedOut = true
+                reject(new Error('本地 OCR 推理超时'))
+              }, OCR_DETECT_TIMEOUT_MS)
+            }),
+          ])
+
+          const lines = Array.isArray(rawResult) ? rawResult : (rawResult?.texts ?? [])
+          const sorted = [...lines].sort((a, b) => {
+            const ay = a.box?.[0]?.[1] ?? 0
+            const by = b.box?.[0]?.[1] ?? 0
+            if (Math.abs(ay - by) > 10) return ay - by
+            const ax = a.box?.[0]?.[0] ?? 0
+            const bx = b.box?.[0]?.[0] ?? 0
+            return ax - bx
+          })
+
+          return sorted
+            .map((item) => (item.text ?? '').trim())
+            .filter((line) => line.length > 0)
+            .join('\n')
+            .trim()
+        } catch (err) {
+          this.logger?.warn('ocr', {
+            code: 'E_OCR_FAILED',
+            message: err instanceof Error ? err.message : '本地 OCR 识别异常',
+          })
+          throw new GlossaeError('E_OCR_FAILED', '本地文字识别失败，请重试或重新框选', {
+            retryable: true,
+          })
+        } finally {
+          if (timer) clearTimeout(timer)
+        }
+      })()
+
+      return { resultPromise, donePromise: settledDetectPromise }
     })
   }
 }

@@ -19,7 +19,7 @@ import {
   type ProviderHttpOptions,
 } from './http'
 import { FirstTokenTimeoutError, parseSseStream } from './sse'
-import { assertSafeServiceBaseUrl } from '../platform/page-fetch'
+import { assertSafeServiceBaseUrlAsync } from '../platform/page-fetch'
 import { sanitizeLogMessage } from '../services/logger'
 
 /**
@@ -161,7 +161,12 @@ export class OpenAiCompatibleProvider implements ProviderPort {
 
   async *stream(request: ProviderRequest, signal: AbortSignal): AsyncIterable<ProviderDelta> {
     const apiKey = this.requireApiKey(request.profile)
-    assertSafeServiceBaseUrl(request.profile.baseUrl, 'E_MODEL_PROFILE_INVALID')
+    const isCustomFetch = Boolean(
+      this.httpOptions?.fetchImpl && this.httpOptions.fetchImpl !== globalThis.fetch,
+    )
+    await assertSafeServiceBaseUrlAsync(request.profile.baseUrl, 'E_MODEL_PROFILE_INVALID', {
+      skipDnsLookup: isCustomFetch,
+    })
     const url = `${stripTrailingSlashes(request.profile.baseUrl)}/chat/completions`
     const firstTokenTimeoutMs =
       this.httpOptions?.firstTokenTimeoutMs ?? DEFAULT_HTTP_OPTIONS.firstTokenTimeoutMs
@@ -332,7 +337,7 @@ export class OpenAiCompatibleProvider implements ProviderPort {
           signal: controller.signal,
           firstChunkTimeoutMs: firstTokenTimeoutMs,
           isMeaningfulEvent: (evt) => {
-            if (evt.data === '[DONE]') return true
+            if (evt.event === 'error' || evt.data === '[DONE]') return true
             try {
               const parsed = JSON.parse(evt.data) as OpenAiChatChunk
               if (parsed.error) return true
@@ -355,14 +360,28 @@ export class OpenAiCompatibleProvider implements ProviderPort {
             yield { type: 'done' }
             return
           }
-          let chunk: OpenAiChatChunk
+          let chunk: OpenAiChatChunk & { message?: string; type?: string; code?: string | number }
           try {
-            chunk = JSON.parse(sse.data) as OpenAiChatChunk
+            chunk = JSON.parse(sse.data) as OpenAiChatChunk & {
+              message?: string
+              type?: string
+              code?: string | number
+            }
           } catch {
+            if (sse.event === 'error') {
+              throw mapOpenAiBodyError(sse.data)
+            }
             continue
           }
           if (chunk.error) {
             throw mapOpenAiBodyError(chunk.error)
+          }
+          if (sse.event === 'error') {
+            throw mapOpenAiBodyError({
+              message: chunk.message ?? sse.data,
+              type: chunk.type,
+              code: chunk.code,
+            })
           }
           const usageDelta = extractOpenAiUsageDelta(chunk.usage)
           if (usageDelta) {
@@ -425,7 +444,12 @@ export class OpenAiCompatibleProvider implements ProviderPort {
 
   async listModels(profile: ModelProfile, apiKeyOverride?: string): Promise<string[]> {
     const apiKey = apiKeyOverride?.trim() || this.requireApiKey(profile)
-    assertSafeServiceBaseUrl(profile.baseUrl, 'E_MODEL_PROFILE_INVALID')
+    const isCustomFetch = Boolean(
+      this.httpOptions?.fetchImpl && this.httpOptions.fetchImpl !== globalThis.fetch,
+    )
+    await assertSafeServiceBaseUrlAsync(profile.baseUrl, 'E_MODEL_PROFILE_INVALID', {
+      skipDnsLookup: isCustomFetch,
+    })
     const url = `${stripTrailingSlashes(profile.baseUrl)}/models`
     const { response, clearTotalTimeout, isTimedOut } = await fetchWithRetryAndTimeout({
       url,

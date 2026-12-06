@@ -230,8 +230,15 @@ export class ElectronSelectionAdapter implements SelectionPort {
     snapshot: SelectionSnapshot
     handle?: unknown
   } | null> {
-    // 先读取前台窗口并检查隐私黑名单，杜绝在密码管理器中执行剪贴板模拟复制
+    // 先读取前台窗口并检查隐私黑名单，杜绝在密码管理器中执行剪贴板模拟复制；
+    // 当已配置排除列表且前台窗口识别失败（如 AppleEvents 未授权或 Windows 提权进程）时保守采取 Fail-Closed
     const activeWin = await this.windowPort.getActiveWindow()
+    if (!activeWin && this.excludedApps.length > 0) {
+      this.logger?.warn('selection', {
+        message: '已配置隐私排除列表但无法识别当前前台窗口，保守跳过快捷键模拟复制',
+      })
+      return null
+    }
     if (this.isExcludedWindow?.(activeWin)) {
       this.logger?.info('selection', {
         message: '快捷键取词命中隐私排除应用或受保护窗口，已跳过读取与模拟复制',
@@ -384,7 +391,19 @@ export class ElectronSelectionAdapter implements SelectionPort {
         : undefined
     const isOwnProcess = activePid === process.pid
 
-    const sourceExecutable = activeWin?.executableName || data.programName || undefined
+    // 优先保留 selection-hook 同步采集的原始程序名，防止异步查询 getActiveWindow 期间切窗覆盖排除判定
+    const nativeProgramName = data.programName?.trim() || undefined
+    if (
+      nativeProgramName &&
+      this.isExcludedWindow?.({
+        appName: nativeProgramName,
+        appId: nativeProgramName,
+        executableName: nativeProgramName,
+      })
+    ) {
+      return
+    }
+    const sourceExecutable = nativeProgramName || activeWin?.executableName || undefined
     const snapshot: SelectionSnapshot = {
       id: randomUUID(),
       text: data.text,

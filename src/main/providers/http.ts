@@ -135,6 +135,12 @@ export function mapHttpStatusToGlossaeError(status: number, bodyText: string): G
       details: { status },
     })
   }
+  if (status === 408) {
+    return new GlossaeError('E_PROVIDER_TIMEOUT', '模型服务请求超时，请稍后重试', {
+      retryable: true,
+      details: { status },
+    })
+  }
   if (status >= 400 && status < 500) {
     const message = detail
       ? `模型服务拒绝请求（HTTP ${status}）：${detail}`
@@ -229,9 +235,16 @@ export async function fetchWithRetryAndTimeout(params: {
   const totalTimeoutMs = params.options?.totalTimeoutMs ?? DEFAULT_HTTP_OPTIONS.totalTimeoutMs
   const maxRetries = params.options?.maxNetworkRetries ?? DEFAULT_HTTP_OPTIONS.maxNetworkRetries
   const baseBackoffMs = params.options?.baseBackoffMs ?? DEFAULT_HTTP_OPTIONS.baseBackoffMs
+  const overallDeadline = Date.now() + totalTimeoutMs
 
   let attempt = 0
   while (true) {
+    const remainingBudgetMs = overallDeadline - Date.now()
+    if (remainingBudgetMs <= 0) {
+      throw new GlossaeError('E_PROVIDER_TIMEOUT', '模型请求超时', {
+        details: { reason: 'totalTimeout', totalTimeoutMs },
+      })
+    }
     const controller = new AbortController()
     let timedOut = false
 
@@ -247,7 +260,7 @@ export async function fetchWithRetryAndTimeout(params: {
     const timeoutHandle = setTimeout(() => {
       timedOut = true
       controller.abort()
-    }, totalTimeoutMs)
+    }, remainingBudgetMs)
 
     const clearTotalTimeout = () => {
       clearTimeout(timeoutHandle)
@@ -264,7 +277,13 @@ export async function fetchWithRetryAndTimeout(params: {
 
       if (response.status === 429 && attempt < maxRetries) {
         const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))
-        const waitMs = retryAfter ?? baseBackoffMs * Math.pow(2, attempt)
+        const desiredWaitMs = retryAfter ?? baseBackoffMs * Math.pow(2, attempt)
+        const remainingForRetry = overallDeadline - Date.now()
+        // 剩余预算不足以完成退避等待与下一轮请求时直接返回 429，避免突破总超时预算并在睡满后报超时
+        if (remainingForRetry <= 0 || desiredWaitMs >= remainingForRetry) {
+          return { response, clearTotalTimeout, controller, isTimedOut: () => timedOut }
+        }
+        const waitMs = Math.min(desiredWaitMs, remainingForRetry)
         await response.body?.cancel().catch(() => undefined)
         clearTotalTimeout()
         await sleepWithAbort(waitMs, params.signal)
@@ -283,20 +302,54 @@ export async function fetchWithRetryAndTimeout(params: {
       if (params.signal?.aborted) {
         throw new DOMException('Aborted', 'AbortError')
       }
+      // 命中 redirect: 'error' 属于策略阻断重定向（Node/Undici 将原因放在 fetchErr.cause 中），
+      // 立即失败避免向目标重复发送带认证头请求
+      if (isRedirectFetchError(fetchErr)) {
+        throw new GlossaeError(
+          'E_PROVIDER_BAD_REQUEST',
+          '模型服务地址返回重定向，出于密钥安全限制已中止请求',
+          { retryable: false },
+        )
+      }
       if (attempt < maxRetries) {
-        await sleepWithAbort(baseBackoffMs * Math.pow(2, attempt), params.signal)
+        const waitMs = Math.min(
+          baseBackoffMs * Math.pow(2, attempt),
+          Math.max(0, overallDeadline - Date.now()),
+        )
+        if (waitMs > 0) {
+          await sleepWithAbort(waitMs, params.signal)
+        }
         attempt += 1
         continue
       }
-      const errCause =
-        fetchErr instanceof Error
-          ? `${fetchErr.name}: ${fetchErr.message}`.slice(0, 120)
-          : 'unknown'
+      const errCause = sanitizeLogMessage(
+        fetchErr instanceof Error ? `${fetchErr.name}: ${fetchErr.message}` : 'unknown',
+      ).slice(0, 120)
       throw new GlossaeError('E_PROVIDER_TIMEOUT', '连接模型服务失败，请检查网络或服务地址', {
         details: { reason: 'networkError', cause: errCause },
       })
     }
   }
+}
+
+function isRedirectFetchError(err: unknown): boolean {
+  let cursor: unknown = err
+  for (let depth = 0; depth < 4 && cursor !== null && cursor !== undefined; depth += 1) {
+    if (cursor instanceof Error) {
+      if (/redirect/i.test(cursor.message)) return true
+      const withMeta = cursor as Error & { code?: unknown; cause?: unknown }
+      if (typeof withMeta.code === 'string' && /redirect/i.test(withMeta.code)) return true
+      cursor = withMeta.cause
+    } else if (typeof cursor === 'object') {
+      const rec = cursor as { message?: unknown; code?: unknown; cause?: unknown }
+      if (typeof rec.message === 'string' && /redirect/i.test(rec.message)) return true
+      if (typeof rec.code === 'string' && /redirect/i.test(rec.code)) return true
+      cursor = rec.cause
+    } else {
+      return /redirect/i.test(String(cursor))
+    }
+  }
+  return false
 }
 
 async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {

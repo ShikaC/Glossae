@@ -90,7 +90,10 @@ interface ActiveCaptureRecord {
   contextDraft: ContextSnapshot
   captureLocked: boolean
   inFlightCapture: boolean
+  inFlightOcrKey: string | null
+  inFlightOcrPromise?: Promise<string> | null
   enteredResultPanel: boolean
+  released?: boolean
 }
 
 export class CaptureService {
@@ -113,6 +116,8 @@ export class CaptureService {
     string,
     { pngDataUrl: string; ocrText: string | null }
   >()
+  /** 记录已被显式取消或释放的会话 ID，防止视觉通道 1500ms 辅助 OCR 竞态结束后复活已释放会话 */
+  private readonly releasedSessionIds = new Set<string>()
   private startSeq = 0
 
   constructor(options: CaptureServiceOptions) {
@@ -224,6 +229,7 @@ export class CaptureService {
       contextDraft,
       captureLocked: false,
       inFlightCapture: false,
+      inFlightOcrKey: null,
       enteredResultPanel: false,
     }
 
@@ -310,6 +316,10 @@ export class CaptureService {
       rec.inFlightCapture = false
 
       await this.windowBridge.setOverlaysVisible(true)
+      // 恢复覆盖层可见后再次确认会话与版本仍有效，避免间隙取消后误推完成事件
+      if (this.active !== rec || rec.session.imageRevision !== nextImageRev) {
+        return
+      }
       if (rec.ownerSenderId !== null) {
         this.windowBridge.sendCompletedToOwner(rec.ownerSenderId, {
           selection,
@@ -344,6 +354,7 @@ export class CaptureService {
     const ownerId = rec.ownerSenderId ?? senderId
     const expectedImageRev = rec.session.imageRevision
     const expectedOcrRev = rec.session.ocrRevision
+    const ocrKey = `${expectedImageRev}:${expectedOcrRev}`
 
     // 同一版本已有非空 OCR 副本时直接复用，不重复跑模型
     if (rec.ocrText !== null && rec.ocrText.trim().length > 0) {
@@ -357,10 +368,17 @@ export class CaptureService {
       }
       return
     }
+    // 拦截同版本连续点击触发的重复 OCR 排队
+    if (rec.inFlightOcrKey === ocrKey) {
+      return
+    }
+    rec.inFlightOcrKey = ocrKey
 
     const languages = this.settingsService.getSettingsView().context.ocrLanguages
+    const ocrPromise = this.ocrPort.recognize(rec.latestPngDataUrl, languages)
+    rec.inFlightOcrPromise = ocrPromise
     try {
-      const recognized = (await this.ocrPort.recognize(rec.latestPngDataUrl, languages)).trim()
+      const recognized = (await ocrPromise).trim()
 
       // 版本并发保护：OCR 返回时若图片或 OCR 版本已变，静默丢弃迟到结果（AC-62）
       if (
@@ -420,6 +438,11 @@ export class CaptureService {
           error: appError,
         })
       }
+    } finally {
+      if (rec.inFlightOcrKey === ocrKey) {
+        rec.inFlightOcrKey = null
+        rec.inFlightOcrPromise = null
+      }
     }
   }
 
@@ -478,27 +501,38 @@ export class CaptureService {
       rec.enteredResultPanel = true
       this.windowBridge.closeOverlays()
 
-      this.onExplainLaunch({
-        captureSessionId: rec.session.sessionId,
-        context: frozenContext,
-        imageDataUrl: this.prepareVisionImage(rec.latestPngDataUrl),
-        originalImageDataUrl: rec.latestPngDataUrl,
-        ocrText: confirmed,
-        includeImage: false,
-        ...(normalizedInstruction ? { instruction: normalizedInstruction } : {}),
-        ...(params.enableWebSearch !== undefined
-          ? { enableWebSearch: params.enableWebSearch }
-          : {}),
-        sourceWindowHandle: rec.sourceWindowHandle,
-      })
+      try {
+        this.onExplainLaunch({
+          captureSessionId: rec.session.sessionId,
+          context: frozenContext,
+          imageDataUrl: this.prepareVisionImage(rec.latestPngDataUrl),
+          originalImageDataUrl: rec.latestPngDataUrl,
+          ocrText: confirmed,
+          includeImage: false,
+          ...(normalizedInstruction ? { instruction: normalizedInstruction } : {}),
+          ...(params.enableWebSearch !== undefined
+            ? { enableWebSearch: params.enableWebSearch }
+            : {}),
+          sourceWindowHandle: rec.sourceWindowHandle,
+        })
+      } catch (err) {
+        if (this.active === rec) {
+          this.active = null
+        }
+        throw err
+      }
       return
     }
 
-    // 2. 视觉通道（vision: true）：先关闭覆盖层，本地 OCR 仅作可选证据源且不阻塞请求（AC-41）
+    // 2. 视觉通道（vision: true）：先关闭覆盖层并限制可选辅助 OCR 最长等待 1500ms，
+    // 防止 OCR 慢推理阻塞结果面板弹出长达 25s，且在等待期间不被后续新截图静默吞掉已提交请求（AC-41）
     rec.enteredResultPanel = true
     this.windowBridge.closeOverlays()
+    const capturedPng = rec.latestPngDataUrl
 
+    const currentOcrKey = `${rec.session.imageRevision}:${rec.session.ocrRevision}`
     let resolvedOcr: string | null = null
+    let backgroundOcrTask: Promise<string> | null = null
     if (params.ocrText !== undefined && params.ocrText.trim().length > 0) {
       resolvedOcr = params.ocrText.trim()
       rec.ocrText = resolvedOcr
@@ -506,23 +540,38 @@ export class CaptureService {
     } else if (rec.ocrText && rec.ocrText.trim().length > 0) {
       resolvedOcr = rec.ocrText.trim()
     } else {
+      let ocrTimer: ReturnType<typeof setTimeout> | null = null
       try {
-        const autoOcr = (
-          await this.ocrPort.recognize(rec.latestPngDataUrl, settings.context.ocrLanguages)
-        ).trim()
-        if (this.active !== rec) return
+        // 若用户刚触发的手动 OCR 仍在途且针对同一图像版本，直接复用避免向串行队列重复入队
+        const ocrTask =
+          rec.inFlightOcrKey === currentOcrKey && rec.inFlightOcrPromise
+            ? rec.inFlightOcrPromise
+            : this.ocrPort.recognize(capturedPng, settings.context.ocrLanguages)
+        backgroundOcrTask = ocrTask
+        void ocrTask.catch(() => undefined)
+        const autoOcr = await Promise.race([
+          ocrTask.then((t) => t.trim()),
+          new Promise<null>((resolve) => {
+            ocrTimer = setTimeout(() => resolve(null), 1500)
+          }),
+        ])
         if (autoOcr) {
           resolvedOcr = autoOcr
           rec.ocrText = autoOcr
         }
       } catch {
         // AC-41：视觉通道辅助 OCR 失败不阻断图片请求
-        if (this.active !== rec) return
         resolvedOcr = null
+      } finally {
+        if (ocrTimer) clearTimeout(ocrTimer)
       }
     }
 
-    if (this.active !== rec) return
+    // 若在 1500ms 辅助 OCR 竞态窗口内当前会话已被显式取消或释放，立即中止，防止复活已释放快照与启动多余请求
+    if (rec.released || this.releasedSessionIds.has(rec.session.sessionId)) {
+      this.releasedSessionIds.delete(rec.session.sessionId)
+      return
+    }
 
     const frozenContext: ContextSnapshot = {
       ...rec.contextDraft,
@@ -535,16 +584,31 @@ export class CaptureService {
 
     // 保存进入结果面板后的独立降级快照，避免用户在解释期间开启新截图覆盖 single active 导致旧会话视觉降级失败
     this.panelFallbackSnapshots.set(rec.session.sessionId, {
-      pngDataUrl: rec.latestPngDataUrl,
+      pngDataUrl: capturedPng,
       ocrText: resolvedOcr,
     })
+
+    // 若辅助 OCR 超过 1500ms 仍在后台运行，完成后静默回填至降级快照，避免视觉 400 降级重复执行 OCR
+    if (!resolvedOcr && backgroundOcrTask) {
+      const targetSessionId = rec.session.sessionId
+      void backgroundOcrTask
+        .then((lateText) => {
+          const trimmed = lateText.trim()
+          if (!trimmed) return
+          const snap = this.panelFallbackSnapshots.get(targetSessionId)
+          if (snap && !snap.ocrText) {
+            snap.ocrText = trimmed
+          }
+        })
+        .catch(() => undefined)
+    }
 
     try {
       this.onExplainLaunch({
         captureSessionId: rec.session.sessionId,
         context: frozenContext,
-        imageDataUrl: this.prepareVisionImage(rec.latestPngDataUrl),
-        originalImageDataUrl: rec.latestPngDataUrl,
+        imageDataUrl: this.prepareVisionImage(capturedPng),
+        originalImageDataUrl: capturedPng,
         ocrText: resolvedOcr,
         includeImage: true,
         ...(normalizedInstruction ? { instruction: normalizedInstruction } : {}),
@@ -606,7 +670,9 @@ export class CaptureService {
   }
 
   cancelCapture(sessionId: string): void {
+    this.markSessionReleased(sessionId)
     if (this.active && this.active.session.sessionId === sessionId) {
+      this.active.released = true
       this.windowBridge.closeOverlays()
       this.active = null
       this.logger?.info('capture', { message: 'capture session cancelled' })
@@ -621,8 +687,10 @@ export class CaptureService {
    */
   releaseSession(sessionId: string | null | undefined): void {
     if (!sessionId) return
+    this.markSessionReleased(sessionId)
     const hadFallback = this.panelFallbackSnapshots.delete(sessionId)
     if (this.active && this.active.session.sessionId === sessionId) {
+      this.active.released = true
       this.windowBridge.closeOverlays()
       this.active = null
       this.logger?.info('capture', { message: 'capture session released after result close' })
@@ -632,6 +700,14 @@ export class CaptureService {
       this.logger?.info('capture', {
         message: 'capture fallback snapshot released after result close',
       })
+    }
+  }
+
+  private markSessionReleased(sessionId: string): void {
+    this.releasedSessionIds.add(sessionId)
+    if (this.releasedSessionIds.size > 64) {
+      const oldest = this.releasedSessionIds.values().next().value
+      if (oldest) this.releasedSessionIds.delete(oldest)
     }
   }
 

@@ -153,12 +153,15 @@ export function classifyMacSystemUtility(
 export function isUncPath(targetPath: string | undefined): boolean {
   if (!targetPath) return false
   const trimmed = targetPath.trim()
-  const lower = trimmed.toLowerCase()
+  const normalized = trimmed.replace(/\//g, '\\').toLowerCase()
   return (
-    trimmed.startsWith('\\\\') ||
-    trimmed.startsWith('//') ||
-    lower.startsWith('\\??\\unc\\') ||
-    lower.startsWith('file://')
+    normalized.startsWith('\\\\') ||
+    normalized.startsWith('\\??\\unc\\') ||
+    normalized.startsWith('file:') ||
+    normalized.startsWith('http:') ||
+    normalized.startsWith('https:') ||
+    normalized.startsWith('ftp:') ||
+    normalized.startsWith('webdav:')
   )
 }
 
