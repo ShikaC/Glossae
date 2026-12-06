@@ -29,6 +29,7 @@ import {
   isValidObsidianRelativeFolder,
 } from '@core/settings/index'
 import type { StructuredLogger } from './logger'
+import { assertSafeServiceBaseUrl } from '../platform/page-fetch'
 import { atomicWriteFileSync } from '../storage/jsonl-store'
 
 /**
@@ -49,6 +50,7 @@ export interface SettingsServiceOptions {
     selectionTriggerMode: PersistedSettings['selectionTriggerMode']
     shortcuts: PersistedSettings['shortcuts']
   }) => void
+  onExcludedAppsChanged?: (excludedApps: readonly string[]) => void
 }
 
 export class SettingsService {
@@ -64,6 +66,7 @@ export class SettingsService {
     selectionTriggerMode: PersistedSettings['selectionTriggerMode']
     shortcuts: PersistedSettings['shortcuts']
   }) => void
+  private readonly onExcludedAppsChanged?: (excludedApps: readonly string[]) => void
   private state: PersistedSettings
 
   constructor(options: SettingsServiceOptions) {
@@ -75,6 +78,7 @@ export class SettingsService {
     this.onLaunchAtLoginChanged = options.onLaunchAtLoginChanged
     this.onThemeChanged = options.onThemeChanged
     this.onShortcutsChanged = options.onShortcutsChanged
+    this.onExcludedAppsChanged = options.onExcludedAppsChanged
     this.knowledgeStatusProvider =
       options.knowledgeStatusProvider ?? (() => this.createDefaultKnowledgeStatus())
 
@@ -348,6 +352,9 @@ export class SettingsService {
       ...(patch.search?.webSearch ?? {}),
       apiKeyRef: existingWebSearch.apiKeyRef,
     }
+    if (nextWebSearch.searxngBaseUrl.trim()) {
+      assertSafeServiceBaseUrl(nextWebSearch.searxngBaseUrl, 'E_CONTRACT_INVALID')
+    }
     if (
       patch.search?.webSearch?.provider &&
       patch.search.webSearch.provider !== existingWebSearch.provider &&
@@ -466,6 +473,8 @@ export class SettingsService {
     const shortcutsChanged =
       this.state.selectionTriggerMode !== validated.data.selectionTriggerMode ||
       JSON.stringify(this.state.shortcuts) !== JSON.stringify(validated.data.shortcuts)
+    const excludedAppsChanged =
+      JSON.stringify(this.state.excludedApps) !== JSON.stringify(validated.data.excludedApps)
     // 先原子落盘，确认写盘成功后再提交内存状态，防止磁盘失败导致内存与磁盘状态分叉
     this.persistAtomic(validated.data)
     this.state = validated.data
@@ -483,6 +492,10 @@ export class SettingsService {
         selectionTriggerMode: this.state.selectionTriggerMode,
         shortcuts: { ...this.state.shortcuts },
       })
+    }
+
+    if (excludedAppsChanged) {
+      this.onExcludedAppsChanged?.([...this.state.excludedApps])
     }
 
     this.onRuntimeConfigChanged?.(this.getRuntimeConfigView())
@@ -508,6 +521,7 @@ export class SettingsService {
       if (profileErr) {
         throw new GlossaeError(profileErr.code, profileErr.message)
       }
+      assertSafeServiceBaseUrl(input.baseUrl, 'E_MODEL_PROFILE_INVALID')
 
       const prev = existingById.get(input.id)
       let apiKeyRef = prev ? prev.apiKeyRef : `secret_${randomUUID()}`
@@ -553,7 +567,8 @@ export class SettingsService {
           ? ((rawJson as Record<string, unknown>).configVersion as number)
           : null
       if (rawVersion !== null && rawVersion > CURRENT_CONFIG_VERSION) {
-        // 遇到更高版本配置文件时先单独备份原文件，避免直接降级覆盖未来版本字段
+        // 遇到更高版本配置文件时先安全备份原文件；若备份失败则仅在内存回退默认值，严禁覆写磁盘高版本配置
+        let backedUp = false
         try {
           const ts = new Date().toISOString().replace(/[:.]/g, '-')
           const backupPath = path.join(
@@ -561,15 +576,25 @@ export class SettingsService {
             `settings.future-v${rawVersion}-${ts}.json`,
           )
           fs.copyFileSync(this.settingsPath, backupPath)
+          try {
+            fs.chmodSync(backupPath, 0o600)
+          } catch {
+            // ignore chmod error on Windows
+          }
+          backedUp = true
         } catch {
-          // 忽略备份失败
+          backedUp = false
         }
         this.logger?.warn('settings', {
           code: 'E_STORE_CORRUPT',
-          message: `检测到更高版本的 settings.json (v${rawVersion} > v${CURRENT_CONFIG_VERSION})，已备份原文件并回退当前版本默认配置`,
+          message: backedUp
+            ? `检测到更高版本的 settings.json (v${rawVersion} > v${CURRENT_CONFIG_VERSION})，已备份原文件并回退当前版本默认配置`
+            : `检测到更高版本的 settings.json (v${rawVersion} > v${CURRENT_CONFIG_VERSION}) 且备份失败，已保持原文件不动并仅在内存加载默认配置`,
         })
         const defaults = createDefaultPersistedSettings()
-        this.persistAtomic(defaults)
+        if (backedUp) {
+          this.persistAtomic(defaults)
+        }
         return defaults
       }
       const migrated = migrateSettingsObject(rawJson)
@@ -589,23 +614,35 @@ export class SettingsService {
       // 解析失败时备份损坏文件并加载默认设置
     }
 
-    this.backupCorruptSettings()
+    const backedUp = this.backupCorruptSettings()
     const defaults = createDefaultPersistedSettings()
-    this.persistAtomic(defaults)
+    if (backedUp) {
+      this.persistAtomic(defaults)
+    }
     return defaults
   }
 
-  private backupCorruptSettings(): void {
+  private backupCorruptSettings(): boolean {
     try {
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
       const backupPath = path.join(this.userDataDir, `settings.corrupt-${timestamp}.json`)
       fs.copyFileSync(this.settingsPath, backupPath)
+      try {
+        fs.chmodSync(backupPath, 0o600)
+      } catch {
+        // ignore chmod error on Windows
+      }
       this.logger?.warn('settings', {
         code: 'E_STORE_CORRUPT',
         message: 'settings.json 校验失败，已备份并重置为默认值',
       })
+      return true
     } catch {
-      // 备份失败时仍继续回退默认值以保证应用可启动
+      this.logger?.warn('settings', {
+        code: 'E_STORE_CORRUPT',
+        message: 'settings.json 校验失败且备份受阻，已保留原文件仅在内存回退默认配置',
+      })
+      return false
     }
   }
 

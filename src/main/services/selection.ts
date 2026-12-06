@@ -343,23 +343,78 @@ export class SelectionContextService {
     this.onToolbarHide(id)
   }
 
+  /**
+   * 检查给定选区是否仍为当前活跃选区（供 L2 抓屏与 OCR 前复核，防止切入私密窗口后继续截屏）。
+   */
+  isSelectionActive(selectionId: string): boolean {
+    return this.current?.selection.id === selectionId
+  }
+
+  /**
+   * 供快捷键取词前预判前台窗口是否命中自身外壳或用户隐私黑名单。
+   */
+  isExcludedWindowInfo(
+    win: { appName: string; appId?: string; executableName?: string } | null,
+  ): boolean {
+    if (!win) return false
+    const probe: SelectionSnapshot = {
+      id: '__probe__',
+      text: '',
+      sourceApp: win.appName,
+      ...(win.appId ? { sourceAppId: win.appId } : {}),
+      ...(win.executableName ? { sourceExecutable: win.executableName } : {}),
+      surface: 'external',
+      capturedAt: '',
+    }
+    if (this.isOwnShellApp(probe)) return true
+    const settings = this.settingsService.getSettingsView()
+    return this.isExcludedApp(probe, settings.excludedApps)
+  }
+
+  private normalizeAppIdentifier(raw: string): string {
+    return raw
+      .trim()
+      .toLowerCase()
+      .replace(/\.(?:app|exe)$/i, '')
+  }
+
+  private collectSelectionAppIdentifiers(selection: SelectionSnapshot): Set<string> {
+    const ids = new Set<string>()
+    const candidates = [selection.sourceApp, selection.sourceAppId, selection.sourceExecutable]
+    for (const raw of candidates) {
+      if (!raw) continue
+      const lower = raw.trim().toLowerCase()
+      if (lower) ids.add(lower)
+      const normalized = this.normalizeAppIdentifier(raw)
+      if (normalized) ids.add(normalized)
+    }
+    return ids
+  }
+
   private isOwnShellApp(selection: SelectionSnapshot): boolean {
     if (this.isOwnWindowFocused()) return true
-    const appLower = selection.sourceApp.trim().toLowerCase()
-    const idLower = (selection.sourceAppId ?? '').trim().toLowerCase()
-    if (idLower === 'com.glossae.app') return true
-    return this.ownAppNames.has(appLower)
+    const ids = this.collectSelectionAppIdentifiers(selection)
+    if (
+      ids.has('com.glossae.app') ||
+      ids.has('com.github.electron') ||
+      ids.has('glossae') ||
+      ids.has('electron')
+    ) {
+      return true
+    }
+    for (const own of this.ownAppNames) {
+      if (ids.has(this.normalizeAppIdentifier(own))) return true
+    }
+    return false
   }
 
   private isExcludedApp(selection: SelectionSnapshot, excludedApps: readonly string[]): boolean {
     if (excludedApps.length === 0) return false
-    const appLower = selection.sourceApp.trim().toLowerCase()
-    const idLower = (selection.sourceAppId ?? '').trim().toLowerCase()
+    const ids = this.collectSelectionAppIdentifiers(selection)
     return excludedApps.some((item) => {
-      const normalized = item.trim().toLowerCase()
-      return (
-        normalized.length > 0 && (normalized === appLower || (idLower && normalized === idLower))
-      )
+      const lower = item.trim().toLowerCase()
+      const normalized = this.normalizeAppIdentifier(item)
+      return (lower.length > 0 && ids.has(lower)) || (normalized.length > 0 && ids.has(normalized))
     })
   }
 }

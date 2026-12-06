@@ -20,6 +20,8 @@ export interface SelectionSnapshot {
   text: string
   sourceApp: string
   sourceAppId?: string
+  /** Windows 可执行文件名或底层钩子 programName，用于与排除列表做跨平台一致比对 */
+  sourceExecutable?: string
   windowTitle?: string
   surface: 'external' | 'search'
   bounds?: Rect

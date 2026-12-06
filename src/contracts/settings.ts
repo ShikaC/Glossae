@@ -55,20 +55,26 @@ export const settingsSectionSchema = z.enum([
   'about',
 ])
 
-const httpOrHttpsUrlSchema = z
-  .string()
-  .trim()
-  .refine(
-    (value) => {
-      try {
-        const parsed = new URL(value)
-        return parsed.protocol === 'http:' || parsed.protocol === 'https:'
-      } catch {
-        return false
-      }
-    },
-    { message: '只允许 http 或 https 地址' },
-  )
+/**
+ * 校验服务基础地址：仅允许 http/https，禁止携带 userinfo、query（?）与 fragment（#），
+ * 防止后续路径拼接时被 # 或 ? 截断形成任意路径 SSRF。
+ */
+function isCleanHttpBaseUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return false
+    // 裸尾随 ? 或 # 在 URL 对象中 search/hash 为空串，需同步校验原文
+    if (value.includes('?') || value.includes('#')) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+const httpOrHttpsUrlSchema = z.string().trim().max(2048).refine(isCleanHttpBaseUrl, {
+  message: '服务基础地址仅允许不含凭据、查询参数与锚点的 http 或 https URL',
+})
 
 export const modelUsageStatsSchema: z.ZodType<ModelUsageStats> = z.object({
   profileId: z.string().trim().min(1),
@@ -180,7 +186,7 @@ export const contextSettingsSchema = z.object({
   enableSurrounding: z.boolean(),
   enableUrl: z.boolean(),
   enableDocument: z.boolean(),
-  ocrLanguages: z.array(z.string().trim().min(1)).min(1),
+  ocrLanguages: z.array(z.string().trim().min(1).max(32)).min(1).max(20),
 })
 
 export const obsidianSettingsSchema = z.object({
@@ -236,17 +242,13 @@ export const webSearchProviderSchema = z.enum(['duckduckgo', 'searxng', 'tavily'
 const optionalHttpUrlSchema = z
   .string()
   .trim()
+  .max(2048)
   .refine(
     (value) => {
       if (!value) return true
-      try {
-        const parsed = new URL(value)
-        return parsed.protocol === 'http:' || parsed.protocol === 'https:'
-      } catch {
-        return false
-      }
+      return isCleanHttpBaseUrl(value)
     },
-    { message: 'SearXNG 地址只允许 http 或 https 协议' },
+    { message: 'SearXNG 基础地址仅允许不含凭据、查询参数与锚点的 http 或 https URL' },
   )
 
 export const webSearchSettingsPatchSchema: z.ZodType<Partial<WebSearchSettingsInput>> = z.object({
@@ -439,16 +441,16 @@ export const settingsPatchSchema: z.ZodType<SettingsPatch> = z
     selectionTriggerMode: selectionTriggerModeSchema.optional(),
     streamOutput: z.boolean().optional(),
     deepThinking: z.boolean().optional(),
-    profiles: z.array(modelProfileInputSchema).optional(),
-    activeProfileId: z.string().trim().min(1).nullable().optional(),
+    profiles: z.array(modelProfileInputSchema).max(50).optional(),
+    activeProfileId: z.string().trim().min(1).max(128).nullable().optional(),
     context: contextSettingsSchema.optional(),
     knowledge: knowledgeSettingsInputSchema.optional(),
     archive: archiveSettingsPatchSchema.optional(),
     shortcuts: shortcutSettingsSchema.optional(),
     search: searchSettingsInputSchema.optional(),
-    excludedApps: z.array(z.string().trim().min(1)).optional(),
-    apiKeyWrites: z.array(apiKeyWriteSchema).optional(),
-    webSearchApiKeyWrite: z.object({ apiKey: z.string() }).optional(),
+    excludedApps: z.array(z.string().trim().min(1).max(200)).max(200).optional(),
+    apiKeyWrites: z.array(apiKeyWriteSchema).max(50).optional(),
+    webSearchApiKeyWrite: z.object({ apiKey: z.string().max(4096) }).optional(),
   })
   .strict()
 

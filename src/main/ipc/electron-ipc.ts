@@ -3,7 +3,7 @@ import { app, clipboard, dialog, ipcMain, shell } from 'electron'
 import { INVOKE_CHANNELS } from '@contracts/channels'
 import { saveImageDataUrlToFile } from '../platform/capture'
 import type { StructuredLogger } from '../services/logger'
-import type { WindowManager } from '../windows/manager'
+import { isSafeExternalUrl, type WindowManager } from '../windows/manager'
 import type { IpcRouter } from './router'
 
 /**
@@ -17,8 +17,8 @@ export function bindRouterToElectronIpc(
   for (const channel of INVOKE_CHANNELS) {
     ipcMain.removeHandler(channel)
     ipcMain.handle(channel, async (event, payload) => {
-      // 纵深防御：仅接受顶层主帧发送的 IPC 请求，阻断意外子帧调用
-      if (event.senderFrame && event.senderFrame !== event.sender.mainFrame) {
+      // 纵深防御：要求 senderFrame 非空且严格等于顶层主帧，阻断空帧竞态与子帧调用
+      if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame) {
         return {
           ok: false,
           error: {
@@ -46,7 +46,12 @@ export function bindRouterToElectronIpc(
 export function createElectronIpcPlatformHelpers(windowManager: Pick<WindowManager, 'getWindow'>) {
   return {
     openPath: (targetPath: string) => shell.openPath(targetPath),
-    openExternal: (url: string) => shell.openExternal(url),
+    openExternal: (url: string) => {
+      if (!isSafeExternalUrl(url)) {
+        return Promise.reject(new Error('仅允许使用外部浏览器打开 http 或 https 链接'))
+      }
+      return shell.openExternal(url)
+    },
     writeClipboardText: (text: string) => clipboard.writeText(text),
     pickDirectory: async (): Promise<string | null> => {
       const parent = windowManager.getWindow('settings')

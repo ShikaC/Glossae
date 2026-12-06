@@ -14,6 +14,8 @@ import type { PermissionStatus, WebSearchProvider } from '../settings/index'
 export interface WindowInfo {
   appName: string
   appId?: string
+  /** Windows 进程可执行文件名（如 Code.exe / 1Password.exe），用于排除列表与自身进程精确比对 */
+  executableName?: string
   windowTitle?: string
   bounds?: Rect
   /** 平台原始窗口句柄，只在主进程内存流转，不进入 IPC 或持久化。 */
@@ -23,6 +25,7 @@ export interface WindowInfo {
 export interface SelectionPort {
   start(onSelection: (snapshot: SelectionSnapshot, handle?: unknown) => void): void
   stop(): void
+  setExcludedApps?(apps: readonly string[]): void
 }
 
 export interface WindowPort {

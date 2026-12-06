@@ -1,4 +1,6 @@
 import { GlossaeError } from '@contracts/errors'
+import { sliceByCodePoints } from '@core/context/index'
+import { sanitizeLogMessage } from '../services/logger'
 import { PROVIDER_FIRST_TOKEN_TIMEOUT_MS, PROVIDER_TIMEOUT_MS } from '@core/routing/index'
 
 /**
@@ -110,9 +112,10 @@ function extractSafeErrorDetail(bodyText: string): string | null {
   }
 
   if (!candidate) return null
-  const normalized = candidate.replace(/\s+/g, ' ').trim()
+  const normalized = sanitizeLogMessage(candidate.replace(/\s+/g, ' ').trim())
   if (!normalized) return null
-  return normalized.length > 180 ? `${normalized.slice(0, 180)}…` : normalized
+  const chars = Array.from(normalized)
+  return chars.length > 180 ? `${sliceByCodePoints(normalized, 180)}…` : normalized
 }
 
 export function mapHttpStatusToGlossaeError(status: number, bodyText: string): GlossaeError {

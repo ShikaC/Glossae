@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto'
+import dns from 'node:dns/promises'
+import net from 'node:net'
 import { BrowserWindow, session, WebContentsView, type WebContents } from 'electron'
 import type { Rect, SearchState, SelectionSnapshot } from '@contracts/types'
-import { isBlockedPrivateHost } from '../platform/page-fetch'
+import { isBlockedIpAddress, isBlockedPrivateHost } from '../platform/page-fetch'
 import type { StructuredLogger } from '../services/logger'
 import { isSafeExternalUrl } from './manager'
 
@@ -68,6 +70,37 @@ export class SearchViewController {
     }
   }
 
+  private isAllowedSubresourceUrl(rawUrl: string): boolean {
+    try {
+      const parsed = new URL(rawUrl)
+      if (
+        parsed.protocol === 'data:' ||
+        parsed.protocol === 'blob:' ||
+        parsed.protocol === 'about:'
+      ) {
+        return true
+      }
+      if (
+        parsed.protocol !== 'http:' &&
+        parsed.protocol !== 'https:' &&
+        parsed.protocol !== 'ws:' &&
+        parsed.protocol !== 'wss:'
+      ) {
+        return false
+      }
+      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+      if (
+        this.allowLoopbackForTest &&
+        (host === '127.0.0.1' || host === 'localhost' || host === '::1')
+      ) {
+        return true
+      }
+      return !isBlockedPrivateHost(host)
+    } catch {
+      return false
+    }
+  }
+
   private ensureDownloadPolicy(): void {
     if (downloadHookInstalled) return
     downloadHookInstalled = true
@@ -77,6 +110,60 @@ export class SearchViewController {
       callback(false)
     })
     searchSession.setPermissionCheckHandler(() => false)
+    // 阻断搜索视图内任意公网网页发起的本机/内网/云元数据子资源（fetch/XHR/WebSocket/img/script）与 DNS 解析绕过
+    const dnsCache = new Map<string, { blocked: boolean; expiresAt: number }>()
+    const DNS_CACHE_TTL_MS = 30_000
+    searchSession.webRequest.onBeforeRequest((details, callback) => {
+      if (!this.isAllowedSubresourceUrl(details.url)) {
+        callback({ cancel: true })
+        return
+      }
+      if (this.allowLoopbackForTest) {
+        callback({ cancel: false })
+        return
+      }
+      let hostname = ''
+      try {
+        const parsed = new URL(details.url)
+        if (
+          parsed.protocol !== 'http:' &&
+          parsed.protocol !== 'https:' &&
+          parsed.protocol !== 'ws:' &&
+          parsed.protocol !== 'wss:'
+        ) {
+          callback({ cancel: false })
+          return
+        }
+        hostname = parsed.hostname
+          .toLowerCase()
+          .replace(/^\[|\]$/g, '')
+          .replace(/\.+$/, '')
+      } catch {
+        callback({ cancel: true })
+        return
+      }
+      if (!hostname || net.isIP(hostname) !== 0) {
+        callback({ cancel: false })
+        return
+      }
+      const now = Date.now()
+      const cached = dnsCache.get(hostname)
+      if (cached && cached.expiresAt > now) {
+        callback({ cancel: cached.blocked })
+        return
+      }
+      void dns
+        .lookup(hostname, { all: true })
+        .then((records) => {
+          const blocked = records.some((rec) => isBlockedIpAddress(rec.address))
+          if (dnsCache.size > 512) dnsCache.clear()
+          dnsCache.set(hostname, { blocked, expiresAt: Date.now() + DNS_CACHE_TTL_MS })
+          callback({ cancel: blocked })
+        })
+        .catch(() => {
+          callback({ cancel: false })
+        })
+    })
     // 禁止第三方网页通过自动下载事件未经确认唤起系统默认浏览器
     searchSession.on('will-download', (event) => {
       event.preventDefault()

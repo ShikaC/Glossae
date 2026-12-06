@@ -1,9 +1,43 @@
 import { execFile } from 'node:child_process'
+import path from 'node:path'
 import { promisify } from 'node:util'
 import { app, clipboard } from 'electron'
 import type { WindowInfo, WindowPort } from '@core/ports/index'
 
 const execFileAsync = promisify(execFile)
+
+/**
+ * 固定系统工具绝对路径，防止便携版或可写当前目录中的同名可执行文件劫持 PATH 解析。
+ */
+export const OSASCRIPT_BIN = '/usr/bin/osascript'
+const LSAPPINFO_BIN = '/usr/bin/lsappinfo'
+export const POWERSHELL_BIN = path.join(
+  process.env.SystemRoot || 'C:\\Windows',
+  'System32',
+  'WindowsPowerShell',
+  'v1.0',
+  'powershell.exe',
+)
+
+/**
+ * 进程级共享剪贴板互斥链：串行化快捷键取词兜底与“定位原文”的临时剪贴板读写与恢复，
+ * 防止两路操作并发交错覆写用户剪贴板内容。
+ */
+let clipboardMutexChain: Promise<void> = Promise.resolve()
+
+export async function withClipboardLock<T>(task: () => Promise<T>): Promise<T> {
+  const prev = clipboardMutexChain
+  let release!: () => void
+  clipboardMutexChain = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await prev
+  try {
+    return await task()
+  } finally {
+    release()
+  }
+}
 
 /**
  * 驻留在主进程内存中的平台精确窗口句柄（绝不进入 IPC、日志或磁盘）。
@@ -39,6 +73,10 @@ export class ElectronWindowAdapter implements WindowPort {
       if (!result) return null
 
       const bundleId = result.platform === 'macos' ? result.owner.bundleId : undefined
+      const executableName =
+        result.platform === 'windows' && result.owner.path
+          ? path.basename(result.owner.path)
+          : undefined
       const handle: NativeWindowHandle = {
         platform:
           result.platform === 'macos'
@@ -56,6 +94,7 @@ export class ElectronWindowAdapter implements WindowPort {
       return {
         appName: result.owner.name,
         ...(bundleId ? { appId: bundleId } : {}),
+        ...(executableName ? { executableName } : {}),
         ...(result.title ? { windowTitle: result.title } : {}),
         bounds: {
           x: result.bounds.x,
@@ -78,7 +117,7 @@ export class ElectronWindowAdapter implements WindowPort {
     this.ownAppTokenPromise = (async () => {
       if (process.platform === 'darwin') {
         try {
-          const { stdout } = await execFileAsync('lsappinfo', ['find', `pid=${process.pid}`], {
+          const { stdout } = await execFileAsync(LSAPPINFO_BIN, ['find', `pid=${process.pid}`], {
             timeout: 800,
           })
           const token = stdout.trim()
@@ -87,18 +126,21 @@ export class ElectronWindowAdapter implements WindowPort {
           return null
         }
       }
+      if (process.platform === 'win32') {
+        return `pid:${process.pid}`
+      }
       return null
     })()
     return this.ownAppTokenPromise
   }
 
   /**
-   * macOS 极轻量前台应用标识读取（通过 CoreServices lsappinfo，不触达 System Events 也不弹窗）。
+   * 极轻量前台应用标识读取（macOS 走 CoreServices lsappinfo；Windows 结合进程 PID 识别自身与外部应用）。
    */
   async getFrontmostAppToken(): Promise<string | null> {
     if (process.platform === 'darwin') {
       try {
-        const { stdout } = await execFileAsync('lsappinfo', ['front'], { timeout: 800 })
+        const { stdout } = await execFileAsync(LSAPPINFO_BIN, ['front'], { timeout: 800 })
         const token = stdout.trim()
         return token || null
       } catch {
@@ -106,7 +148,12 @@ export class ElectronWindowAdapter implements WindowPort {
       }
     }
     const active = await this.getActiveWindow()
-    return active ? `${active.appId ?? ''}|${active.appName}` : null
+    if (!active) return null
+    const activePid = isNativeWindowHandle(active.handle) ? active.handle.pid : undefined
+    if (process.platform === 'win32' && activePid === process.pid) {
+      return `pid:${process.pid}`
+    }
+    return `${active.appId ?? active.executableName ?? ''}|${active.appName}`
   }
 
   async activateWindow(rawHandle: unknown): Promise<boolean> {
@@ -136,61 +183,70 @@ export class ElectronWindowAdapter implements WindowPort {
       ?.slice(0, 160)
     if (!query) return false
 
-    // 自管剪贴板写入与恢复，仅发送查找 + 粘贴（不盲目发送回车，防止终端或聊天窗口误执行/误发）
-    const previousItems = await clipboard.read().catch(() => [])
-    const previousText = await clipboard.readText().catch(() => '')
-    await clipboard.writeText(query)
+    // 通过共享剪贴板锁保护临时查找词写入与延时恢复，确保目标应用完成粘贴消费后再还原原剪贴板
+    return withClipboardLock(async () => {
+      const previousItems = await clipboard.read().catch(() => [])
+      const previousText = await clipboard.readText().catch(() => '')
+      await clipboard.writeText(query)
 
-    try {
-      if (process.platform === 'darwin') {
-        const script = [
-          'delay 0.14',
-          'tell application "System Events"',
-          '  keystroke "f" using command down',
-          '  delay 0.09',
-          '  keystroke "v" using command down',
-          'end tell',
-        ].join('\n')
-        await execFileAsync('osascript', ['-e', script], { timeout: 2500 })
-        return true
-      }
-
-      if (process.platform === 'win32') {
-        const psScript = [
-          'Start-Sleep -Milliseconds 140',
-          'Add-Type -AssemblyName System.Windows.Forms',
-          '[System.Windows.Forms.SendKeys]::SendWait("^f")',
-          'Start-Sleep -Milliseconds 90',
-          '[System.Windows.Forms.SendKeys]::SendWait("^v")',
-        ].join('; ')
-        await execFileAsync(
-          'powershell.exe',
-          ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
-          {
-            timeout: 3000,
-            windowsHide: true,
-          },
-        )
-        return true
-      }
-      return false
-    } catch {
-      return false
-    } finally {
+      let pasted = false
       try {
-        if (previousItems.length > 0) {
-          await clipboard.write(previousItems)
-        } else {
-          await clipboard.writeText(previousText)
+        if (process.platform === 'darwin') {
+          const script = [
+            'delay 0.14',
+            'tell application "System Events"',
+            '  keystroke "f" using command down',
+            '  delay 0.09',
+            '  keystroke "v" using command down',
+            'end tell',
+          ].join('\n')
+          await execFileAsync(OSASCRIPT_BIN, ['-e', script], { timeout: 2500 })
+          pasted = true
+          return true
         }
+
+        if (process.platform === 'win32') {
+          const psScript = [
+            'Start-Sleep -Milliseconds 140',
+            'Add-Type -AssemblyName System.Windows.Forms',
+            '[System.Windows.Forms.SendKeys]::SendWait("^f")',
+            'Start-Sleep -Milliseconds 90',
+            '[System.Windows.Forms.SendKeys]::SendWait("^v")',
+          ].join('; ')
+          await execFileAsync(
+            POWERSHELL_BIN,
+            ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+            {
+              timeout: 3000,
+              windowsHide: true,
+            },
+          )
+          pasted = true
+          return true
+        }
+        return false
       } catch {
+        return false
+      } finally {
+        // 留出 180ms 让目标应用消费刚触发的粘贴事件，避免在粘贴生效前把旧剪贴板内容覆写回去
+        if (pasted) {
+          await new Promise((resolve) => setTimeout(resolve, 180))
+        }
         try {
-          await clipboard.writeText(previousText)
+          if (previousItems.length > 0) {
+            await clipboard.write(previousItems)
+          } else {
+            await clipboard.writeText(previousText)
+          }
         } catch {
-          // ignore restore error
+          try {
+            await clipboard.writeText(previousText)
+          } catch {
+            // ignore restore error
+          }
         }
       }
-    }
+    })
   }
 }
 
@@ -223,7 +279,7 @@ async function getMacFrontmostWindowFallback(): Promise<WindowInfo | null> {
   ].join('\n')
 
   try {
-    const { stdout } = await execFileAsync('osascript', ['-e', script], { timeout: 1500 })
+    const { stdout } = await execFileAsync(OSASCRIPT_BIN, ['-e', script], { timeout: 1500 })
     const [appNameRaw = '', pidRaw = '0', bundleRaw = '', titleRaw = ''] = stdout.split(/\r?\n/)
     const appName = appNameRaw.trim()
     if (!appName) return null
@@ -260,21 +316,36 @@ async function activateMacWindow(handle: NativeWindowHandle): Promise<boolean> {
     return false
   }
 
-  // 使用 osascript 参数传值（通过 on run argv，绝不拼接代码字符串）
+  // 使用 osascript 参数传值（通过 on run argv，绝不拼接代码字符串）；若存在窗口标题则尝试 AXRaise 精确窗口
   const script = [
     'on run argv',
     '  set targetPid to (item 1 of argv) as integer',
+    '  set targetTitle to ""',
+    '  if (count of argv) >= 2 then set targetTitle to item 2 of argv',
     '  tell application "System Events"',
     '    set matchedProcs to (every process whose unix id is targetPid)',
     '    if (count of matchedProcs) is 0 then return "missing"',
-    '    set frontmost of (item 1 of matchedProcs) to true',
+    '    set proc to item 1 of matchedProcs',
+    '    if targetTitle is not "" then',
+    '      try',
+    '        set matchedWins to (every window of proc whose name is targetTitle)',
+    '        if (count of matchedWins) > 0 then',
+    '          perform action "AXRaise" of (item 1 of matchedWins)',
+    '        end if',
+    '      end try',
+    '    end if',
+    '    set frontmost of proc to true',
     '  end tell',
     '  return "ok"',
     'end run',
   ].join('\n')
 
   try {
-    const { stdout } = await execFileAsync('osascript', ['-e', script, String(handle.pid)], {
+    const args = ['-e', script, '--', String(handle.pid)]
+    if (handle.title?.trim()) {
+      args.push(handle.title.trim())
+    }
+    const { stdout } = await execFileAsync(OSASCRIPT_BIN, args, {
       timeout: 3000,
     })
     return stdout.trim() === 'ok'
@@ -294,18 +365,34 @@ async function activateWin32Window(handle: NativeWindowHandle): Promise<boolean>
       using System.Runtime.InteropServices;
       public static class Win32Focus {
         [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+        [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
       }
 "@
     if (-not [Win32Focus]::IsWindow($hwnd)) { Write-Output "missing"; exit 0 }
-    [void][Win32Focus]::ShowWindowAsync($hwnd, 9)
+    if ([Win32Focus]::IsIconic($hwnd)) { [void][Win32Focus]::ShowWindowAsync($hwnd, 9) }
+    $fg = [Win32Focus]::GetForegroundWindow()
+    $p1 = 0; $p2 = 0
+    $fgTid = [Win32Focus]::GetWindowThreadProcessId($fg, [ref]$p1)
+    $tgtTid = [Win32Focus]::GetWindowThreadProcessId($hwnd, [ref]$p2)
+    $curTid = [Win32Focus]::GetCurrentThreadId()
+    $attachedFg = $false
+    $attachedTgt = $false
+    if ($fgTid -ne 0 -and $fgTid -ne $curTid) { $attachedFg = [Win32Focus]::AttachThreadInput($curTid, $fgTid, $true) }
+    if ($tgtTid -ne 0 -and $tgtTid -ne $curTid) { $attachedTgt = [Win32Focus]::AttachThreadInput($curTid, $tgtTid, $true) }
     $ok = [Win32Focus]::SetForegroundWindow($hwnd)
+    if ($attachedTgt) { [void][Win32Focus]::AttachThreadInput($curTid, $tgtTid, $false) }
+    if ($attachedFg) { [void][Win32Focus]::AttachThreadInput($curTid, $fgTid, $false) }
     if ($ok) { Write-Output "ok" } else { Write-Output "failed" }
   `
   try {
     const { stdout } = await execFileAsync(
-      'powershell.exe',
+      POWERSHELL_BIN,
       ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
       { timeout: 4500, windowsHide: true },
     )

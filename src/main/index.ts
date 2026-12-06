@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { app, Menu, nativeTheme, screen, Tray } from 'electron'
+import { app, BrowserWindow, Menu, nativeTheme, screen, Tray } from 'electron'
 import type { SelectionSnapshot, WebSourceRef } from '@contracts/types'
 import { buildSingleDisplayRectFromDip } from '@core/capture/index'
 import { extractSurroundingFromOcr } from '@core/context/index'
@@ -279,6 +279,9 @@ function bootstrapMainProcess(): void {
       syncToolbarHotkey(params)
       syncCaptureHotkey(params.shortcuts)
     },
+    onExcludedAppsChanged: (excludedApps) => {
+      selectionAdapter?.setExcludedApps(excludedApps)
+    },
   })
 
   // 启动时立即同步持久化主题到 Electron 原生窗口主题
@@ -407,6 +410,13 @@ function bootstrapMainProcess(): void {
 
   const selectionService = new SelectionContextService({
     settingsService,
+    isOwnWindowFocused: () => {
+      // 内置搜索窗口内由 SearchViewController 产生 surface: 'search' 快照，其余外壳窗口聚焦时一律阻断全局划词自循环
+      const focused = BrowserWindow.getFocusedWindow()
+      if (!focused) return false
+      const surface = windowManager?.resolveSenderContext(focused.webContents.id)?.surface
+      return surface !== undefined && surface !== 'search'
+    },
     onSelectionShow: (selection, context) => {
       windowManager?.showToolbarAt(selection, context)
       startToolbarAppWatch(selection)
@@ -428,6 +438,10 @@ function bootstrapMainProcess(): void {
         return { surrounding: null, skippedForPermission: true }
       }
       if (!selection.bounds) {
+        return { surrounding: null }
+      }
+      // 抓屏前复核选区仍处于活跃状态，避免快速切离或切入私密窗口后抓拍其他应用
+      if (!selectionService.isSelectionActive(selection.id)) {
         return { surrounding: null }
       }
       try {
@@ -466,6 +480,10 @@ function bootstrapMainProcess(): void {
         )
         if (!stripRect) return { surrounding: null }
 
+        // 二次复核活跃选区，降低切窗窗口期竞态
+        if (!selectionService.isSelectionActive(selection.id)) {
+          return { surrounding: null }
+        }
         const pngDataUrl = await capturePort.captureAndCompose(
           {
             sessionId: `l2-${selection.id}`,
@@ -480,6 +498,9 @@ function bootstrapMainProcess(): void {
           },
           [stripRect],
         )
+        if (!selectionService.isSelectionActive(selection.id)) {
+          return { surrounding: null }
+        }
         const ocrLangs = settingsService.getSettingsView().context.ocrLanguages
         const recognized = await ocrPort.recognize(pngDataUrl, ocrLangs)
         return { surrounding: extractSurroundingFromOcr(recognized, selection.text, 300) }
@@ -660,7 +681,7 @@ function bootstrapMainProcess(): void {
     capturePort,
     ocrPort,
     logger,
-    captureSettleMs: process.env.GLOSSAE_E2E_HOOKS === '1' ? 0 : 45,
+    captureSettleMs: isE2eHooksEnabled ? 0 : 45,
     openSettingsWindow: (section) => {
       windowManager?.openSettings(section)
     },
@@ -769,10 +790,12 @@ function bootstrapMainProcess(): void {
   bindRouterToElectronIpc(router, windowManager, logger)
   createAppTray(windowManager, searchService, captureService, logger)
 
-  // 启动全局划词监听
+  // 启动全局划词监听（同步下发隐私排除列表至底层原生钩子，阻止向密码管理器注入复制快捷键）
   selectionAdapter = new ElectronSelectionAdapter({
     windowPort,
     logger,
+    initialExcludedApps: settingsService.getSettingsView().excludedApps,
+    isExcludedWindow: (activeWin) => selectionService.isExcludedWindowInfo(activeWin),
     onExternalScroll: () => {
       selectionService.hideActiveToolbar()
     },

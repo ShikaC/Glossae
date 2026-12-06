@@ -32,19 +32,30 @@ export interface LogRecord {
 
 const MAX_FILE_BYTES = 5 * 1024 * 1024
 const MAX_ROTATED_FILES = 5
+const MAX_LOG_MESSAGE_CHARS = 4096
 
 /**
- * 脱敏日志文本：遮蔽 Bearer / sk- 密钥形态、URL 查询参数与用户信息，防止敏感片段落盘。
+ * 脱敏日志文本：遮蔽常见认证头、键值对凭据、多厂商密钥前缀、Base64 图像与 URL 查询参数，并限制单条长度。
  */
 export function sanitizeLogMessage(raw: string): string {
-  return raw
+  const sanitized = raw
+    .replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+/gi, 'data:image/[REDACTED]')
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
     .replace(
-      /\b(sk-[A-Za-z0-9_-]{8,}|tvly-[A-Za-z0-9_-]{8,}|BSA[A-Za-z0-9_-]{8,})\b/g,
+      /((?:x-api-key|x-subscription-token|authorization|api[_-]?key|access[_-]?token|secret[_-]?key)\s*["']?\s*[:=]\s*["']?)[^\s"',;}{]{6,}/gi,
+      '$1[REDACTED]',
+    )
+    .replace(
+      /\b(sk-[A-Za-z0-9_-]{8,}|tvly-[A-Za-z0-9_-]{8,}|BSA[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{12,}|xai-[A-Za-z0-9_-]{12,})\b/g,
       '[REDACTED]',
     )
     .replace(/(https?:\/\/)([^/\s@]+)@/gi, '$1[REDACTED]@')
     .replace(/(https?:\/\/[^\s?#]+)\?[^\s#]*/gi, '$1?[REDACTED]')
+
+  if (sanitized.length <= MAX_LOG_MESSAGE_CHARS) {
+    return sanitized
+  }
+  return `${Array.from(sanitized).slice(0, MAX_LOG_MESSAGE_CHARS).join('')}…`
 }
 
 export class StructuredLogger {
@@ -81,6 +92,11 @@ export class StructuredLogger {
 
     try {
       this.rotateIfNeeded()
+    } catch {
+      // Windows 轮转目标被短暂占用时降级继续写入主日志，防止日志系统永久失明
+    }
+
+    try {
       fs.appendFileSync(this.baseFilePath, `${JSON.stringify(entry)}\n`, {
         encoding: 'utf8',
         mode: 0o600,
@@ -112,10 +128,22 @@ export class StructuredLogger {
       const src = idx === 1 ? this.baseFilePath : `${this.baseFilePath}.${idx - 1}`
       const dst = `${this.baseFilePath}.${idx}`
       if (fs.existsSync(src)) {
-        if (idx === MAX_ROTATED_FILES - 1 && fs.existsSync(dst)) {
-          fs.unlinkSync(dst)
+        try {
+          if (fs.existsSync(dst)) {
+            fs.unlinkSync(dst)
+          }
+          fs.renameSync(src, dst)
+        } catch {
+          // Windows 文件被占用时若主日志已超 2 倍上限则原位截断，避免无限增长或阻断后续日志
+          if (idx === 1 && stat.size >= MAX_FILE_BYTES * 2) {
+            try {
+              fs.truncateSync(this.baseFilePath, 0)
+            } catch {
+              // ignore truncate failure
+            }
+          }
+          return
         }
-        fs.renameSync(src, dst)
       }
     }
   }

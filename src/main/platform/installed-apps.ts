@@ -153,7 +153,13 @@ export function classifyMacSystemUtility(
 export function isUncPath(targetPath: string | undefined): boolean {
   if (!targetPath) return false
   const trimmed = targetPath.trim()
-  return trimmed.startsWith('\\\\') || trimmed.startsWith('//')
+  const lower = trimmed.toLowerCase()
+  return (
+    trimmed.startsWith('\\\\') ||
+    trimmed.startsWith('//') ||
+    lower.startsWith('\\??\\unc\\') ||
+    lower.startsWith('file://')
+  )
 }
 
 /**
@@ -254,7 +260,7 @@ async function queryMdlsChunk(
   if (chunk.length === 0) return
   try {
     const { stdout } = await execFileAsync(
-      'mdls',
+      '/usr/bin/mdls',
       ['-name', 'kMDItemCFBundleIdentifier', '-name', 'kMDItemDisplayName', '-raw', '--', ...chunk],
       { timeout: 3000, maxBuffer: 8 * 1024 * 1024 },
     )
@@ -306,7 +312,7 @@ async function readMacIconsAndNamesBatch(
       const chunk = chunks[cursor++]!
       try {
         const { stdout } = await execFileAsync(
-          'osascript',
+          '/usr/bin/osascript',
           ['-l', 'JavaScript', '-e', MAC_JXA_ICON_AND_NAME_SCRIPT, '--', ...chunk],
           { timeout: 12_000, maxBuffer: 32 * 1024 * 1024 },
         )

@@ -18,6 +18,7 @@ import type { SelectionContextService } from '../services/selection'
 import type { SettingsService } from '../services/settings'
 import type { ModelUsageService } from '../services/usage'
 import { createEmptyModelUsageStats } from '@core/routing/index'
+import { assertSafeServiceBaseUrl } from '../platform/page-fetch'
 import { IpcRouter } from './router'
 
 /**
@@ -215,26 +216,7 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
       throw new GlossaeError('E_PROVIDER_BAD_REQUEST', '模型适配器尚未初始化')
     }
     if ('baseUrl' in payload) {
-      let parsedUrl: URL
-      try {
-        parsedUrl = new URL(payload.baseUrl.trim())
-      } catch {
-        throw new GlossaeError(
-          'E_MODEL_PROFILE_INVALID',
-          '服务地址格式无效，请填写完整的 http/https URL',
-        )
-      }
-      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-        throw new GlossaeError('E_MODEL_PROFILE_INVALID', '服务地址仅支持 http 或 https 协议')
-      }
-      const hostLower = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-      if (
-        hostLower === 'metadata.google.internal' ||
-        hostLower.startsWith('169.254.') ||
-        /^fe[89ab][0-9a-f]:/i.test(hostLower)
-      ) {
-        throw new GlossaeError('E_MODEL_PROFILE_INVALID', '禁止指向云元数据或链路本地地址')
-      }
+      const parsedUrl = assertSafeServiceBaseUrl(payload.baseUrl, 'E_MODEL_PROFILE_INVALID')
 
       let apiKey = payload.apiKey?.trim() ?? ''
       if (!apiKey && payload.profileId) {
@@ -292,6 +274,10 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
         ? deps.usageService.resetAll()
         : createEmptyModelUsageStats('__global__')
       return { stats }
+    }
+    const existingProfile = deps.settingsService.getProfileById(profileId)
+    if (!existingProfile) {
+      throw new GlossaeError('E_MODEL_PROFILE_INVALID', '指定的模型档案不存在')
     }
     const stats = deps.usageService
       ? deps.usageService.resetProfile(profileId)

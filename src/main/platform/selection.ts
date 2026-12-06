@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { promisify } from 'node:util'
-import { clipboard, screen } from 'electron'
+import { app, clipboard, screen } from 'electron'
 import type {
   SelectionHookConstructor,
   SelectionHookInstance,
@@ -10,8 +10,9 @@ import type {
 } from 'selection-hook'
 import type { Rect, SelectionSnapshot } from '@contracts/types'
 import { resolveSelectionBoundsFromPoints, type Point2D } from '@core/context/placement'
-import type { SelectionPort, WindowPort } from '@core/ports/index'
+import type { SelectionPort, WindowInfo, WindowPort } from '@core/ports/index'
 import type { StructuredLogger } from '../services/logger'
+import { OSASCRIPT_BIN, POWERSHELL_BIN, withClipboardLock } from './window'
 
 const require = createRequire(import.meta.url)
 const execFileAsync = promisify(execFile)
@@ -33,6 +34,10 @@ export interface ElectronSelectionAdapterOptions {
   onExternalMouseDown?: (point: Point2D) => void
   onExternalKeyDown?: (info: { key: string; isModifier: boolean }) => void
   enableClipboardFallback?: boolean
+  /** 初始排除应用列表（实时下发至底层原生钩子，阻止向密码管理器发送模拟复制） */
+  initialExcludedApps?: readonly string[]
+  /** 快捷键主动取词前校验前台窗口是否处于排除列表或自身窗口 */
+  isExcludedWindow?: (activeWin: WindowInfo | null) => boolean
 }
 
 const MODIFIER_UNI_KEYS = new Set([
@@ -53,6 +58,8 @@ export class ElectronSelectionAdapter implements SelectionPort {
   private readonly onExternalMouseDown?: (point: Point2D) => void
   private readonly onExternalKeyDown?: (info: { key: string; isModifier: boolean }) => void
   private readonly enableClipboardFallback: boolean
+  private readonly isExcludedWindow?: (activeWin: WindowInfo | null) => boolean
+  private excludedApps: string[] = []
   private hook: SelectionHookInstance | null = null
   private lastCallback: ((snapshot: SelectionSnapshot, handle?: unknown) => void) | null = null
   private running = false
@@ -67,12 +74,58 @@ export class ElectronSelectionAdapter implements SelectionPort {
     this.onExternalMouseDown = options.onExternalMouseDown
     this.onExternalKeyDown = options.onExternalKeyDown
     this.enableClipboardFallback = options.enableClipboardFallback ?? true
+    this.isExcludedWindow = options.isExcludedWindow
+    this.excludedApps = [...(options.initialExcludedApps ?? [])]
+  }
+
+  /**
+   * 将用户排除应用列表实时同步至 selection-hook 原生层（全局过滤 + 剪贴板兜底过滤），
+   * 杜绝在密码管理器等受保护应用中触发模拟 Cmd+C/Ctrl+C。
+   */
+  setExcludedApps(apps: readonly string[]): void {
+    this.excludedApps = [...apps]
+    if (this.hook) {
+      this.applyNativeExcludeFilters(this.hook)
+    }
+  }
+
+  private buildNativeExcludeProgramList(): string[] {
+    const out = new Set<string>()
+    for (const raw of this.excludedApps) {
+      const trimmed = raw.trim()
+      if (!trimmed) continue
+      out.add(trimmed)
+      const stripped = trimmed.replace(/\.(?:app|exe)$/i, '')
+      if (stripped && stripped !== trimmed) {
+        out.add(stripped)
+      }
+      if (process.platform === 'win32' && stripped && !trimmed.toLowerCase().endsWith('.exe')) {
+        out.add(`${stripped}.exe`)
+      }
+    }
+    return Array.from(out)
+  }
+
+  private applyNativeExcludeFilters(instance: SelectionHookInstance): void {
+    const list = this.buildNativeExcludeProgramList()
+    try {
+      // SelectionHook.FilterMode: DEFAULT = 0, EXCLUDE_LIST = 2
+      if (list.length > 0) {
+        instance.setGlobalFilterMode(2, list)
+        instance.setClipboardMode(2, list)
+      } else {
+        instance.setGlobalFilterMode(0, [])
+        instance.setClipboardMode(0, [])
+      }
+    } catch {
+      // 部分平台版本若不支持动态过滤仍由 JS 层二次兜底拦截
+    }
   }
 
   start(onSelection: (snapshot: SelectionSnapshot, handle?: unknown) => void): void {
     this.lastCallback = onSelection
     if (this.running && this.hook?.isRunning() && this.trustedAtStart) return
-    if (process.env.GLOSSAE_DISABLE_SELECTION_HOOK === '1') {
+    if (!app.isPackaged && process.env.GLOSSAE_DISABLE_SELECTION_HOOK === '1') {
       this.logger?.info('selection', { message: 'selection-hook 已通过环境变量禁用（测试模式）' })
       return
     }
@@ -121,6 +174,7 @@ export class ElectronSelectionAdapter implements SelectionPort {
         })
       })
 
+      this.applyNativeExcludeFilters(instance)
       const started = instance.start({
         enableClipboard: this.enableClipboardFallback,
         enableMouseMoveEvent: false,
@@ -176,6 +230,15 @@ export class ElectronSelectionAdapter implements SelectionPort {
     snapshot: SelectionSnapshot
     handle?: unknown
   } | null> {
+    // 先读取前台窗口并检查隐私黑名单，杜绝在密码管理器中执行剪贴板模拟复制
+    const activeWin = await this.windowPort.getActiveWindow()
+    if (this.isExcludedWindow?.(activeWin)) {
+      this.logger?.info('selection', {
+        message: '快捷键取词命中隐私排除应用或受保护窗口，已跳过读取与模拟复制',
+      })
+      return null
+    }
+
     let text = ''
     let bounds: Rect | undefined
 
@@ -201,7 +264,6 @@ export class ElectronSelectionAdapter implements SelectionPort {
       return null
     }
 
-    const activeWin = await this.windowPort.getActiveWindow()
     const activePid =
       typeof activeWin?.handle === 'object' && activeWin.handle !== null
         ? (activeWin.handle as { pid?: number }).pid
@@ -222,6 +284,7 @@ export class ElectronSelectionAdapter implements SelectionPort {
         : activeWin?.appId
           ? { sourceAppId: activeWin.appId }
           : {}),
+      ...(activeWin?.executableName ? { sourceExecutable: activeWin.executableName } : {}),
       ...(activeWin?.windowTitle ? { windowTitle: activeWin.windowTitle } : {}),
       surface: 'external',
       bounds,
@@ -240,64 +303,66 @@ export class ElectronSelectionAdapter implements SelectionPort {
       return null
     }
     this.clipboardFallbackInFlight = true
-    const previousItems = await clipboard.read().catch(() => [])
-    const previousText = await clipboard.readText().catch(() => '')
-    const sentinel = `__glossae_clip_sentinel_${randomUUID()}__`
+    return withClipboardLock(async () => {
+      const previousItems = await clipboard.read().catch(() => [])
+      const previousText = await clipboard.readText().catch(() => '')
+      const sentinel = `__glossae_clip_sentinel_${randomUUID()}__`
 
-    try {
-      await clipboard.writeText(sentinel)
-
-      if (process.platform === 'darwin') {
-        await execFileAsync(
-          'osascript',
-          ['-e', 'tell application "System Events" to keystroke "c" using command down'],
-          { timeout: 1500 },
-        )
-      } else if (process.platform === 'win32') {
-        await execFileAsync(
-          'powershell.exe',
-          [
-            '-NoProfile',
-            '-NonInteractive',
-            '-WindowStyle',
-            'Hidden',
-            '-Command',
-            'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait("^c")',
-          ],
-          { timeout: 2500, windowsHide: true },
-        )
-      } else {
-        return null
-      }
-
-      await new Promise((resolve) => setTimeout(resolve, 140))
-      const afterText = await clipboard.readText()
-      if (afterText && afterText !== sentinel) {
-        return afterText
-      }
-      return null
-    } catch {
-      return null
-    } finally {
       try {
-        if (previousItems.length > 0) {
-          await clipboard.write(previousItems)
+        await clipboard.writeText(sentinel)
+
+        if (process.platform === 'darwin') {
+          await execFileAsync(
+            OSASCRIPT_BIN,
+            ['-e', 'tell application "System Events" to keystroke "c" using command down'],
+            { timeout: 1500 },
+          )
+        } else if (process.platform === 'win32') {
+          await execFileAsync(
+            POWERSHELL_BIN,
+            [
+              '-NoProfile',
+              '-NonInteractive',
+              '-WindowStyle',
+              'Hidden',
+              '-Command',
+              'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait("^c")',
+            ],
+            { timeout: 2500, windowsHide: true },
+          )
         } else {
-          await clipboard.writeText(previousText)
+          return null
         }
+
+        await new Promise((resolve) => setTimeout(resolve, 140))
+        const afterText = await clipboard.readText()
+        if (afterText && afterText !== sentinel) {
+          return afterText
+        }
+        return null
       } catch {
-        try {
-          await clipboard.writeText(previousText)
-        } catch {
-          this.logger?.warn('selection', {
-            code: 'E_CLIPBOARD_RESTORE',
-            message: '剪贴板兜底后恢复原内容失败',
-          })
-        }
+        return null
       } finally {
-        this.clipboardFallbackInFlight = false
+        try {
+          if (previousItems.length > 0) {
+            await clipboard.write(previousItems)
+          } else {
+            await clipboard.writeText(previousText)
+          }
+        } catch {
+          try {
+            await clipboard.writeText(previousText)
+          } catch {
+            this.logger?.warn('selection', {
+              code: 'E_CLIPBOARD_RESTORE',
+              message: '剪贴板兜底后恢复原内容失败',
+            })
+          }
+        } finally {
+          this.clipboardFallbackInFlight = false
+        }
       }
-    }
+    })
   }
 
   private async handleNativeSelection(
@@ -319,6 +384,7 @@ export class ElectronSelectionAdapter implements SelectionPort {
         : undefined
     const isOwnProcess = activePid === process.pid
 
+    const sourceExecutable = activeWin?.executableName || data.programName || undefined
     const snapshot: SelectionSnapshot = {
       id: randomUUID(),
       text: data.text,
@@ -328,6 +394,7 @@ export class ElectronSelectionAdapter implements SelectionPort {
         : activeWin?.appId
           ? { sourceAppId: activeWin.appId }
           : {}),
+      ...(sourceExecutable ? { sourceExecutable } : {}),
       ...(activeWin?.windowTitle ? { windowTitle: activeWin.windowTitle } : {}),
       surface: 'external',
       ...(bounds ? { bounds } : {}),

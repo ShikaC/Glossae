@@ -105,6 +105,7 @@ export const selectionSnapshotSchema: z.ZodType<SelectionSnapshot> = z.object({
   text: z.string(),
   sourceApp: z.string(),
   sourceAppId: z.string().optional(),
+  sourceExecutable: z.string().optional(),
   windowTitle: z.string().optional(),
   surface: z.enum(['external', 'search']),
   bounds: rectSchema.optional(),
@@ -115,6 +116,7 @@ export const displayGeometrySchema = z.object({
   displayId: z.number().int(),
   bounds: rectSchema,
   workArea: rectSchema,
+  dipBounds: rectSchema.optional(),
   scaleFactor: z.number().positive(),
   isPrimary: z.boolean(),
 })
@@ -127,7 +129,7 @@ export const captureDisplayRectSchema = z.object({
 
 export const captureSessionSchema: z.ZodType<CaptureSession> = z.object({
   sessionId: nonEmptyString,
-  displays: z.array(displayGeometrySchema).min(1),
+  displays: z.array(displayGeometrySchema).min(1).max(16),
   mode: z.enum(['region', 'fullscreen']),
   sourceApp: z.string().nullable(),
   sourceAppId: z.string().nullable(),
@@ -139,7 +141,7 @@ export const captureSessionSchema: z.ZodType<CaptureSession> = z.object({
 
 export const captureSelectionSchema: z.ZodType<CaptureSelection> = z.object({
   sessionId: nonEmptyString,
-  displayRects: z.array(captureDisplayRectSchema).min(1),
+  displayRects: z.array(captureDisplayRectSchema).min(1).max(16),
   mode: z.enum(['region', 'fullscreen']),
 })
 
@@ -381,12 +383,12 @@ export const draftReviewSchema = z.object({
 
 export const draftPatchSchema: z.ZodType<DraftPatch> = z
   .object({
-    term: z.string().optional(),
-    domain: z.string().nullable().optional(),
-    site: z.string().nullable().optional(),
-    coreMeaning: z.string().optional(),
-    keyPoints: z.array(z.string()).optional(),
-    evidenceQuote: z.string().optional(),
+    term: z.string().max(200).optional(),
+    domain: z.string().max(200).nullable().optional(),
+    site: z.string().max(200).nullable().optional(),
+    coreMeaning: z.string().max(4000).optional(),
+    keyPoints: z.array(z.string().max(500)).max(12).optional(),
+    evidenceQuote: z.string().max(2000).optional(),
     mergeMode: z.enum(['merge', 'create']).optional(),
   })
   .strict()
@@ -445,11 +447,13 @@ export const searchStateSchema: z.ZodType<SearchState> = z.object({
   lastUrl: z.string().nullable(),
 })
 
-export const knowledgeOpenStateSchema: z.ZodType<KnowledgeOpenState> = z.object({
-  query: z.string().optional(),
-  domain: z.string().optional(),
-  view: z.enum(['entries', 'drafts']).optional(),
-})
+export const knowledgeOpenStateSchema: z.ZodType<KnowledgeOpenState> = z
+  .object({
+    query: z.string().max(500).optional(),
+    domain: z.string().max(200).optional(),
+    view: z.enum(['entries', 'drafts']).optional(),
+  })
+  .strict()
 
 const voidPayloadSchema = z.undefined()
 const draftIdsSchema = z.array(nonEmptyString).max(DRAFT_BATCH_LIMIT)
