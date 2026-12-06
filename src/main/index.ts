@@ -45,6 +45,10 @@ if (!app.isPackaged && process.env.GLOSSAE_USER_DATA_DIR) {
   app.setPath('userData', process.env.GLOSSAE_USER_DATA_DIR)
 }
 
+if (!app.isPackaged && process.env.GLOSSAE_E2E_LANG) {
+  app.commandLine.appendSwitch('lang', process.env.GLOSSAE_E2E_LANG)
+}
+
 let tray: Tray | null = null
 let windowManager: WindowManager | null = null
 let selectionAdapter: ElectronSelectionAdapter | null = null
@@ -377,6 +381,7 @@ function bootstrapMainProcess(): void {
   let e2eMockOcrText: string | null = null
   let e2eMockOcrError: string | null = null
   let e2eMockWebSearchResults: WebSourceRef[] | null = null
+  let e2eSimulatingExternalSelection = false
 
   const capturePort: CapturePort = isE2eHooksEnabled
     ? {
@@ -426,6 +431,10 @@ function bootstrapMainProcess(): void {
   const selectionService = new SelectionContextService({
     settingsService,
     isOwnWindowFocused: () => {
+      // E2E 钩子模拟外部应用划词时，测试流程刚操作完设置窗导致其仍持有焦点，跳过焦点误拦但保留 sourceApp 校验
+      if (isE2eHooksEnabled && e2eSimulatingExternalSelection) {
+        return false
+      }
       // 内置搜索窗口内由 SearchViewController 产生 surface: 'search' 快照，其余外壳窗口聚焦时一律阻断全局划词自循环
       const focused = BrowserWindow.getFocusedWindow()
       if (!focused) return false
@@ -866,8 +875,14 @@ function bootstrapMainProcess(): void {
         }
       }
     ).__glossaeE2e = {
-      emitSelection: (snapshot, handle) =>
-        selectionService.handleSelectionDetected(snapshot, handle),
+      emitSelection: (snapshot, handle) => {
+        e2eSimulatingExternalSelection = true
+        try {
+          return selectionService.handleSelectionDetected(snapshot, handle)
+        } finally {
+          e2eSimulatingExternalSelection = false
+        }
+      },
       inspectSearchViewSelection: async () => {
         const searchWin = windowManager?.getWindow('search')
         if (!searchWin || !searchViewController) return false

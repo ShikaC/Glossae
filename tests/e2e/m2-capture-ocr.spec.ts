@@ -220,7 +220,9 @@ test('M2 截图覆盖层 -> OCR 编辑确认 -> 双通道解释与 415 自动降
     await askInput.fill('这张图的核心概念是什么？')
     await capturePage2.getByRole('button', { name: /^发送$|^Send$/ }).click()
 
-    await expect(resultPage.getByText('问图片：这张图的核心概念是什么？')).toBeVisible({
+    await expect(
+      resultPage.getByText(/(?:问图片：|Ask Image: )这张图的核心概念是什么？/),
+    ).toBeVisible({
       timeout: 15000,
     })
     await expect(

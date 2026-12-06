@@ -173,7 +173,7 @@ test('M1b 悬浮搜索窗口完整链路真机端到端验收', async () => {
     await expect(searchPage.getByRole('textbox', { name: /搜索关键词|Search query/ })).toHaveValue(
       'WebContentsView',
     )
-    await expect(searchPage.getByRole('combobox', { name: /搜索引擎|Search engine/ })).toHaveValue(
+    await expect(searchPage.getByRole('combobox', { name: /搜索引擎|Search Engine/i })).toHaveValue(
       'mock-alpha',
     )
 
@@ -208,7 +208,7 @@ test('M1b 悬浮搜索窗口完整链路真机端到端验收', async () => {
     await toolbarPage.getByRole('button', { name: /选择搜索引擎|Choose search engine/ }).click()
     await toolbarPage.getByRole('menuitem', { name: /Mock Beta/ }).click()
 
-    await expect(searchPage.getByRole('combobox', { name: /搜索引擎|Search engine/ })).toHaveValue(
+    await expect(searchPage.getByRole('combobox', { name: /搜索引擎|Search Engine/i })).toHaveValue(
       'mock-beta',
     )
     await expect(searchPage.getByRole('textbox', { name: /搜索关键词|Search query/ })).toHaveValue(
@@ -320,7 +320,7 @@ test('M1b 悬浮搜索窗口完整链路真机端到端验收', async () => {
 
     // 8. 触发加载失败，验证外壳错误页与重试恢复（AC-23）
     await searchPage
-      .getByRole('combobox', { name: /搜索引擎|Search engine/ })
+      .getByRole('combobox', { name: /搜索引擎|Search Engine/i })
       .selectOption('mock-flaky')
     await expect(searchPage.getByText(/页面加载失败|Failed to Load Page/)).toBeVisible()
     shouldFailFlaky = false
@@ -329,7 +329,9 @@ test('M1b 悬浮搜索窗口完整链路真机端到端验收', async () => {
 
     // 9. 在设置页点击“清除搜索会话数据”：清空会话历史，保留引擎与默认引擎（AC-64）
     await settingsPage.getByRole('button', { name: /^搜索$|^Search$/ }).click()
-    await settingsPage.getByRole('button', { name: /清除搜索会话数据|Clear Search Data/ }).click()
+    await settingsPage
+      .getByRole('button', { name: /清除搜索会话数据|Clear Search Session Data/ })
+      .click()
     const clearSearchConfirm = settingsPage.getByRole('alertdialog')
     await expect(clearSearchConfirm).toBeVisible()
     await clearSearchConfirm.getByRole('button', { name: /确认清除|Confirm Clear/ }).click()
