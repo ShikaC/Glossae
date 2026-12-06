@@ -69,7 +69,25 @@ export function WorkspaceSurface() {
     null,
   )
   const [filterText, setFilterText] = useState('')
-  const [streamingState, setStreamingState] = useState<WorkspaceStreamingState | null>(null)
+  const [streamingState, setStreamingStateRaw] = useState<WorkspaceStreamingState | null>(null)
+  // 同步追踪活跃流式状态，避免在 React 19 批处理下依赖 setState updater 副作用判断命中
+  const streamingStateRef = useRef<WorkspaceStreamingState | null>(null)
+  const updateStreamingState = useCallback(
+    (
+      updater:
+        | WorkspaceStreamingState
+        | null
+        | ((prev: WorkspaceStreamingState | null) => WorkspaceStreamingState | null),
+    ) => {
+      setStreamingStateRaw((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater
+        streamingStateRef.current = next
+        return next
+      })
+    },
+    [],
+  )
+  const setStreamingState = updateStreamingState
   const selectedIdRef = useRef<string | null>(null)
   const detailLoadSeqRef = useRef(0)
   const hasExplicitNavigationRef = useRef(false)
@@ -154,37 +172,60 @@ export function WorkspaceSurface() {
 
     const unsubConversations = window.glossae.on('conversations:changed', (nextSummaries) => {
       setSummaries(nextSummaries)
+      // 若任意正在流式的会话已被归档或删除（不再出现在活跃列表），同步清理其流式状态与缓存，杜绝恢复后 isBusy 永久死锁
+      const activeIds = new Set(nextSummaries.map((item) => item.id))
+      const curStream = streamingStateRef.current
+      if (curStream && !activeIds.has(curStream.conversationId)) {
+        earlyStreamBufferRef.current.delete(curStream.requestId)
+        streamingStateRef.current = null
+        setStreamingState(null)
+      }
       const currentId = selectedIdRef.current
       if (!currentId) return
-      if (nextSummaries.some((item) => item.id === currentId)) {
+      if (activeIds.has(currentId)) {
         void loadConversationDetail(currentId)
       } else {
-        // 当前选中会话已被清空或归档时立即清理右侧详情与流式状态，避免残留已删会话
         selectConversationId(null)
         setActiveConversation(null)
-        setStreamingState((prev) => (prev?.conversationId === currentId ? null : prev))
       }
     })
 
+    const unsubRuntimeConfig = window.glossae.on('app:runtimeConfigChanged', (cfg) => {
+      applyDocumentTheme(cfg.theme)
+      setSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              language: cfg.language,
+              theme: cfg.theme,
+            }
+          : prev,
+      )
+    })
+
     const unsubWsDelta = window.glossae.on('workspace:aiDelta', (payload) => {
-      let matched = false
-      setStreamingState((prev) => {
-        if (!prev || prev.requestId !== payload.requestId) return prev
-        matched = true
-        if (payload.type === 'text') {
-          return { ...prev, rawTextBuffer: prev.rawTextBuffer + payload.text }
-        }
-        return { ...prev, reasoningBuffer: prev.reasoningBuffer + payload.text }
-      })
-      if (!matched) {
-        const buf = earlyStreamBufferRef.current.get(payload.requestId) ?? {
-          text: '',
-          reasoning: '',
-        }
-        if (payload.type === 'text') buf.text += payload.text
-        else buf.reasoning += payload.text
-        earlyStreamBufferRef.current.set(payload.requestId, buf)
+      // 直接基于同步 ref 判断请求是否已绑定，彻底消除 React 19 批处理下重复写入 earlyStreamBufferRef 导致的内存泄漏
+      if (streamingStateRef.current?.requestId === payload.requestId) {
+        setStreamingState((prev) => {
+          if (!prev || prev.requestId !== payload.requestId) return prev
+          if (payload.type === 'text') {
+            return { ...prev, rawTextBuffer: prev.rawTextBuffer + payload.text }
+          }
+          return { ...prev, reasoningBuffer: prev.reasoningBuffer + payload.text }
+        })
+        return
       }
+      if (earlyStreamBufferRef.current.size > 16) {
+        const oldestKey = earlyStreamBufferRef.current.keys().next().value
+        if (oldestKey) earlyStreamBufferRef.current.delete(oldestKey)
+      }
+      const buf = earlyStreamBufferRef.current.get(payload.requestId) ?? {
+        text: '',
+        reasoning: '',
+      }
+      if (payload.type === 'text') buf.text += payload.text
+      else buf.reasoning += payload.text
+      earlyStreamBufferRef.current.set(payload.requestId, buf)
     })
 
     const unsubWsDone = window.glossae.on('workspace:aiDone', (payload) => {
@@ -196,6 +237,9 @@ export function WorkspaceSurface() {
       if (settledStreamRef.current.size > 32) {
         const oldestKey = settledStreamRef.current.keys().next().value
         if (oldestKey) settledStreamRef.current.delete(oldestKey)
+      }
+      if (streamingStateRef.current?.requestId === payload.requestId) {
+        streamingStateRef.current = null
       }
       setStreamingState((prev) => (prev?.requestId === payload.requestId ? null : prev))
       setActiveConversation((prev) =>
@@ -227,12 +271,13 @@ export function WorkspaceSurface() {
       unsubNavSettings()
       unsubNavWorkspace()
       unsubConversations()
+      unsubRuntimeConfig()
       unsubWsDelta()
       unsubWsError()
       unsubWsDone()
       unsubIndexStatus()
     }
-  }, [loadConversationDetail, selectConversationId])
+  }, [loadConversationDetail, selectConversationId, setStreamingState])
 
   const effectiveTheme = useDocumentTheme(settings?.theme)
 
@@ -273,12 +318,14 @@ export function WorkspaceSurface() {
   }, [filteredSummaries])
 
   async function handleNewConversation(): Promise<void> {
+    hasExplicitNavigationRef.current = true
     try {
       const { conversation } = await window.glossae.invoke('conversations:create', {
         title: isZh ? '新会话' : 'New Conversation',
       })
       selectConversationId(conversation.id)
       setActiveConversation(conversation)
+      streamingStateRef.current = null
       setStreamingState(null)
       setView('conversations')
     } catch {
@@ -287,21 +334,31 @@ export function WorkspaceSurface() {
   }
 
   function handleSelectConversation(conversationId: string): void {
+    hasExplicitNavigationRef.current = true
     selectConversationId(conversationId)
     setView('conversations')
     void loadConversationDetail(conversationId)
   }
 
   async function handleArchiveConversation(conversationId: string): Promise<void> {
-    await window.glossae.invoke('conversations:archive', { conversationId })
-    if (selectedId === conversationId) {
-      const next = summaries.find((s) => s.id !== conversationId) ?? null
-      selectConversationId(next?.id ?? null)
-      if (next) {
-        void loadConversationDetail(next.id)
-      } else {
-        setActiveConversation(null)
+    try {
+      await window.glossae.invoke('conversations:archive', { conversationId })
+      if (streamingStateRef.current?.conversationId === conversationId) {
+        earlyStreamBufferRef.current.delete(streamingStateRef.current.requestId)
+        streamingStateRef.current = null
+        setStreamingState(null)
       }
+      if (selectedIdRef.current === conversationId) {
+        const next = summaries.find((s) => s.id !== conversationId) ?? null
+        selectConversationId(next?.id ?? null)
+        if (next) {
+          void loadConversationDetail(next.id)
+        } else {
+          setActiveConversation(null)
+        }
+      }
+    } catch {
+      // 忽略归档异常，保持当前列表一致
     }
   }
 
@@ -310,6 +367,7 @@ export function WorkspaceSurface() {
     instruction: string
     enableWebSearch: boolean
   }): Promise<boolean> {
+    hasExplicitNavigationRef.current = true
     let targetId = params.conversationId
     try {
       if (!targetId) {
@@ -331,50 +389,59 @@ export function WorkspaceSurface() {
         settledStreamRef.current.delete(res.requestId)
         earlyStreamBufferRef.current.delete(res.requestId)
         if (earlySettled.kind === 'done') {
+          streamingStateRef.current = null
           setStreamingState(null)
           if (selectedIdRef.current === res.conversationId) {
             setActiveConversation(earlySettled.conversation)
           }
           return true
         }
-        setStreamingState({
+        const errState: WorkspaceStreamingState = {
           conversationId: res.conversationId,
           requestId: res.requestId,
           promptText: params.instruction,
           rawTextBuffer: '',
           reasoningBuffer: '',
           error: earlySettled.error,
-        })
+        }
+        streamingStateRef.current = errState
+        setStreamingState(errState)
         return true
       }
       const earlyDelta = earlyStreamBufferRef.current.get(res.requestId)
       earlyStreamBufferRef.current.delete(res.requestId)
-      setStreamingState({
+      const nextState: WorkspaceStreamingState = {
         conversationId: res.conversationId,
         requestId: res.requestId,
         promptText: params.instruction,
         rawTextBuffer: earlyDelta?.text ?? '',
         reasoningBuffer: earlyDelta?.reasoning ?? '',
         error: null,
-      })
+      }
+      streamingStateRef.current = nextState
+      setStreamingState(nextState)
       return true
     } catch (err) {
       const appErr = err as AppError
-      setStreamingState({
+      const errState: WorkspaceStreamingState = {
         conversationId: targetId ?? 'error',
         requestId: `err-${Date.now()}`,
         promptText: params.instruction,
         rawTextBuffer: '',
         reasoningBuffer: '',
         error: appErr,
-      })
+      }
+      streamingStateRef.current = errState
+      setStreamingState(errState)
       return false
     }
   }
 
   function handleCancelStreaming(requestId: string): void {
-    void window.glossae.invoke('conversations:cancelMessage', { requestId })
+    earlyStreamBufferRef.current.delete(requestId)
+    streamingStateRef.current = null
     setStreamingState(null)
+    void window.glossae.invoke('conversations:cancelMessage', { requestId }).catch(() => undefined)
   }
 
   const renderConversationRow = (item: ArchivedConversationSummary) => {

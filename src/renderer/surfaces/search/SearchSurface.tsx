@@ -78,6 +78,10 @@ export function SearchSurface() {
     })
 
     const unsubExtracted = window.glossae.on('search:extracted', (payload) => {
+      // 校验迟到提取结果的页面归属，避免用户在抓取期间跳转至页面 B 后被页面 A 的旧结果覆盖
+      if (payload.url && lastStateUrlRef.current && payload.url !== lastStateUrlRef.current) {
+        return
+      }
       setExtracting(false)
       setExtractedPreview(payload)
       if (!payload.error && payload.text) {

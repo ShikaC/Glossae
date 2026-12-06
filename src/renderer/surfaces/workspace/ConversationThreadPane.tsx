@@ -423,8 +423,8 @@ export function ConversationThreadPane({
                             </span>
                           </summary>
                           <ul className={styles.webSourcesList}>
-                            {turn.answer.webSources.map((src) => (
-                              <li key={src.url}>
+                            {turn.answer.webSources.map((src, srcIdx) => (
+                              <li key={`${src.url}-${srcIdx}`}>
                                 <button
                                   type="button"
                                   className={styles.webSourceLink}

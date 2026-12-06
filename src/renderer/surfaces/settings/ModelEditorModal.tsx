@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { validateModelProfileInput } from '@contracts/facade'
 import type {
   AppError,
@@ -142,16 +142,26 @@ export function ModelEditorModal({
     }
   }
 
+  const submittingRef = useRef(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !saving && !submittingRef.current) {
         onClose()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
+  }, [onClose, saving])
 
   function handleApplyProviderPreset(presetId: string): void {
     setSelectedPreset(presetId)
@@ -171,6 +181,7 @@ export function ModelEditorModal({
   }
 
   async function handleSubmit(): Promise<void> {
+    if (saving || submittingRef.current) return
     const { apiKeyLastFour: _lastFour, ...input } = draft
     void _lastFour
 
@@ -187,13 +198,18 @@ export function ModelEditorModal({
       return
     }
 
-    const ok = await onSave({
-      profile: normalizedInput,
-      ...(apiKeyInput.trim() ? { apiKey: apiKeyInput.trim() } : {}),
-      ...(clearApiKey ? { clearApiKey: true } : {}),
-    })
-    if (ok) {
-      onClose()
+    submittingRef.current = true
+    try {
+      const ok = await onSave({
+        profile: normalizedInput,
+        ...(apiKeyInput.trim() ? { apiKey: apiKeyInput.trim() } : {}),
+        ...(clearApiKey ? { clearApiKey: true } : {}),
+      })
+      if (ok && mountedRef.current) {
+        onClose()
+      }
+    } finally {
+      submittingRef.current = false
     }
   }
 
@@ -223,7 +239,10 @@ export function ModelEditorModal({
             type="button"
             className={styles.modalClose}
             aria-label={t.app.close}
-            onClick={onClose}
+            disabled={saving}
+            onClick={() => {
+              if (!saving && !submittingRef.current) onClose()
+            }}
           >
             ×
           </button>

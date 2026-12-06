@@ -159,9 +159,14 @@ export function KnowledgeBrowser({
     setTagUsageCounts(counts)
   }, [])
 
+  const tagPoolsSeqRef = useRef(0)
+  const actionBusyRef = useRef(false)
+
   const loadTagPools = useCallback(async () => {
+    const seq = ++tagPoolsSeqRef.current
     try {
       const all = await window.glossae.invoke('knowledge:list', { limit: 200, offset: 0 })
+      if (tagPoolsSeqRef.current !== seq) return
       syncTagPools(all)
     } catch {
       // ignore tag pool refresh errors
@@ -570,6 +575,7 @@ export function KnowledgeBrowser({
   }
 
   async function handleSubmitManualEntry(approveImmediately: boolean): Promise<void> {
+    if (actionBusyRef.current) return
     const trimmedTerm = manualTerm.trim()
     const trimmedMeaning = manualMeaning.trim()
     if (!trimmedTerm) {
@@ -581,6 +587,7 @@ export function KnowledgeBrowser({
       return
     }
 
+    actionBusyRef.current = true
     setBusy(true)
     setManualError(null)
     try {
@@ -644,11 +651,14 @@ export function KnowledgeBrowser({
       const appErr = err as AppError
       setManualError(appErr.message || (isZh ? '添加词条失败' : 'Failed to add entry'))
     } finally {
+      actionBusyRef.current = false
       setBusy(false)
     }
   }
 
   async function handleRebuildIndex(): Promise<void> {
+    if (actionBusyRef.current) return
+    actionBusyRef.current = true
     setBusy(true)
     try {
       const next = await window.glossae.invoke('knowledge:rebuild')
@@ -663,6 +673,7 @@ export function KnowledgeBrowser({
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '重建索引失败' : 'Rebuild failed'))
     } finally {
+      actionBusyRef.current = false
       setBusy(false)
     }
   }

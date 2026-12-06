@@ -256,10 +256,17 @@ export function CaptureSurface() {
     [myDisplay, isZh, showTempStatus],
   )
 
+  const cancelledSessionIdRef = useRef<string | null>(null)
+
   const handleCancel = useCallback(() => {
     const curSession = sessionRef.current
     if (!curSession) return
-    void window.glossae.invoke('capture:cancel', { sessionId: curSession.sessionId })
+    cancelledSessionIdRef.current = curSession.sessionId
+    setDragStart(null)
+    setSelectionRect(null)
+    void window.glossae
+      .invoke('capture:cancel', { sessionId: curSession.sessionId })
+      .catch(() => undefined)
   }, [])
 
   const handleExplainInitial = useCallback(async () => {
@@ -419,6 +426,8 @@ export function CaptureSurface() {
   }, [ocrText, isZh, showTempStatus])
 
   const handleReselect = useCallback(() => {
+    // 同步清空 completionRef，防止重选瞬间在途 OCR 回调命中旧版本号弹出旧图确认面板
+    completionRef.current = null
     setCompletion(null)
     setSelectionRect(null)
     setDragStart(null)
@@ -475,17 +484,23 @@ export function CaptureSurface() {
     submitFullscreen,
   ])
 
+  const clampViewportPoint = (clientX: number, clientY: number) => ({
+    x: Math.max(0, Math.min(window.innerWidth, clientX)),
+    y: Math.max(0, Math.min(window.innerHeight, clientY)),
+  })
+
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return
     if (ocrPanelMode || busyAction) return
     if (event.target !== event.currentTarget) return
 
-    const point = { x: event.clientX, y: event.clientY }
+    const point = clampViewportPoint(event.clientX, event.clientY)
     try {
       event.currentTarget.setPointerCapture(event.pointerId)
     } catch {
       // ignore unsupported pointer capture
     }
+    completionRef.current = null
     setCompletion(null)
     setAskBoxOpen(false)
     setQuestionText('')
@@ -498,12 +513,20 @@ export function CaptureSurface() {
 
   const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!dragStart) return
-    setSelectionRect(normalizeLocalDragRect(dragStart, { x: event.clientX, y: event.clientY }))
+    const cur = clampViewportPoint(event.clientX, event.clientY)
+    setSelectionRect(normalizeLocalDragRect(dragStart, cur))
   }
 
   const handlePointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!dragStart) return
-    const finalRect = normalizeLocalDragRect(dragStart, { x: event.clientX, y: event.clientY })
+    const curSessionId = sessionRef.current?.sessionId ?? null
+    if (curSessionId && cancelledSessionIdRef.current === curSessionId) {
+      setDragStart(null)
+      setSelectionRect(null)
+      return
+    }
+    const cur = clampViewportPoint(event.clientX, event.clientY)
+    const finalRect = normalizeLocalDragRect(dragStart, cur)
     setDragStart(null)
     if (finalRect.width < 12 || finalRect.height < 12) {
       setSelectionRect(null)

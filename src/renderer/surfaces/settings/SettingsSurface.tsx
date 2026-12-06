@@ -283,6 +283,20 @@ export function SettingsSurface({
       void refreshArchivedConversations()
     })
 
+    // 跨窗口运行时配置变更时（如搜索窗首次选定默认引擎、侧边栏切换主题）刷新最新设置快照，防止整组提交覆写外部变更
+    const unsubscribeRuntimeConfig = window.glossae.on('app:runtimeConfigChanged', () => {
+      if (savingCountRef.current > 0) return
+      void window.glossae
+        .invoke('settings:get')
+        .then((fresh) => {
+          if (!active || savingCountRef.current > 0) return
+          settingsRef.current = fresh
+          setSettings(fresh)
+          onSettingsChanged?.(fresh)
+        })
+        .catch(() => undefined)
+    })
+
     const onFocus = () => {
       void refreshModelUsage()
       void refreshArchivedConversations()
@@ -293,9 +307,10 @@ export function SettingsSurface({
       active = false
       unsubscribe()
       unsubscribeConversations()
+      unsubscribeRuntimeConfig()
       window.removeEventListener('focus', onFocus)
     }
-  }, [showToast, refreshModelUsage, refreshArchivedConversations, selectSection])
+  }, [showToast, refreshModelUsage, refreshArchivedConversations, selectSection, onSettingsChanged])
 
   useEffect(() => {
     let active = true
@@ -370,8 +385,19 @@ export function SettingsSurface({
   }, [locale])
 
   const savePatch = useCallback(
-    (patch: SettingsPatch, successMessage?: string): Promise<boolean> => {
+    (
+      patchOrBuilder: SettingsPatch | ((latest: AppSettingsView) => SettingsPatch | null),
+      successMessage?: string,
+    ): Promise<boolean> => {
       const run = async (): Promise<boolean> => {
+        const latest = settingsRef.current
+        const patch =
+          typeof patchOrBuilder === 'function'
+            ? latest
+              ? patchOrBuilder(latest)
+              : null
+            : patchOrBuilder
+        if (!patch) return false
         savingCountRef.current += 1
         setSaving(true)
         try {
@@ -382,6 +408,10 @@ export function SettingsSurface({
           showToast('success', successMessage ?? t.app.saved)
           return true
         } catch (err) {
+          // 持久化失败时将本地乐观 UI 状态回滚至最后一份服务端确认快照
+          if (settingsRef.current) {
+            setSettings(settingsRef.current)
+          }
           const appErr = err as AppError
           showToast('error', `${appErr.code ?? 'ERROR'}: ${appErr.message ?? '保存失败'}`)
           return false
@@ -392,7 +422,7 @@ export function SettingsSurface({
           }
         }
       }
-      // 串行化设置补丁请求，避免连续快速切换开关时旧响应乱序覆盖新状态
+      // 串行化设置补丁请求，并在每笔任务轮到执行时基于最新 settingsRef.current 现算 patch，杜绝陈旧闭包覆盖与 API Key 误清
       const chained = saveQueueRef.current.then(run, run)
       saveQueueRef.current = chained.catch(() => false)
       return chained
@@ -458,18 +488,9 @@ export function SettingsSurface({
     apiKey?: string
     clearApiKey?: boolean
   }): Promise<boolean> {
-    if (!settings || !editingModal) return false
+    if (!editingModal) return false
 
     const isCreate = editingModal.mode === 'create'
-    const nextProfiles: ModelProfileInput[] = isCreate
-      ? [...settings.profiles.map(toProfileInput), params.profile]
-      : settings.profiles.map((item) =>
-          item.id === params.profile.id ? params.profile : toProfileInput(item),
-        )
-
-    const nextActiveId =
-      isCreate && !settings.activeProfileId ? params.profile.id : settings.activeProfileId
-
     const apiKeyWrites =
       params.clearApiKey === true
         ? [{ profileId: params.profile.id, apiKey: '' }]
@@ -485,27 +506,33 @@ export function SettingsSurface({
         ? `已更新模型：${params.profile.name}`
         : `Updated model: ${params.profile.name}`
 
-    return savePatch(
-      {
+    return savePatch((latest) => {
+      const nextProfiles: ModelProfileInput[] = isCreate
+        ? [...latest.profiles.map(toProfileInput), params.profile]
+        : latest.profiles.map((item) =>
+            item.id === params.profile.id ? params.profile : toProfileInput(item),
+          )
+      const nextActiveId =
+        isCreate && !latest.activeProfileId ? params.profile.id : latest.activeProfileId
+      return {
         profiles: nextProfiles,
         activeProfileId: nextActiveId,
         ...(apiKeyWrites.length > 0 ? { apiKeyWrites } : {}),
-      },
-      toastMsg,
-    )
+      }
+    }, toastMsg)
   }
 
   async function handleDeleteProfile(profile: ModelProfileView): Promise<void> {
-    if (!settings) return
-    const orderedRemaining = buildOrderedModelFailoverChain(
-      settings.profiles.filter((p) => p.id !== profile.id),
-      settings.activeProfileId,
-    )
-    const nextActive = orderedRemaining[0]?.id ?? null
     await savePatch(
-      {
-        profiles: orderedRemaining.map(toProfileInput),
-        activeProfileId: nextActive,
+      (latest) => {
+        const orderedRemaining = buildOrderedModelFailoverChain(
+          latest.profiles.filter((p) => p.id !== profile.id),
+          latest.activeProfileId,
+        )
+        return {
+          profiles: orderedRemaining.map(toProfileInput),
+          activeProfileId: orderedRemaining[0]?.id ?? null,
+        }
       },
       isZh ? `已删除模型：${profile.name}` : `Deleted model: ${profile.name}`,
     )
@@ -566,82 +593,102 @@ export function SettingsSurface({
   }
 
   async function handleToggleInstalledApp(appItem: InstalledAppInfo): Promise<void> {
-    const latest = settingsRef.current
-    if (!latest) return
-    const excluded = latest.excludedApps.some((entry) => matchesExcludedEntry(appItem, entry))
-    const nextList = excluded
-      ? latest.excludedApps.filter((entry) => !matchesExcludedEntry(appItem, entry))
-      : [...latest.excludedApps, appItem.value]
-    await savePatch({ excludedApps: nextList })
+    await savePatch((latest) => {
+      const excluded = latest.excludedApps.some((entry) => matchesExcludedEntry(appItem, entry))
+      const nextList = excluded
+        ? latest.excludedApps.filter((entry) => !matchesExcludedEntry(appItem, entry))
+        : [...latest.excludedApps, appItem.value]
+      return { excludedApps: nextList }
+    })
   }
 
   async function handleAddCustomExcludedFromQuery(raw: string): Promise<void> {
-    const latest = settingsRef.current
-    if (!latest) return
     const trimmed = raw.trim()
     if (!trimmed) return
-    if (latest.excludedApps.some((item) => item.toLowerCase() === trimmed.toLowerCase())) {
+    let duplicate = false
+    const ok = await savePatch((latest) => {
+      if (latest.excludedApps.some((item) => item.toLowerCase() === trimmed.toLowerCase())) {
+        duplicate = true
+        return null
+      }
+      return { excludedApps: [...latest.excludedApps, trimmed] }
+    })
+    if (duplicate) {
       showToast('error', isZh ? `「${trimmed}」已在排除列表中` : `"${trimmed}" is already excluded`)
       return
     }
-    const ok = await savePatch({ excludedApps: [...latest.excludedApps, trimmed] })
     if (ok) {
       setExcludedAppQuery('')
     }
   }
 
   async function handleRemoveExcludedApp(appName: string): Promise<void> {
-    const latest = settingsRef.current
-    if (!latest) return
-    await savePatch({
+    await savePatch((latest) => ({
       excludedApps: latest.excludedApps.filter((item) => item !== appName),
-    })
+    }))
   }
 
   async function handleToggleOcrLanguage(langCode: string): Promise<void> {
-    if (!settings) return
-    const exists = settings.context.ocrLanguages.includes(langCode)
-    const next = exists
-      ? settings.context.ocrLanguages.filter((item) => item !== langCode)
-      : [...settings.context.ocrLanguages, langCode]
-    if (next.length === 0) {
-      showToast('error', isZh ? '至少保留一种 OCR 识别语言' : 'Keep at least one OCR language')
-      return
-    }
-    await savePatch({
-      context: {
-        ...settings.context,
-        ocrLanguages: next,
-      },
+    let emptyBlocked = false
+    await savePatch((latest) => {
+      const exists = latest.context.ocrLanguages.includes(langCode)
+      const next = exists
+        ? latest.context.ocrLanguages.filter((item) => item !== langCode)
+        : [...latest.context.ocrLanguages, langCode]
+      if (next.length === 0) {
+        emptyBlocked = true
+        return null
+      }
+      return {
+        context: {
+          ...latest.context,
+          ocrLanguages: next,
+        },
+      }
     })
+    if (emptyBlocked) {
+      showToast('error', isZh ? '至少保留一种 OCR 识别语言' : 'Keep at least one OCR language')
+    }
   }
 
   async function handleRequestPermission(kind: 'accessibility' | 'screen'): Promise<void> {
-    const next = await window.glossae.invoke('permission:request', { kind })
-    setPermissions(next)
+    try {
+      const next = await window.glossae.invoke('permission:request', { kind })
+      setPermissions(next)
+    } catch {
+      // ignore permission request errors
+    }
   }
 
   async function handleRefreshPermissions(): Promise<void> {
-    const next = await window.glossae.invoke('permission:status')
-    setPermissions(next)
-    showToast(
-      'success',
-      isZh
-        ? '已刷新系统权限状态（若刚勾选辅助功能未立即生效，重启应用即可）'
-        : 'Permission status refreshed',
-    )
+    try {
+      const next = await window.glossae.invoke('permission:status')
+      setPermissions(next)
+      showToast(
+        'success',
+        isZh
+          ? '已刷新系统权限状态（若刚勾选辅助功能未立即生效，重启应用即可）'
+          : 'Permission status refreshed',
+      )
+    } catch {
+      // ignore refresh errors
+    }
   }
 
   async function handlePickVault(): Promise<void> {
-    if (!settings) return
-    const res = await window.glossae.invoke('dialog:pickDirectory', { purpose: 'obsidianVault' })
-    if (res.path) {
-      await savePatch({
-        knowledge: {
-          ...settings.knowledge,
-          obsidian: { ...settings.knowledge.obsidian, vaultPath: res.path },
-        },
-      })
+    try {
+      const res = await window.glossae.invoke('dialog:pickDirectory', { purpose: 'obsidianVault' })
+      if (res.path) {
+        const pickedPath = res.path
+        await savePatch((latest) => ({
+          knowledge: {
+            ...latest.knowledge,
+            obsidian: { ...latest.knowledge.obsidian, vaultPath: pickedPath },
+          },
+        }))
+      }
+    } catch {
+      // ignore directory picker errors
     }
   }
 
@@ -1787,14 +1834,16 @@ export function SettingsSurface({
                     ]}
                     onChange={(val) => {
                       const mode = val as 'off' | 'builtin' | 'native'
-                      const { apiKeyLastFour: _last, ...restWs } = settings.search.webSearch
-                      void _last
-                      void savePatch({
-                        search: {
-                          engines: settings.search.engines,
-                          activeEngineId: settings.search.activeEngineId,
-                          webSearch: { ...restWs, mode },
-                        },
+                      void savePatch((latest) => {
+                        const { apiKeyLastFour: _last, ...restWs } = latest.search.webSearch
+                        void _last
+                        return {
+                          search: {
+                            engines: latest.search.engines,
+                            activeEngineId: latest.search.activeEngineId,
+                            webSearch: { ...restWs, mode },
+                          },
+                        }
                       })
                     }}
                   />
@@ -1820,14 +1869,16 @@ export function SettingsSurface({
                     ]}
                     onChange={(val) => {
                       const trigger = val as 'manual' | 'auto'
-                      const { apiKeyLastFour: _last, ...restWs } = settings.search.webSearch
-                      void _last
-                      void savePatch({
-                        search: {
-                          engines: settings.search.engines,
-                          activeEngineId: settings.search.activeEngineId,
-                          webSearch: { ...restWs, trigger },
-                        },
+                      void savePatch((latest) => {
+                        const { apiKeyLastFour: _last, ...restWs } = latest.search.webSearch
+                        void _last
+                        return {
+                          search: {
+                            engines: latest.search.engines,
+                            activeEngineId: latest.search.activeEngineId,
+                            webSearch: { ...restWs, trigger },
+                          },
+                        }
                       })
                     }}
                   />
@@ -1840,14 +1891,17 @@ export function SettingsSurface({
                     type="checkbox"
                     checked={settings.search.webSearch.fallbackToBuiltin}
                     onChange={(e) => {
-                      const { apiKeyLastFour: _last, ...restWs } = settings.search.webSearch
-                      void _last
-                      void savePatch({
-                        search: {
-                          engines: settings.search.engines,
-                          activeEngineId: settings.search.activeEngineId,
-                          webSearch: { ...restWs, fallbackToBuiltin: e.target.checked },
-                        },
+                      const checked = e.target.checked
+                      void savePatch((latest) => {
+                        const { apiKeyLastFour: _last, ...restWs } = latest.search.webSearch
+                        void _last
+                        return {
+                          search: {
+                            engines: latest.search.engines,
+                            activeEngineId: latest.search.activeEngineId,
+                            webSearch: { ...restWs, fallbackToBuiltin: checked },
+                          },
+                        }
                       })
                     }}
                   />
@@ -1897,14 +1951,16 @@ export function SettingsSurface({
                         ]}
                         onChange={(val) => {
                           const provider = val as 'duckduckgo' | 'searxng' | 'tavily' | 'brave'
-                          const { apiKeyLastFour: _last, ...restWs } = settings.search.webSearch
-                          void _last
-                          void savePatch({
-                            search: {
-                              engines: settings.search.engines,
-                              activeEngineId: settings.search.activeEngineId,
-                              webSearch: { ...restWs, provider },
-                            },
+                          void savePatch((latest) => {
+                            const { apiKeyLastFour: _last, ...restWs } = latest.search.webSearch
+                            void _last
+                            return {
+                              search: {
+                                engines: latest.search.engines,
+                                activeEngineId: latest.search.activeEngineId,
+                                webSearch: { ...restWs, provider },
+                              },
+                            }
                           })
                         }}
                       />
@@ -1922,14 +1978,16 @@ export function SettingsSurface({
                         ]}
                         onChange={(val) => {
                           const maxResults = Number(val)
-                          const { apiKeyLastFour: _last, ...restWs } = settings.search.webSearch
-                          void _last
-                          void savePatch({
-                            search: {
-                              engines: settings.search.engines,
-                              activeEngineId: settings.search.activeEngineId,
-                              webSearch: { ...restWs, maxResults },
-                            },
+                          void savePatch((latest) => {
+                            const { apiKeyLastFour: _last, ...restWs } = latest.search.webSearch
+                            void _last
+                            return {
+                              search: {
+                                engines: latest.search.engines,
+                                activeEngineId: latest.search.activeEngineId,
+                                webSearch: { ...restWs, maxResults },
+                              },
+                            }
                           })
                         }}
                       />
@@ -1958,14 +2016,17 @@ export function SettingsSurface({
                           })
                         }}
                         onBlur={(e) => {
-                          const { apiKeyLastFour: _last, ...restWs } = settings.search.webSearch
-                          void _last
-                          void savePatch({
-                            search: {
-                              engines: settings.search.engines,
-                              activeEngineId: settings.search.activeEngineId,
-                              webSearch: { ...restWs, searxngBaseUrl: e.target.value.trim() },
-                            },
+                          const nextUrl = e.target.value.trim()
+                          void savePatch((latest) => {
+                            const { apiKeyLastFour: _last, ...restWs } = latest.search.webSearch
+                            void _last
+                            return {
+                              search: {
+                                engines: latest.search.engines,
+                                activeEngineId: latest.search.activeEngineId,
+                                webSearch: { ...restWs, searxngBaseUrl: nextUrl },
+                              },
+                            }
                           })
                         }}
                       />
@@ -2125,16 +2186,17 @@ export function SettingsSurface({
                     type="checkbox"
                     checked={engine.enabled}
                     aria-label={engine.name}
-                    onChange={(e) =>
-                      void savePatch({
+                    onChange={(e) => {
+                      const checked = e.target.checked
+                      void savePatch((latest) => ({
                         search: {
-                          engines: settings.search.engines.map((item) =>
-                            item.id === engine.id ? { ...item, enabled: e.target.checked } : item,
+                          engines: latest.search.engines.map((item) =>
+                            item.id === engine.id ? { ...item, enabled: checked } : item,
                           ),
-                          activeEngineId: settings.search.activeEngineId,
+                          activeEngineId: latest.search.activeEngineId,
                         },
-                      })
-                    }
+                      }))
+                    }}
                   />
                   <div>
                     <strong>{engine.name}</strong>

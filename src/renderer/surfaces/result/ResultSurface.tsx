@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { extractStreamingAnswerPreview, formatReadableAnswerText } from '@contracts/facade'
 import type {
   AiStartedPayload,
@@ -517,16 +517,28 @@ export function ResultSurface() {
     document.documentElement.lang = locale
   }, [locale])
 
+  const retryingRef = useRef(false)
+
+  const handleClosePanel = useCallback((requestId: string) => {
+    // 面板关闭即刻清空渲染态中的截图 preview DataURL 与轮次缓存，释放隐藏窗口常驻位图内存
+    setOpenPayload(null)
+    setTurns([])
+    setActiveDraft(null)
+    activeDraftIdRef.current = null
+    setSinkReport(null)
+    void window.glossae.invoke('result:close', { requestId }).catch(() => undefined)
+  }, [])
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape' && openPayload) {
-        void window.glossae.invoke('result:close', { requestId: openPayload.requestId })
+        handleClosePanel(openPayload.requestId)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [openPayload])
+  }, [openPayload, handleClosePanel])
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
@@ -614,11 +626,21 @@ export function ResultSurface() {
 
   async function handleCancel(): Promise<void> {
     if (!openPayload) return
-    await window.glossae.invoke('ai:cancel', { requestId: openPayload.requestId })
+    const targetId = openPayload.requestId
+    try {
+      await window.glossae.invoke('ai:cancel', { requestId: targetId })
+    } catch (err) {
+      const appErr = err as AppError
+      setTurns((prev) =>
+        prev.map((item) => (item.requestId === targetId ? { ...item, streaming: false } : item)),
+      )
+      showToast(appErr.message || (isZh ? '取消生成失败' : 'Failed to cancel'))
+    }
   }
 
   async function handleRetry(options?: { enableWebSearch?: boolean }): Promise<void> {
-    if (!openPayload) return
+    if (!openPayload || retryingRef.current) return
+    retryingRef.current = true
     const targetId = openPayload.requestId
     if (savedAutoCloseTimerRef.current !== null) {
       window.clearTimeout(savedAutoCloseTimerRef.current)
@@ -653,12 +675,15 @@ export function ResultSurface() {
           : {}),
       })
     } catch (err) {
+      if (currentRequestIdRef.current !== targetId) return
       const appErr = err as AppError
       setTurns((prev) =>
         prev.map((item) =>
           item.requestId === targetId ? { ...item, error: appErr, streaming: false } : item,
         ),
       )
+    } finally {
+      retryingRef.current = false
     }
   }
 
@@ -773,17 +798,21 @@ export function ResultSurface() {
   async function handleCreateRevisionAndReview(): Promise<void> {
     if (!openPayload || creatingRevisionRef.current) return
     creatingRevisionRef.current = true
+    const targetReqId = openPayload.requestId
     const prevDraftId = activeDraftIdRef.current
     userOpenedReviewRef.current = true
     try {
       const { draftId } = await window.glossae.invoke('draft:createRevision', {
-        requestId: openPayload.requestId,
+        requestId: targetReqId,
       })
+      if (currentRequestIdRef.current !== targetReqId) return
       activeDraftIdRef.current = draftId
       await window.glossae.invoke('draft:open', { draftId })
     } catch (err) {
-      activeDraftIdRef.current = prevDraftId
-      userOpenedReviewRef.current = false
+      if (currentRequestIdRef.current === targetReqId) {
+        activeDraftIdRef.current = prevDraftId
+        userOpenedReviewRef.current = false
+      }
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '更新术语草稿失败' : 'Failed to update term draft'))
     } finally {
@@ -976,9 +1005,7 @@ export function ResultSurface() {
               type="button"
               className={styles.closeBtn}
               aria-label={isZh ? '关闭面板' : 'Close panel'}
-              onClick={() =>
-                void window.glossae.invoke('result:close', { requestId: openPayload.requestId })
-              }
+              onClick={() => handleClosePanel(openPayload.requestId)}
             >
               ×
             </button>
@@ -1473,8 +1500,11 @@ export function ResultSurface() {
                             </span>
                           </summary>
                           <ul className={styles.webSourcesList}>
-                            {turn.answer.webSources.map((source) => (
-                              <li key={source.url} className={styles.webSourceItem}>
+                            {turn.answer.webSources.map((source, sourceIdx) => (
+                              <li
+                                key={`${source.url}-${sourceIdx}`}
+                                className={styles.webSourceItem}
+                              >
                                 <button
                                   type="button"
                                   className={styles.webSourceLink}

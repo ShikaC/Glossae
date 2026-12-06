@@ -1,4 +1,5 @@
 import { WINDOW_SURFACES, type WindowSurface } from '@contracts/channels'
+import { ErrorBoundary } from '@renderer/components/ErrorBoundary'
 import { CaptureSurface } from '@renderer/surfaces/capture/CaptureSurface'
 import { KnowledgeSurface } from '@renderer/surfaces/knowledge/KnowledgeSurface'
 import { ResultSurface } from '@renderer/surfaces/result/ResultSurface'
@@ -19,26 +20,24 @@ function resolveSurfaceFromQuery(): WindowSurface {
 
 export function App() {
   const surface = resolveSurfaceFromQuery()
-  if (surface === 'settings') {
-    return <WorkspaceSurface />
-  }
-  if (surface === 'toolbar') {
-    return <ToolbarSurface />
-  }
-  if (surface === 'result') {
-    return <ResultSurface />
-  }
-  if (surface === 'search') {
-    return <SearchSurface />
-  }
-  if (surface === 'capture') {
-    return <CaptureSurface />
-  }
-  if (surface === 'knowledge') {
-    return <KnowledgeSurface />
-  }
-  if (surface === 'review') {
-    return <ReviewSurface />
-  }
-  return <RuntimeSkeletonSurface surface={surface} />
+  const content =
+    surface === 'settings' ? (
+      <WorkspaceSurface />
+    ) : surface === 'toolbar' ? (
+      <ToolbarSurface />
+    ) : surface === 'result' ? (
+      <ResultSurface />
+    ) : surface === 'search' ? (
+      <SearchSurface />
+    ) : surface === 'capture' ? (
+      <CaptureSurface />
+    ) : surface === 'knowledge' ? (
+      <KnowledgeSurface />
+    ) : surface === 'review' ? (
+      <ReviewSurface />
+    ) : (
+      <RuntimeSkeletonSurface surface={surface} />
+    )
+
+  return <ErrorBoundary surfaceName={surface}>{content}</ErrorBoundary>
 }

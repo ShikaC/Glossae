@@ -148,21 +148,32 @@ export function ReviewSurface() {
     setFieldError(null)
   }, [])
 
-  const loadDuplicateEntry = useCallback(async (entryId: string | null) => {
-    if (!entryId) {
-      setDuplicateEntry(null)
-      return
-    }
-    try {
-      const entry = await window.glossae.invoke('knowledge:getEntry', { entryId })
-      setDuplicateEntry(entry)
-    } catch {
-      setDuplicateEntry(null)
-    }
-  }, [])
+  const loadSeqRef = useRef(0)
+  const actionBusyRef = useRef(false)
+
+  const loadDuplicateEntry = useCallback(
+    async (entryId: string | null, expectedDraftId: string) => {
+      if (!entryId) {
+        if (activeDraftIdRef.current === expectedDraftId) {
+          setDuplicateEntry(null)
+        }
+        return
+      }
+      try {
+        const entry = await window.glossae.invoke('knowledge:getEntry', { entryId })
+        if (activeDraftIdRef.current !== expectedDraftId) return
+        setDuplicateEntry(entry)
+      } catch {
+        if (activeDraftIdRef.current !== expectedDraftId) return
+        setDuplicateEntry(null)
+      }
+    },
+    [],
+  )
 
   const loadDraft = useCallback(
     async (draftId: string) => {
+      const seq = ++loadSeqRef.current
       // 打开新草稿时取消上一条审核完成触发的延迟自动关闭，并关闭残留的丢弃确认框，避免误操作新草稿
       clearAutoCloseTimer()
       setConfirmRejectOpen(false)
@@ -175,6 +186,8 @@ export function ReviewSurface() {
           await persistDraftEditsRef.current().catch(() => null)
         }
       }
+      // 刷盘期间若已有更新的 loadDraft(C) 触发，直接放弃旧请求避免将窗口覆写回旧草稿
+      if (loadSeqRef.current !== seq) return
       activeDraftIdRef.current = draftId
       saveSeqRef.current += 1
       setLoading(true)
@@ -184,16 +197,16 @@ export function ReviewSurface() {
           window.glossae.invoke('draft:get', { draftId }),
           window.glossae.invoke('knowledge:getSinkStatus', { draftId }),
         ])
-        if (activeDraftIdRef.current !== draftId) return
+        if (loadSeqRef.current !== seq || activeDraftIdRef.current !== draftId) return
         applyDraftToForm(loadedDraft)
         setSinkReport(report)
-        await loadDuplicateEntry(loadedDraft.duplicateOf)
+        await loadDuplicateEntry(loadedDraft.duplicateOf, draftId)
       } catch (err) {
-        if (activeDraftIdRef.current !== draftId) return
+        if (loadSeqRef.current !== seq || activeDraftIdRef.current !== draftId) return
         const appErr = err as AppError
         setLoadError(appErr.message || '加载草稿失败')
       } finally {
-        if (activeDraftIdRef.current === draftId) {
+        if (loadSeqRef.current === seq && activeDraftIdRef.current === draftId) {
           setLoading(false)
         }
       }
@@ -327,7 +340,7 @@ export function ReviewSurface() {
           setMergeMode(updated.mergeMode)
           setDirty(false)
           dirtyRef.current = false
-          await loadDuplicateEntry(updated.duplicateOf)
+          await loadDuplicateEntry(updated.duplicateOf, targetDraftId)
           return updated
         } catch (err) {
           if (activeDraftIdRef.current === targetDraftId) {
@@ -373,8 +386,9 @@ export function ReviewSurface() {
   }, [dirty])
 
   async function handleApprove(): Promise<void> {
-    if (!draft || draft.status !== 'draft') return
+    if (!draft || draft.status !== 'draft' || actionBusyRef.current) return
     const targetDraftId = draft.id
+    actionBusyRef.current = true
     setBusy(true)
     setFieldError(null)
     try {
@@ -429,14 +443,16 @@ export function ReviewSurface() {
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '确认写入失败' : 'Approve failed'))
     } finally {
+      actionBusyRef.current = false
       setBusy(false)
     }
   }
 
   async function handleReject(): Promise<void> {
-    if (!draft) return
+    if (!draft || actionBusyRef.current) return
     const targetDraftId = draft.id
     const wasEditingExisting = Boolean(draft.editingEntryId)
+    actionBusyRef.current = true
     setBusy(true)
     try {
       const updated = await window.glossae.invoke('draft:reject', { draftId: targetDraftId })
@@ -458,22 +474,25 @@ export function ReviewSurface() {
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '操作失败' : 'Action failed'))
     } finally {
+      actionBusyRef.current = false
       setBusy(false)
     }
   }
 
   async function handleRetrySink(): Promise<void> {
-    if (!sinkReport) return
+    if (!sinkReport || !draft || actionBusyRef.current) return
+    const targetDraftId = draft.id
+    actionBusyRef.current = true
     setBusy(true)
     try {
       const report = await window.glossae.invoke('knowledge:retrySink', {
         entryId: sinkReport.entryId,
       })
+      if (activeDraftIdRef.current !== targetDraftId) return
       setSinkReport(report)
-      if (draft) {
-        const latest = await window.glossae.invoke('draft:get', { draftId: draft.id })
-        setDraft(latest)
-      }
+      const latest = await window.glossae.invoke('draft:get', { draftId: targetDraftId })
+      if (activeDraftIdRef.current !== targetDraftId) return
+      setDraft(latest)
       const allOk = report.results.every((r) => r.status === 'ok')
       showToast(
         allOk
@@ -488,26 +507,33 @@ export function ReviewSurface() {
         scheduleAutoClose(180)
       }
     } catch (err) {
+      if (activeDraftIdRef.current !== targetDraftId) return
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '重试失败' : 'Retry failed'))
     } finally {
+      actionBusyRef.current = false
       setBusy(false)
     }
   }
 
   async function handleStopRetry(): Promise<void> {
-    if (!sinkReport) return
+    if (!sinkReport || !draft || actionBusyRef.current) return
+    const targetDraftId = draft.id
+    actionBusyRef.current = true
     setBusy(true)
     try {
       const report = await window.glossae.invoke('knowledge:stopRetry', {
         entryId: sinkReport.entryId,
       })
+      if (activeDraftIdRef.current !== targetDraftId) return
       setSinkReport(report)
       showToast(isZh ? '已停止重试，已写入的 JSONL 条目已保留' : 'Retry stopped')
     } catch (err) {
+      if (activeDraftIdRef.current !== targetDraftId) return
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '停止重试失败' : 'Stop retry failed'))
     } finally {
+      actionBusyRef.current = false
       setBusy(false)
     }
   }
