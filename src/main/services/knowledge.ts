@@ -258,7 +258,6 @@ export class KnowledgeService {
    */
   createAutoDraft(input: CreateDraftInput): DraftEntryView {
     this.ensureInitialized()
-    this.ensureDraftCapacityForNew()
 
     const sanitizedAnswer = stripOcrTextFromAnswer(input.answer)
     const initialReview = buildInitialDraftReview({
@@ -282,17 +281,22 @@ export class KnowledgeService {
       : initialReview
 
     const nowIso = this.now().toISOString()
-    // 若同一 sourceRequestId 已有未提交的 draft 状态自动草稿（如“联网查证”重跑首轮），原地刷新避免重复入队
+    // 仅当 sourceRequestId 非空且已有未提交 draft 自动草稿时原地刷新；先判复用再检满队容量
     let existingAutoDraft: DraftEntry | null = null
-    for (const candidate of this.drafts.values()) {
-      if (
-        candidate.sourceRequestId === input.sourceRequestId &&
-        candidate.draftKind === 'auto' &&
-        candidate.status === 'draft'
-      ) {
-        existingAutoDraft = candidate
-        break
+    if (input.sourceRequestId) {
+      for (const candidate of this.drafts.values()) {
+        if (
+          candidate.sourceRequestId === input.sourceRequestId &&
+          candidate.draftKind === 'auto' &&
+          candidate.status === 'draft'
+        ) {
+          existingAutoDraft = candidate
+          break
+        }
       }
+    }
+    if (!existingAutoDraft) {
+      this.ensureDraftCapacityForNew()
     }
 
     const draft: DraftEntry = {
@@ -492,7 +496,28 @@ export class KnowledgeService {
     const duplicate = normalizeTerm(term)
       ? this.findEntryByDedupeKey(buildDedupeKey(term, domain))
       : null
-    const mergeMode: MergeMode = input.mergeMode ?? (duplicate ? 'merge' : 'create')
+    // 禁止产生 mergeMode: 'merge' 但 duplicateOf: null 的非法草稿
+    const mergeMode: MergeMode = duplicate ? (input.mergeMode ?? 'merge') : 'create'
+
+    const reviewError = validateDraftReview({
+      draftId: '__manual__',
+      review: {
+        term,
+        domain,
+        ...(site !== null ? { site } : {}),
+        coreMeaning,
+        keyPoints,
+        evidenceQuote,
+      },
+      mergeMode,
+      duplicateOf: duplicate ? duplicate.id : null,
+      duplicateEntryDomain: duplicate ? duplicate.domain : null,
+    })
+    if (reviewError) {
+      throw new GlossaeError('E_REVIEW_INVALID', reviewError.message, {
+        details: { fieldError: reviewError },
+      })
+    }
 
     const displayAnswer: Omit<AnswerPayload, 'ocrText'> = {
       title: term || '未命名术语',
@@ -986,12 +1011,44 @@ export class KnowledgeService {
 
     const knowledgeSettings = this.settingsService.getKnowledgeSettings()
     if (knowledgeSettings.sqlite.enabled) {
-      const opened = this.sqliteIndex.open()
+      let opened = this.sqliteIndex.open()
       if (!opened.ok) {
-        throw new GlossaeError('E_SINK_WRITE_FAILED', '无法打开 SQLite 索引数据库')
+        opened = this.sqliteIndex.resetCorruptDatabase()
       }
-      this.sqliteIndex.rebuild(Array.from(this.entries.values()))
+      if (!opened.ok) {
+        throw new GlossaeError('E_SINK_WRITE_FAILED', '无法打开或重建 SQLite 索引数据库')
+      }
+      const allEntries = Array.from(this.entries.values())
+      try {
+        this.sqliteIndex.rebuild(allEntries)
+      } catch {
+        const recovered = this.sqliteIndex.resetCorruptDatabase()
+        if (!recovered.ok) {
+          throw new GlossaeError('E_SINK_WRITE_FAILED', 'SQLite 索引损坏且重建失败')
+        }
+        this.sqliteIndex.rebuild(allEntries)
+      }
       this.lastRebuiltAt = this.now().toISOString()
+
+      // 全量重建成功后，将挂起中的 sqlite 失败目标收敛为 ok，推进对应草稿状态
+      let retryChanged = false
+      for (const [entryId, record] of Array.from(this.retryRecords.entries())) {
+        const sqliteTarget = record.targets.find((t) => t.sink === 'sqlite')
+        if (sqliteTarget && sqliteTarget.status !== 'ok' && this.entries.has(entryId)) {
+          sqliteTarget.status = 'ok'
+          delete sqliteTarget.code
+          record.updatedAt = this.now().toISOString()
+          retryChanged = true
+          if (record.targets.every((t) => t.status === 'ok')) {
+            this.transitionDraftAfterSinks(record.draftId, 'written')
+            this.retryRecords.delete(entryId)
+          }
+          this.onSinkStatus?.(this.buildSinkReport(record))
+        }
+      }
+      if (retryChanged) {
+        this.persistSinkRetrySafe()
+      }
     } else {
       this.lastRebuiltAt = this.now().toISOString()
     }
@@ -1009,13 +1066,29 @@ export class KnowledgeService {
     }
   }
 
+  private backupFileBeforeRepair(filePath: string, prefix: string): boolean {
+    try {
+      if (!fs.existsSync(filePath)) return true
+      const ts = this.now().toISOString().replace(/[:.]/g, '-')
+      const backupPath = path.join(path.dirname(filePath), `${prefix}.corrupt-${ts}.jsonl`)
+      fs.copyFileSync(filePath, backupPath)
+      return true
+    } catch {
+      return false
+    }
+  }
+
   private loadGlossaryFromDisk(): void {
     const read = readJsonlLatestWinsSync(this.glossaryPath, isValidGlossaryRecord)
     this.entries = read.items
     this.jsonlOk = read.corruptLines === 0
     if (read.ignoredTrailingHalfLine) {
-      // 立即修复尾部崩溃半行，防止后续 appendJsonlLineSync 紧贴残缺行导致新词条损坏丢失
-      this.rewriteGlossaryAtomically()
+      // 若同时存在中间损坏行，先留存备份再重写，防止可抢救损坏记录被无备份擦除
+      const safeToRewrite =
+        read.corruptLines === 0 || this.backupFileBeforeRepair(this.glossaryPath, 'glossary')
+      if (safeToRewrite) {
+        this.rewriteGlossaryAtomically()
+      }
     }
     if (read.corruptLines > 0) {
       this.logger?.error('knowledge', {
@@ -1030,7 +1103,11 @@ export class KnowledgeService {
     this.drafts = read.items
     this.draftStoreOk = read.corruptLines === 0
     if (read.ignoredTrailingHalfLine) {
-      this.rewriteDraftsAtomically()
+      const safeToRewrite =
+        read.corruptLines === 0 || this.backupFileBeforeRepair(this.draftsPath, 'drafts')
+      if (safeToRewrite) {
+        this.rewriteDraftsAtomically()
+      }
     }
     if (read.corruptLines > 0) {
       this.logger?.error('knowledge', {
@@ -1046,7 +1123,10 @@ export class KnowledgeService {
       this.sqliteIndex.close()
       return
     }
-    const opened = this.sqliteIndex.open()
+    let opened = this.sqliteIndex.open()
+    if (!opened.ok) {
+      opened = this.sqliteIndex.resetCorruptDatabase()
+    }
     if (!opened.ok) {
       this.logger?.warn('knowledge', {
         code: 'E_SINK_WRITE_FAILED',
@@ -1054,11 +1134,21 @@ export class KnowledgeService {
       })
       return
     }
-    if (opened.needsRebuild || (this.entries.size > 0 && this.sqliteIndex.count() === 0)) {
+    if (opened.needsRebuild || this.sqliteIndex.count() !== this.entries.size) {
       try {
         this.sqliteIndex.rebuild(Array.from(this.entries.values()))
         this.lastRebuiltAt = this.now().toISOString()
       } catch {
+        const recovered = this.sqliteIndex.resetCorruptDatabase()
+        if (recovered.ok) {
+          try {
+            this.sqliteIndex.rebuild(Array.from(this.entries.values()))
+            this.lastRebuiltAt = this.now().toISOString()
+            return
+          } catch {
+            // fall through to close
+          }
+        }
         this.sqliteIndex.close()
       }
     }
@@ -1358,14 +1448,15 @@ export class KnowledgeService {
     // 1. 先将 approved 草稿（含冻结目标集合）持久化到 drafts.jsonl
     this.persistDraftAppend(approvedDraft)
 
-    // 2. 在首个目标写入前生成 sink-retry 意图；若存在同一 entryId 的旧未完成记录，
-    // 仅在新快照成功写入 JSONL 真相源后再收敛旧草稿状态，避免新 JSONL 失败时过早把旧草稿标成 written。
+    // 2. 在首个目标写入前生成 sink-retry 意图；保留同 entryId 的旧未完成记录用于 JSONL 失败时回滚，
+    // 防止新草稿 JSONL 失败后吞掉旧 partial 草稿的重试记录制造僵尸草稿。
     const supersededRetry = this.retryRecords.get(snapshot.id)
     const supersededDraft =
       supersededRetry && supersededRetry.draftId !== approvedDraft.id
         ? {
             draftId: supersededRetry.draftId,
             oldJsonlOk: supersededRetry.targets.find((t) => t.sink === 'jsonl')?.status === 'ok',
+            previousRetry: supersededRetry,
           }
         : undefined
     const retryRecord: SinkRetryRecord = {
@@ -1381,7 +1472,7 @@ export class KnowledgeService {
       updatedAt: nowIso,
     }
     this.retryRecords.set(retryRecord.entryId, retryRecord)
-    this.persistSinkRetryAtomically()
+    this.persistSinkRetrySafe()
 
     // 3. 按 jsonl → obsidian → sqlite 严格顺序执行写入
     return this.executeSinkPipeline(retryRecord, {
@@ -1390,11 +1481,25 @@ export class KnowledgeService {
     })
   }
 
+  private persistSinkRetrySafe(): boolean {
+    try {
+      this.persistSinkRetryAtomically()
+      return true
+    } catch (err) {
+      this.sinkRetryOk = false
+      this.logger?.warn('knowledge', {
+        code: 'E_SINK_WRITE_FAILED',
+        message: `持久化 sink-retry.json 失败：${err instanceof Error ? err.message : String(err)}`,
+      })
+      return false
+    }
+  }
+
   private executeSinkPipeline(
     record: SinkRetryRecord,
     options: {
       includeBlocked: boolean
-      supersededDraft?: { draftId: string; oldJsonlOk: boolean }
+      supersededDraft?: { draftId: string; oldJsonlOk: boolean; previousRetry?: SinkRetryRecord }
     },
   ): SinkReport {
     const { entryId } = record
@@ -1422,7 +1527,11 @@ export class KnowledgeService {
           jsonlTarget.status = 'failed'
           jsonlTarget.code = 'E_SINK_WRITE_FAILED'
           record.updatedAt = this.now().toISOString()
-          this.persistSinkRetryAtomically()
+          // 若覆盖了同词条已有 partial 旧草稿的重试记录，恢复旧记录归属避免制造永久僵尸 partial 草稿
+          if (options.supersededDraft?.previousRetry && options.supersededDraft.oldJsonlOk) {
+            this.retryRecords.set(entryId, options.supersededDraft.previousRetry)
+          }
+          this.persistSinkRetrySafe()
           this.transitionDraftAfterSinks(record.draftId, 'failed')
           this.logger?.error('knowledge', {
             code: 'E_SINK_WRITE_FAILED',
@@ -1435,7 +1544,7 @@ export class KnowledgeService {
           return failedReport
         }
         record.updatedAt = this.now().toISOString()
-        this.persistSinkRetryAtomically()
+        this.persistSinkRetrySafe()
         if (options.supersededDraft) {
           this.transitionDraftAfterSinks(
             options.supersededDraft.draftId,
@@ -1452,8 +1561,16 @@ export class KnowledgeService {
         if (target.status === 'ok') continue
         if (target.status === 'blocked' && !options.includeBlocked) continue
 
-        target.attempts += 1
         if (target.sink === 'obsidian') {
+          if (!knowledgeSettings.obsidian.enabled) {
+            // 用户已停用 Obsidian 同步，不再写入并直接跳过该派生目标
+            target.status = 'ok'
+            delete target.code
+            record.updatedAt = this.now().toISOString()
+            this.persistSinkRetrySafe()
+            continue
+          }
+          target.attempts += 1
           try {
             this.writeObsidianEntryFn(record.snapshot, knowledgeSettings.obsidian)
             target.status = 'ok'
@@ -1469,6 +1586,15 @@ export class KnowledgeService {
             })
           }
         } else if (target.sink === 'sqlite') {
+          if (!knowledgeSettings.sqlite.enabled) {
+            // 用户已停用 SQLite 索引，禁止通过重试路径静默重开数据库
+            target.status = 'ok'
+            delete target.code
+            record.updatedAt = this.now().toISOString()
+            this.persistSinkRetrySafe()
+            continue
+          }
+          target.attempts += 1
           try {
             this.upsertSqliteEntryFn(record.snapshot)
             target.status = 'ok'
@@ -1483,7 +1609,7 @@ export class KnowledgeService {
           }
         }
         record.updatedAt = this.now().toISOString()
-        this.persistSinkRetryAtomically()
+        this.persistSinkRetrySafe()
       }
 
       const allOk = record.targets.every((t) => t.status === 'ok')
@@ -1491,7 +1617,7 @@ export class KnowledgeService {
         // 6.7.4：全部成功后先将草稿迁移为 written，再删除 sink-retry 记录
         this.transitionDraftAfterSinks(record.draftId, 'written')
         this.retryRecords.delete(entryId)
-        this.persistSinkRetryAtomically()
+        this.persistSinkRetrySafe()
       } else {
         this.transitionDraftAfterSinks(record.draftId, 'partial')
       }

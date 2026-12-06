@@ -108,6 +108,11 @@ export class CaptureService {
   private readonly logger?: StructuredLogger
   private readonly captureSettleMs: number
   private active: ActiveCaptureRecord | null = null
+  /** 已进入结果面板会话的降级 OCR 内存快照（按 sessionId 隔离，面板关闭调用 releaseSession 时立即释放） */
+  private readonly panelFallbackSnapshots = new Map<
+    string,
+    { pngDataUrl: string; ocrText: string | null }
+  >()
   private startSeq = 0
 
   constructor(options: CaptureServiceOptions) {
@@ -131,7 +136,9 @@ export class CaptureService {
   }
 
   hasActiveSession(sessionId: string): boolean {
-    return this.active?.session.sessionId === sessionId
+    return (
+      this.active?.session.sessionId === sessionId || this.panelFallbackSnapshots.has(sessionId)
+    )
   }
 
   /**
@@ -260,6 +267,10 @@ export class CaptureService {
       throw new GlossaeError('E_CAPTURE_FAILED', '截图会话已进入解释阶段，无法重新框选', {
         retryable: false,
       })
+    }
+    // 拦截并发重入，防止上一轮提前恢复覆盖层可见性导致遮罩与工具栏被截入画面
+    if (rec.inFlightCapture) {
+      return
     }
 
     rec.captureLocked = true
@@ -522,34 +533,53 @@ export class CaptureService {
     }
     rec.contextDraft = frozenContext
 
-    this.onExplainLaunch({
-      captureSessionId: rec.session.sessionId,
-      context: frozenContext,
-      imageDataUrl: this.prepareVisionImage(rec.latestPngDataUrl),
-      originalImageDataUrl: rec.latestPngDataUrl,
+    // 保存进入结果面板后的独立降级快照，避免用户在解释期间开启新截图覆盖 single active 导致旧会话视觉降级失败
+    this.panelFallbackSnapshots.set(rec.session.sessionId, {
+      pngDataUrl: rec.latestPngDataUrl,
       ocrText: resolvedOcr,
-      includeImage: true,
-      ...(normalizedInstruction ? { instruction: normalizedInstruction } : {}),
-      ...(params.enableWebSearch !== undefined ? { enableWebSearch: params.enableWebSearch } : {}),
-      sourceWindowHandle: rec.sourceWindowHandle,
     })
+
+    try {
+      this.onExplainLaunch({
+        captureSessionId: rec.session.sessionId,
+        context: frozenContext,
+        imageDataUrl: this.prepareVisionImage(rec.latestPngDataUrl),
+        originalImageDataUrl: rec.latestPngDataUrl,
+        ocrText: resolvedOcr,
+        includeImage: true,
+        ...(normalizedInstruction ? { instruction: normalizedInstruction } : {}),
+        ...(params.enableWebSearch !== undefined
+          ? { enableWebSearch: params.enableWebSearch }
+          : {}),
+        sourceWindowHandle: rec.sourceWindowHandle,
+      })
+    } catch (err) {
+      this.panelFallbackSnapshots.delete(rec.session.sessionId)
+      if (this.active === rec) {
+        this.active = null
+      }
+      throw err
+    }
   }
 
   /**
    * 供 RequestPipelineService 在视觉 400/415 自动降级时按“会话副本 -> 即时 OCR”顺序获取降级文本（AC-05）。
    */
   async resolveOcrForVisionFallback(sessionId: string): Promise<string | null> {
-    const rec = this.active
-    if (!rec || rec.session.sessionId !== sessionId) return null
-    if (rec.ocrText && rec.ocrText.trim().length > 0) {
-      return rec.ocrText.trim()
+    const panelSnap = this.panelFallbackSnapshots.get(sessionId)
+    const activeRec = this.active?.session.sessionId === sessionId ? this.active : null
+    const existingOcr = activeRec?.ocrText?.trim() || panelSnap?.ocrText?.trim() || ''
+    if (existingOcr) {
+      return existingOcr
     }
-    if (!rec.latestPngDataUrl) return null
+    const pngDataUrl = activeRec?.latestPngDataUrl ?? panelSnap?.pngDataUrl ?? null
+    if (!pngDataUrl) return null
     try {
       const languages = this.settingsService.getSettingsView().context.ocrLanguages
-      const text = (await this.ocrPort.recognize(rec.latestPngDataUrl, languages)).trim()
+      const text = (await this.ocrPort.recognize(pngDataUrl, languages)).trim()
       if (text) {
-        rec.ocrText = text
+        if (activeRec) activeRec.ocrText = text
+        if (panelSnap) panelSnap.ocrText = text
         return text
       }
     } catch {
@@ -590,11 +620,18 @@ export class CaptureService {
    * 结果面板关闭、新首轮对话替换或应用退出时释放内存中的截图原图与 OCR 副本（AC-62）。
    */
   releaseSession(sessionId: string | null | undefined): void {
-    if (!sessionId || !this.active) return
-    if (this.active.session.sessionId === sessionId) {
+    if (!sessionId) return
+    const hadFallback = this.panelFallbackSnapshots.delete(sessionId)
+    if (this.active && this.active.session.sessionId === sessionId) {
       this.windowBridge.closeOverlays()
       this.active = null
       this.logger?.info('capture', { message: 'capture session released after result close' })
+      return
+    }
+    if (hadFallback) {
+      this.logger?.info('capture', {
+        message: 'capture fallback snapshot released after result close',
+      })
     }
   }
 

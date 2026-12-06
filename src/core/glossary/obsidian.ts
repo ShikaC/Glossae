@@ -33,12 +33,38 @@ export interface ObsidianMergeBlocked {
  * 支持常见标量（字符串/数字/布尔/null）、单双引号转义、行内数组与缩进块列表，
  * 对未闭合括号/引号或非法顶层行返回 null，确保损坏 YAML 安全进入 blocked。
  */
+/**
+ * 剥离未处于引号或括号内的 YAML 行尾注释（如 `status: draft # todo` -> `status: draft`）。
+ */
+function stripInlineYamlComment(raw: string): string {
+  let quote: '"' | "'" | null = null
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!
+    if (quote) {
+      if (quote === '"' && ch === '\\') {
+        i += 1
+        continue
+      }
+      if (quote === "'" && ch === "'" && raw[i + 1] === "'") {
+        i += 1
+        continue
+      }
+      if (ch === quote) quote = null
+    } else if (ch === '"' || ch === "'") {
+      quote = ch
+    } else if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]!))) {
+      return raw.slice(0, i).trimEnd()
+    }
+  }
+  return raw
+}
+
 function parseYamlScalar(raw: string): { ok: true; value: unknown } | { ok: false } {
-  const s = raw.trim()
+  const s = stripInlineYamlComment(raw).trim()
   if (s === '' || s === 'null' || s === '~') return { ok: true, value: null }
   if (s === 'true') return { ok: true, value: true }
   if (s === 'false') return { ok: true, value: false }
-  if (/^-?\d+(?:\.\d+)?$/.test(s)) return { ok: true, value: Number(s) }
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(s)) return { ok: true, value: Number(s) }
 
   if (s.startsWith('"')) {
     if (!s.endsWith('"') || s.length < 2) return { ok: false }
@@ -56,7 +82,7 @@ function parseYamlScalar(raw: string): { ok: true; value: unknown } | { ok: fals
     if (!s.endsWith(']')) return { ok: false }
     const inner = s.slice(1, -1).trim()
     if (!inner) return { ok: true, value: [] }
-    // 支持带逗号的引号数组元素（例如 ["a, b", "c"]）
+    // 支持带逗号的引号数组元素（例如 ["a, b", "c"]），区分双引号反斜杠转义与单引号 '' 转义
     const parts: string[] = []
     let cur = ''
     let quote: '"' | "'" | null = null
@@ -64,7 +90,17 @@ function parseYamlScalar(raw: string): { ok: true; value: unknown } | { ok: fals
       const ch = inner[i]!
       if (quote) {
         cur += ch
-        if (ch === quote && inner[i - 1] !== '\\') {
+        if (quote === '"' && ch === '\\' && i + 1 < inner.length) {
+          i += 1
+          cur += inner[i]!
+          continue
+        }
+        if (quote === "'" && ch === "'" && inner[i + 1] === "'") {
+          i += 1
+          cur += inner[i]!
+          continue
+        }
+        if (ch === quote) {
           quote = null
         }
       } else if (ch === '"' || ch === "'") {
@@ -91,6 +127,7 @@ function parseYamlScalar(raw: string): { ok: true; value: unknown } | { ok: fals
 
 function parseSimpleYamlMap(yamlText: string): Record<string, unknown> | null {
   const result = Object.create(null) as Record<string, unknown>
+  const explicitEmptyArrayKeys = new Set<string>()
   const lines = yamlText.split('\n')
   let activeListKey: string | null = null
 
@@ -99,7 +136,8 @@ function parseSimpleYamlMap(yamlText: string): Record<string, unknown> | null {
       continue
     }
 
-    const listMatch = /^\s+-\s*(.*)$/.exec(rawLine)
+    // 兼容 Obsidian 常见的零缩进块列表（tags:\n- ai）与缩进块列表
+    const listMatch = /^\s*-\s*(.*)$/.exec(rawLine)
     if (listMatch) {
       if (!activeListKey) return null
       const parsedItem = parseYamlScalar(listMatch[1] ?? '')
@@ -119,7 +157,7 @@ function parseSimpleYamlMap(yamlText: string): Record<string, unknown> | null {
     if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
       return null
     }
-    const rest = (keyMatch[2] ?? '').trim()
+    const rest = stripInlineYamlComment(keyMatch[2] ?? '').trim()
     if (rest === '') {
       // 可能是多行列表的起始键，若后续没有列表项则视作 null
       result[key] = []
@@ -128,13 +166,16 @@ function parseSimpleYamlMap(yamlText: string): Record<string, unknown> | null {
     }
 
     activeListKey = null
+    if (/^\[\s*\]$/.test(rest)) {
+      explicitEmptyArrayKeys.add(key)
+    }
     const parsedVal = parseYamlScalar(rest)
     if (!parsedVal.ok) return null
     result[key] = parsedVal.value
   }
 
   for (const [k, v] of Object.entries(result)) {
-    if (Array.isArray(v) && v.length === 0 && !yamlText.includes(`${k}: []`)) {
+    if (Array.isArray(v) && v.length === 0 && !explicitEmptyArrayKeys.has(k)) {
       result[k] = null
     }
   }
@@ -178,7 +219,55 @@ function stringifySimpleYamlMap(map: Record<string, unknown>): string {
 }
 
 /**
- * 解析 Markdown 文本开头的 YAML frontmatter 与正文，并检查托管块标记是否完整成对。
+ * 严格定位 Markdown 正文中唯一一对非围栏代码块内、独占行的托管块标记，
+ * 避免用户正文或代码块中提及标记字面量时发生吞并、重复叠加或误替换。
+ */
+function findUniqueManagedBlockRange(
+  body: string,
+): { startOffset: number; endOffset: number } | null {
+  const lines = body.split('\n')
+  let offset = 0
+  let inFence = false
+  let fenceChar = ''
+  const beginOffsets: number[] = []
+  const endOffsets: Array<{ start: number; end: number }> = []
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx]!
+    const trimmed = line.trim()
+    const fenceMatch = /^(```+|~~~+)/.exec(trimmed)
+    if (fenceMatch) {
+      const markerChar = fenceMatch[1]![0]!
+      if (!inFence) {
+        inFence = true
+        fenceChar = markerChar
+      } else if (markerChar === fenceChar) {
+        inFence = false
+        fenceChar = ''
+      }
+    } else if (!inFence) {
+      if (trimmed === GLOSSAE_BLOCK_BEGIN) {
+        beginOffsets.push(offset)
+      } else if (trimmed === GLOSSAE_BLOCK_END) {
+        endOffsets.push({ start: offset, end: offset + line.length })
+      }
+    }
+    offset += line.length + 1
+  }
+
+  if (beginOffsets.length !== 1 || endOffsets.length !== 1) {
+    return null
+  }
+  const startOffset = beginOffsets[0]!
+  const endPos = endOffsets[0]!
+  if (endPos.start <= startOffset) {
+    return null
+  }
+  return { startOffset, endOffset: endPos.end }
+}
+
+/**
+ * 解析 Markdown 文本开头的 YAML frontmatter 与正文，并检查托管块标记是否唯一且完整成对。
  */
 export function parseObsidianNote(raw: string): ParsedObsidianNote {
   const normalized = raw.replace(/\r\n/g, '\n')
@@ -206,10 +295,7 @@ export function parseObsidianNote(raw: string): ParsedObsidianNote {
 
   const rawId = frontmatter.glossae_id
   const glossaeId = typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : null
-
-  const beginIdx = body.indexOf(GLOSSAE_BLOCK_BEGIN)
-  const endIdx = body.indexOf(GLOSSAE_BLOCK_END)
-  const hasManagedMarkers = beginIdx >= 0 && endIdx > beginIdx
+  const hasManagedMarkers = findUniqueManagedBlockRange(body) !== null
 
   return {
     hasFrontmatter,
@@ -295,7 +381,9 @@ export function renderManagedBlockContent(entry: GlossaryEntry): string {
 
   const occLines = entry.occurrences.map((occ) => {
     const day = formatIsoDateDay(occ.capturedAt || occ.reviewedAt)
-    const contextTag = entry.domain || occ.sourceApp || 'general'
+    const contextTag = escapeManagedBlockMarkers(
+      (entry.domain || occ.sourceApp || 'general').replace(/[\r\n]+/g, ' ').trim() || 'general',
+    )
     const quote = escapeManagedBlockMarkers(occ.evidenceQuote.trim().replace(/\s+/g, ' '))
     return quote ? `- ${day} · ${contextTag} · 「${quote}」` : `- ${day} · ${contextTag}`
   })
@@ -313,7 +401,7 @@ export function renderNewObsidianNote(entry: GlossaryEntry): string {
   const fm = buildManagedFrontmatter(entry)
   const fmYaml = stringifySimpleYamlMap(fm)
   const managedBlock = renderManagedBlockContent(entry)
-  const safeHeading = entry.term.replace(/[\r\n]+/g, ' ').trim()
+  const safeHeading = escapeManagedBlockMarkers(entry.term.replace(/[\r\n]+/g, ' ').trim())
   return `---\n${fmYaml}\n---\n\n# ${safeHeading}\n\n${managedBlock}\n`
 }
 
@@ -344,13 +432,21 @@ export function mergeObsidianManagedNote(
     }
   }
 
+  const blockRange = findUniqueManagedBlockRange(parsed.body)
+  if (!blockRange) {
+    return {
+      ok: false,
+      reason: 'missingMarkers',
+      message:
+        'Obsidian 笔记缺少唯一且独占行的 <!-- glossae:begin --> / <!-- glossae:end --> 托管标记，已停止写入以保护原文件',
+    }
+  }
+
   const mergedFm = buildManagedFrontmatter(entry, parsed.frontmatter)
   const fmYaml = stringifySimpleYamlMap(mergedFm)
 
-  const beginIdx = parsed.body.indexOf(GLOSSAE_BLOCK_BEGIN)
-  const endIdx = parsed.body.indexOf(GLOSSAE_BLOCK_END)
-  const before = parsed.body.slice(0, beginIdx)
-  const after = parsed.body.slice(endIdx + GLOSSAE_BLOCK_END.length)
+  const before = parsed.body.slice(0, blockRange.startOffset)
+  const after = parsed.body.slice(blockRange.endOffset)
   const nextBlock = renderManagedBlockContent(entry)
   const nextBody = `${before}${nextBlock}${after}`
 

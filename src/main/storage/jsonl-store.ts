@@ -8,7 +8,7 @@ import path from 'node:path'
  * - JSONL latest-wins 读取（忽略尾部未闭合半行，跳过损坏中间行并统计损坏行数，AC-69）
  */
 
-function renameWithWinRetrySync(fromPath: string, toPath: string): void {
+export function renameWithWinRetrySync(fromPath: string, toPath: string): void {
   const maxAttempts = process.platform === 'win32' ? 4 : 1
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
@@ -16,15 +16,34 @@ function renameWithWinRetrySync(fromPath: string, toPath: string): void {
       return
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code
-      if (attempt < maxAttempts && (code === 'EPERM' || code === 'EBUSY')) {
+      if (attempt < maxAttempts && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
         // Windows 杀软或同步工具短暂占用目标文件时短退避重试
-        const until = Date.now() + attempt * 25
+        const until = Date.now() + attempt * 20
         while (Date.now() < until) {
           // short synchronous spin backoff
         }
         continue
       }
       throw err
+    }
+  }
+}
+
+function fsyncDirectoryBestEffort(dirPath: string): void {
+  if (process.platform === 'win32') return
+  let dirFd: number | null = null
+  try {
+    dirFd = fs.openSync(dirPath, 'r')
+    fs.fsyncSync(dirFd)
+  } catch {
+    // 某些只读或虚拟文件系统不支持目录 fsync，忽略降级
+  } finally {
+    if (dirFd !== null) {
+      try {
+        fs.closeSync(dirFd)
+      } catch {
+        // ignore
+      }
     }
   }
 }
@@ -55,20 +74,31 @@ export function atomicWriteFileSync(
     fd = null
 
     if (options?.backupPath && fs.existsSync(filePath)) {
+      let backupTmp: string | null = null
       try {
         // 直接使用 lstatSync 检测符号链接（包括悬空符号链接），拒绝向符号链接路径写备份
         const backupIsSymlink = isSymlinkPathSync(options.backupPath)
         if (!backupIsSymlink) {
-          const backupTmp = `${options.backupPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`
+          backupTmp = `${options.backupPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`
           fs.copyFileSync(filePath, backupTmp)
           renameWithWinRetrySync(backupTmp, options.backupPath)
+          backupTmp = null
         }
       } catch {
         // 备份失败时仍优先保证主写入或让调用方按需处理
+      } finally {
+        if (backupTmp && fs.existsSync(backupTmp)) {
+          try {
+            fs.unlinkSync(backupTmp)
+          } catch {
+            // ignore cleanup error
+          }
+        }
       }
     }
 
     renameWithWinRetrySync(tmpPath, filePath)
+    fsyncDirectoryBestEffort(dir)
   } catch (err) {
     if (fd !== null) {
       try {

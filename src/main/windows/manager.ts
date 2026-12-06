@@ -34,7 +34,14 @@ import type { StructuredLogger } from '../services/logger'
  */
 
 const SHELL_CSP_PROD =
-  "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'"
+
+/** 允许通过 window.open 触发外部浏览器打开的窗口表面（与 SURFACE_ALLOWED_INVOKES 的 shell:openExternal 对齐） */
+const EXTERNAL_OPEN_ALLOWED_SURFACES = new Set<WindowSurface>(['result', 'settings'])
+
+function isE2eHooksRuntime(): boolean {
+  return !app.isPackaged && process.env.GLOSSAE_E2E_HOOKS === '1'
+}
 
 /** macOS 上在显示期间需要同步呈现程序坞图标的内容窗口表面（不含短暂悬浮工具栏与截图覆盖层） */
 const MAC_DOCK_VISIBLE_SURFACES = new Set<WindowSurface>([
@@ -255,7 +262,7 @@ export class WindowManager {
    */
   syncMacDockVisibility(options?: { immediate?: boolean }): void {
     if (process.platform !== 'darwin' || this.isQuitting || !app.dock) return
-    if (process.env.GLOSSAE_E2E_HOOKS === '1') return
+    if (isE2eHooksRuntime()) return
 
     const hasVisibleContentWindow = this.hasVisibleDockSurface()
     if (hasVisibleContentWindow) {
@@ -608,12 +615,20 @@ export class WindowManager {
       const searchVisible = Boolean(
         searchEntry && !searchEntry.window.isDestroyed() && searchEntry.window.isVisible(),
       )
+      // 仅当兄弟搜索窗位于同一显示器上时才参与防重叠计算，防止跨屏坐标将结果面板错推至主屏左边缘
+      let sameDisplaySearchRect: Rect | null = null
+      if (searchVisible && searchEntry) {
+        const sb = searchEntry.window.getBounds()
+        if (screen.getDisplayMatching(sb).id === display.id) {
+          sameDisplaySearchRect = sb
+        }
+      }
       const pos = computeRightMiddlePlacement({
         windowSize: { width: safeW, height: safeH },
         workArea: display.workArea,
-        siblingRect: searchVisible && searchEntry ? searchEntry.window.getBounds() : null,
+        siblingRect: sameDisplaySearchRect,
       })
-      entry.window.setPosition(pos.x, pos.y, false)
+      entry.window.setBounds({ x: pos.x, y: pos.y, width: safeW, height: safeH }, false)
     }
     this.applyResultPinnedState(entry.window)
     this.sendToEntry(entry, 'result:open', payload)
@@ -675,29 +690,44 @@ export class WindowManager {
 
     const cursor = screen.getCursorScreenPoint()
     const anchor: Rect = anchorBounds ?? { x: cursor.x, y: cursor.y, width: 12, height: 18 }
-    const display = screen.getDisplayNearestPoint({ x: anchor.x, y: anchor.y })
+    const display = screen.getDisplayNearestPoint({
+      x: Math.round(anchor.x),
+      y: Math.round(anchor.y),
+    })
     const resultEntry = this.singleWindows.get('result')
     const resultVisible = Boolean(
       resultEntry && !resultEntry.window.isDestroyed() && resultEntry.window.isVisible(),
     )
+    let sameDisplayResultRect: Rect | null = null
+    if (resultVisible && resultEntry) {
+      const rb = resultEntry.window.getBounds()
+      if (screen.getDisplayMatching(rb).id === display.id) {
+        sameDisplayResultRect = rb
+      }
+    }
 
     if (!win.isVisible()) {
-      const remembered = !resultVisible ? this.searchBoundsByDisplay.get(display.id) : undefined
+      const remembered = !sameDisplayResultRect
+        ? this.searchBoundsByDisplay.get(display.id)
+        : undefined
       if (remembered) {
-        win.setBounds(remembered, false)
+        // 恢复记忆坐标前按最新 workArea 裁剪宽高并夹紧位置，防止分辨率或任务栏变化后卡在屏外
+        const wa = display.workArea
+        const clampedW = Math.min(remembered.width, Math.max(540, wa.width - 16))
+        const clampedH = Math.min(remembered.height, Math.max(460, wa.height - 16))
+        const clampedX = Math.max(wa.x, Math.min(wa.x + wa.width - clampedW, remembered.x))
+        const clampedY = Math.max(wa.y, Math.min(wa.y + wa.height - clampedH, remembered.y))
+        win.setBounds({ x: clampedX, y: clampedY, width: clampedW, height: clampedH }, false)
       } else {
         const [rawW, rawH] = win.getSize()
         const safeW = Math.min(rawW ?? 680, Math.max(540, display.workArea.width - 32))
         const safeH = Math.min(rawH ?? 780, Math.max(460, display.workArea.height - 32))
-        if (safeW !== rawW || safeH !== rawH) {
-          win.setSize(safeW, safeH, false)
-        }
         const pos = computeRightMiddlePlacement({
           windowSize: { width: safeW, height: safeH },
           workArea: display.workArea,
-          siblingRect: resultVisible && resultEntry ? resultEntry.window.getBounds() : null,
+          siblingRect: sameDisplayResultRect,
         })
-        win.setPosition(pos.x, pos.y, false)
+        win.setBounds({ x: pos.x, y: pos.y, width: safeW, height: safeH }, false)
       }
     }
 
@@ -755,7 +785,7 @@ export class WindowManager {
    * 呼出浮层或点击结果面板前先静默隐藏该后台设置窗口，防止系统激活进程时把设置窗口拉到前台。
    */
   private hideUnfocusedSettingsOnMac(): void {
-    if (process.platform !== 'darwin' || process.env.GLOSSAE_E2E_HOOKS === '1') return
+    if (process.platform !== 'darwin' || isE2eHooksRuntime()) return
     const settingsEntry = this.singleWindows.get('settings')
     if (
       settingsEntry &&
@@ -774,15 +804,20 @@ export class WindowManager {
   ): void {
     const cursor = screen.getCursorScreenPoint()
     const anchor: Rect = anchorBounds ?? { x: cursor.x, y: cursor.y, width: 12, height: 18 }
-    const display = screen.getDisplayNearestPoint({ x: anchor.x, y: anchor.y })
+    const display = screen.getDisplayNearestPoint({
+      x: Math.round(anchor.x),
+      y: Math.round(anchor.y),
+    })
     const [width, height] = win.getSize()
+    const targetW = width ?? 416
+    const targetH = height ?? 320
     const pos = computeFloatingWindowPosition({
       anchorBounds: anchor,
-      windowSize: { width: width ?? 416, height: height ?? 320 },
+      windowSize: { width: targetW, height: targetH },
       workArea: display.workArea,
       align,
     })
-    win.setPosition(pos.x, pos.y, false)
+    win.setBounds({ x: pos.x, y: pos.y, width: targetW, height: targetH }, false)
   }
 
   getWindow(surface: WindowSurface): BrowserWindow | null {
@@ -848,7 +883,7 @@ export class WindowManager {
       })
     }
 
-    if (process.env.GLOSSAE_E2E_HOOKS !== '1' && this.captureOverlays.size > 1) {
+    if (!isE2eHooksRuntime() && this.captureOverlays.size > 1) {
       this.captureCursorWatchTimer = setInterval(() => {
         const cursorDisplayId = this.getCursorDisplayId()
         if (cursorDisplayId !== null && cursorDisplayId !== this.lastCursorDisplayId) {
@@ -1031,6 +1066,7 @@ export class WindowManager {
         nodeIntegration: false,
         sandbox: true,
         webviewTag: false,
+        navigateOnDragDrop: false,
         devTools: this.options.isDev,
       },
     })
@@ -1044,6 +1080,19 @@ export class WindowManager {
     } else {
       win.setAlwaysOnTop(true, 'screen-saver')
     }
+    // 切换至 screen-saver 顶层后重新锁定目标 DIP 边界，抵消 macOS 构造期菜单栏下推与 Windows 跨 DPI 缩放偏移
+    const targetOverlayBounds = {
+      x: Math.round(dipBounds.x),
+      y: Math.round(dipBounds.y),
+      width: Math.max(100, Math.round(dipBounds.width)),
+      height: Math.max(100, Math.round(dipBounds.height)),
+    }
+    win.setBounds(targetOverlayBounds, false)
+    win.once('ready-to-show', () => {
+      if (!win.isDestroyed()) {
+        win.setBounds(targetOverlayBounds, false)
+      }
+    })
 
     const senderId = win.webContents.id
     this.senderToSurface.set(senderId, 'capture')
@@ -1056,23 +1105,7 @@ export class WindowManager {
       pendingSends: [],
     }
 
-    win.webContents.on('will-navigate', (event, targetUrl) => {
-      if (
-        this.options.isDev &&
-        this.options.rendererDevUrl &&
-        targetUrl.startsWith(this.options.rendererDevUrl)
-      ) {
-        return
-      }
-      event.preventDefault()
-    })
-
-    win.webContents.setWindowOpenHandler(({ url }) => {
-      if (isSafeExternalUrl(url)) {
-        void shell.openExternal(url)
-      }
-      return { action: 'deny' }
-    })
+    this.hardenShellWebContents(win, 'capture')
 
     win.webContents.on('did-start-loading', () => {
       overlay.loaded = false
@@ -1176,6 +1209,7 @@ export class WindowManager {
         nodeIntegration: false,
         sandbox: true,
         webviewTag: false,
+        navigateOnDragDrop: false,
         devTools: this.options.isDev,
         ...(surface === 'result' ? { backgroundThrottling: false } : {}),
       },
@@ -1204,41 +1238,7 @@ export class WindowManager {
     }
     this.singleWindows.set(surface, entry)
 
-    // 外壳窗口严格阻断任意导航、重定向、子帧导航与 <webview> 挂载，开发态按严格 origin 放行本地 dev server
-    const isAllowedDevNav = (targetUrl: string): boolean => {
-      if (!this.options.isDev || !this.options.rendererDevUrl) return false
-      try {
-        return new URL(targetUrl).origin === new URL(this.options.rendererDevUrl).origin
-      } catch {
-        return false
-      }
-    }
-
-    win.webContents.on('will-navigate', (event, targetUrl) => {
-      if (!isAllowedDevNav(targetUrl)) {
-        event.preventDefault()
-      }
-    })
-    win.webContents.on('will-redirect', (event, targetUrl) => {
-      if (!isAllowedDevNav(targetUrl)) {
-        event.preventDefault()
-      }
-    })
-    win.webContents.on('will-frame-navigate', (event) => {
-      if (event.url && !isAllowedDevNav(event.url)) {
-        event.preventDefault()
-      }
-    })
-    win.webContents.on('will-attach-webview', (event) => {
-      event.preventDefault()
-    })
-
-    win.webContents.setWindowOpenHandler(({ url }) => {
-      if (isSafeExternalUrl(url)) {
-        void shell.openExternal(url)
-      }
-      return { action: 'deny' }
-    })
+    this.hardenShellWebContents(win, surface)
 
     win.webContents.on('did-start-loading', () => {
       entry.loaded = false
@@ -1374,6 +1374,48 @@ export class WindowManager {
 
     entry.window.webContents.send(channel, payload)
     return true
+  }
+
+  /**
+   * 统一加固所有外壳窗口（含单实例表面与多屏截图覆盖层）的导航、重定向、子帧、webview 与外部弹窗边界：
+   * - 仅允许开发态同源 dev server 导航
+   * - 仅允许 result 与 settings 表面通过 window.open 调起系统浏览器，对齐 SURFACE_ALLOWED_INVOKES 矩阵
+   */
+  private hardenShellWebContents(win: BrowserWindow, surface: WindowSurface): void {
+    const isAllowedDevNav = (targetUrl: string): boolean => {
+      if (!this.options.isDev || !this.options.rendererDevUrl) return false
+      try {
+        return new URL(targetUrl).origin === new URL(this.options.rendererDevUrl).origin
+      } catch {
+        return false
+      }
+    }
+
+    win.webContents.on('will-navigate', (event, targetUrl) => {
+      if (!isAllowedDevNav(targetUrl)) {
+        event.preventDefault()
+      }
+    })
+    win.webContents.on('will-redirect', (event, targetUrl) => {
+      if (!isAllowedDevNav(targetUrl)) {
+        event.preventDefault()
+      }
+    })
+    win.webContents.on('will-frame-navigate', (event) => {
+      if (event.url && !isAllowedDevNav(event.url)) {
+        event.preventDefault()
+      }
+    })
+    win.webContents.on('will-attach-webview', (event) => {
+      event.preventDefault()
+    })
+
+    win.webContents.setWindowOpenHandler(({ url }) => {
+      if (EXTERNAL_OPEN_ALLOWED_SURFACES.has(surface) && isSafeExternalUrl(url)) {
+        void shell.openExternal(url)
+      }
+      return { action: 'deny' }
+    })
   }
 
   private async loadSurfaceUrl(

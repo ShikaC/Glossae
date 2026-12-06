@@ -131,7 +131,7 @@ export function normalizeTerm(raw: string): string {
   const stripped = /[\p{L}\p{N}][+#]+$/u.test(stripTrailingNonTech)
     ? stripTrailingNonTech.trim()
     : stripTrailingNonTech.replace(/[+#]+$/u, '').trim()
-  return stripped.replace(/[A-Z]/g, (ch) => ch.toLowerCase())
+  return stripped.toLowerCase()
 }
 
 /**
@@ -276,9 +276,29 @@ const WINDOWS_RESERVED_BASENAMES = new Set([
 ])
 
 /**
- * 净化 Obsidian 文件名或领域后缀：过滤跨平台非法字符、ASCII 控制字符、前导/尾部点号与 Windows 保留设备名。
+ * 按 UTF-8 字节数上限安全截断字符串（不切碎多字节字符与 UTF-16 代理对），
+ * 防止长中文词条在叠加领域后缀与 .bak.tmp-* 原子写后缀后超出 255 字节触发 ENAMETOOLONG。
  */
-export function sanitizeFileNameSegment(raw: string, fallback = 'untitled'): string {
+function sliceByUtf8Bytes(text: string, maxBytes: number): string {
+  let bytes = 0
+  let out = ''
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0
+    const charBytes = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4
+    if (bytes + charBytes > maxBytes) break
+    bytes += charBytes
+    out += ch
+  }
+  return out
+}
+
+/**
+ * 净化 Obsidian 文件名或领域后缀：
+ * - 过滤跨平台非法字符、ASCII 控制字符、前导/尾部点号与空白
+ * - 按 UTF-8 字节预算截断（默认 ≤96 字节，为 `(${domain}).md` 与 `.bak.tmp-*` 留足 255 字节余量）并二次清理尾点/空白
+ * - 按首个 `.` 前基名拦截 Windows 保留设备名（含 CON.test / NUL.1 等带点后缀绕过）
+ */
+export function sanitizeFileNameSegment(raw: string, fallback = 'untitled', maxBytes = 96): string {
   let cleaned = ''
   for (const ch of raw) {
     const code = ch.charCodeAt(0)
@@ -292,8 +312,14 @@ export function sanitizeFileNameSegment(raw: string, fallback = 'untitled'): str
     .replace(/^[.\s]+|[.\s]+$/g, '')
     .trim()
   if (!cleaned) return fallback
-  if (WINDOWS_RESERVED_BASENAMES.has(cleaned.toLowerCase())) {
-    return `_${cleaned}`
+
+  const baseBeforeDot = (cleaned.split('.')[0] ?? '').trim().toLowerCase()
+  if (WINDOWS_RESERVED_BASENAMES.has(baseBeforeDot)) {
+    cleaned = `_${cleaned}`
   }
-  return cleaned.slice(0, 120)
+
+  const truncated = sliceByUtf8Bytes(cleaned, maxBytes)
+    .replace(/[.\s]+$/g, '')
+    .trim()
+  return truncated || fallback
 }

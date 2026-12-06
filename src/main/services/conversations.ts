@@ -11,7 +11,7 @@ import { deriveConversationTitle } from '@core/conversations/index'
 import type { ConversationTurn } from '@contracts/types'
 import type { StructuredLogger } from './logger'
 import type { SettingsService } from './settings'
-import { atomicWriteFileSync } from '../storage/jsonl-store'
+import { atomicWriteFileSync, renameWithWinRetrySync } from '../storage/jsonl-store'
 
 /**
  * 本地会话留档持久化服务（单一权威）：
@@ -128,9 +128,16 @@ export class ConversationArchiveService {
       updatedAt: now,
       turns: [],
     }
+    const previousRecords = [...this.records]
     this.records.unshift(record)
-    this.pruneOverflow()
-    this.persistAtomic()
+    const overflowAssets = this.pruneOverflow()
+    if (!this.persistAtomic()) {
+      this.records = previousRecords
+      return { ...record, turns: [] }
+    }
+    for (const asset of overflowAssets) {
+      this.removeAsset(asset)
+    }
     this.emitChanged()
     return { ...record, turns: [] }
   }
@@ -158,13 +165,22 @@ export class ConversationArchiveService {
     }
 
     const now = params.turn.createdAt || new Date().toISOString()
+    const allowCapturePersistence = archiveCfg.saveCaptureImages
+    const safeOcrText = allowCapturePersistence ? params.ocrText : undefined
+    const previousSnapshot = this.records.map((rec) => ({
+      ...rec,
+      turns: rec.turns.map((t) => ({ ...t })),
+    }))
+    let newlyWrittenAsset: string | undefined
+
     let existing = this.records.find((r) => r.id === params.conversationId)
 
     if (!existing) {
       const assetName =
-        archiveCfg.saveCaptureImages && params.captureImageDataUrl
+        allowCapturePersistence && params.captureImageDataUrl
           ? this.writeAssetFromDataUrl(params.conversationId, params.captureImageDataUrl)
           : undefined
+      newlyWrittenAsset = assetName
 
       const title = deriveConversationTitle({
         answerTitle: params.turn.answer?.title,
@@ -183,7 +199,7 @@ export class ConversationArchiveService {
         ...(params.pageUrl ? { pageUrl: params.pageUrl } : {}),
         ...(params.selectionText ? { selectionText: params.selectionText } : {}),
         ...(params.documentText ? { documentText: params.documentText } : {}),
-        ...(params.ocrText ? { ocrText: params.ocrText } : {}),
+        ...(safeOcrText ? { ocrText: safeOcrText } : {}),
         ...(assetName ? { captureImageAsset: assetName } : {}),
         turnCount: 1,
         hasCaptureImage: Boolean(assetName),
@@ -216,19 +232,16 @@ export class ConversationArchiveService {
         })
       }
 
-      if (
-        !existing.captureImageAsset &&
-        archiveCfg.saveCaptureImages &&
-        params.captureImageDataUrl
-      ) {
+      if (!existing.captureImageAsset && allowCapturePersistence && params.captureImageDataUrl) {
         const assetName = this.writeAssetFromDataUrl(existing.id, params.captureImageDataUrl)
         if (assetName) {
           existing.captureImageAsset = assetName
           existing.hasCaptureImage = true
+          newlyWrittenAsset = assetName
         }
       }
-      if (!existing.ocrText && params.ocrText) {
-        existing.ocrText = params.ocrText
+      if (!existing.ocrText && safeOcrText) {
+        existing.ocrText = safeOcrText
       }
       if (!existing.documentText && params.documentText) {
         existing.documentText = params.documentText
@@ -243,10 +256,16 @@ export class ConversationArchiveService {
 
     const overflowAssets = this.pruneOverflow()
     const persisted = this.persistAtomic()
-    if (persisted) {
-      for (const asset of overflowAssets) {
-        this.removeAsset(asset)
+    if (!persisted) {
+      // 索引写盘失败时回滚内存快照并回收本次新写入的截图文件，消除孤儿文件与内存分叉
+      this.records = previousSnapshot
+      if (newlyWrittenAsset) {
+        this.removeAsset(newlyWrittenAsset)
       }
+      return null
+    }
+    for (const asset of overflowAssets) {
+      this.removeAsset(asset)
     }
     this.emitChanged()
     return this.getById(existing.id)
@@ -259,7 +278,10 @@ export class ConversationArchiveService {
     const target = this.records.find((r) => r.id === id)
     if (!target || target.archivedAt) return false
     target.archivedAt = new Date().toISOString()
-    this.persistAtomic()
+    if (!this.persistAtomic()) {
+      delete target.archivedAt
+      return false
+    }
     this.emitChanged()
     return true
   }
@@ -270,8 +292,12 @@ export class ConversationArchiveService {
   restoreConversation(id: string): boolean {
     const target = this.records.find((r) => r.id === id)
     if (!target || !target.archivedAt) return false
+    const prevArchivedAt = target.archivedAt
     delete target.archivedAt
-    this.persistAtomic()
+    if (!this.persistAtomic()) {
+      target.archivedAt = prevArchivedAt
+      return false
+    }
     this.emitChanged()
     return true
   }
@@ -406,7 +432,7 @@ export class ConversationArchiveService {
       } finally {
         fs.closeSync(fd)
       }
-      fs.renameSync(tmp, target)
+      renameWithWinRetrySync(tmp, target)
       return fileName
     } catch (err) {
       if (tmp && fs.existsSync(tmp)) {

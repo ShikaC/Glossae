@@ -171,11 +171,14 @@ export class ObsidianSinkAdapter {
     const targetDir = path.resolve(realVaultRoot, renderedSubfolder)
     assertNoSymlinkEscape(realVaultRoot, targetDir)
 
-    // 扫描根目录：若子目录包含 {{domain}} 变量，从固定前缀目录向上扫描以覆盖重命名文件
+    // 扫描根目录：若子目录包含 {{domain}} 变量，从固定前缀目录向上扫描；变量在开头（如 {{domain}}）时扫描整个 Vault 根目录以防改域后遗漏旧文件
+    const hasTemplateVar = settings.folder.includes('{{')
     const folderPrefixBeforeVar = settings.folder.split('{{')[0]?.replace(/[/\\]+$/, '') ?? ''
     const scanRoot = folderPrefixBeforeVar
       ? path.resolve(realVaultRoot, folderPrefixBeforeVar)
-      : targetDir
+      : hasTemplateVar
+        ? realVaultRoot
+        : targetDir
     const effectiveScanRoot = isPathInsideDirectory(realVaultRoot, scanRoot) ? scanRoot : targetDir
 
     const managedIndex = this.scanManagedIndex(effectiveScanRoot, realVaultRoot)

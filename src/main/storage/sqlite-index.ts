@@ -106,6 +106,7 @@ export class SqliteGlossaryIndex {
     try {
       fs.mkdirSync(path.dirname(this.dbPath), { recursive: true })
       const db = new Database(this.dbPath)
+      db.pragma('busy_timeout = 3000')
       db.pragma('journal_mode = WAL')
       db.exec(BASE_TABLE_SQL)
       // 兼容旧版 v1 数据库：若 entries 尚未含 site 列则平滑补充
@@ -195,7 +196,40 @@ export class SqliteGlossaryIndex {
   }
 
   /**
-   * 6.7.7 全量重建：清空 entries → 按最新 JSONL 快照写入 → 重建 entries_fts。
+   * 损坏数据库文件自愈：关闭当前句柄，将损坏的 glossary.db 备份后移除主库及 -wal/-shm，再重新打开建库。
+   */
+  resetCorruptDatabase(): { ok: boolean; needsRebuild: boolean } {
+    this.close()
+    try {
+      if (fs.existsSync(this.dbPath)) {
+        const ts = new Date().toISOString().replace(/[:.]/g, '-')
+        const backupPath = `${this.dbPath}.corrupt-${ts}`
+        try {
+          fs.copyFileSync(this.dbPath, backupPath)
+        } catch {
+          // 忽略备份失败，继续移除可由 JSONL 全量重建的派生索引库
+        }
+        fs.unlinkSync(this.dbPath)
+      }
+      for (const suffix of ['-wal', '-shm']) {
+        const sidecar = `${this.dbPath}${suffix}`
+        if (fs.existsSync(sidecar)) {
+          try {
+            fs.unlinkSync(sidecar)
+          } catch {
+            // ignore sidecar cleanup error
+          }
+        }
+      }
+    } catch {
+      return { ok: false, needsRebuild: false }
+    }
+    return this.open()
+  }
+
+  /**
+   * 6.7.7 全量重建：先删除触发器与 FTS5 虚表（避免损坏 FTS5 上 DELETE 触发 SQLITE_CORRUPT_VTAB），
+   * 再清空并按最新 JSONL 快照重灌 entries，最后重建 entries_fts 与触发器。
    */
   rebuild(entries: readonly GlossaryEntry[]): void {
     if (!this.db || !this.available) {
@@ -219,10 +253,17 @@ export class SqliteGlossaryIndex {
     `)
 
     const runTx = db.transaction((items: readonly GlossaryEntry[]) => {
+      db.exec(`
+        DROP TRIGGER IF EXISTS entries_ai;
+        DROP TRIGGER IF EXISTS entries_ad;
+        DROP TRIGGER IF EXISTS entries_au;
+        DROP TABLE IF EXISTS entries_fts;
+      `)
       db.exec('DELETE FROM entries;')
       for (const item of items) {
         insertStmt.run(this.toRowParams(item))
       }
+      db.exec(FTS_SCHEMA_SQL)
       db.exec("INSERT INTO entries_fts(entries_fts) VALUES('rebuild');")
       db.pragma(`user_version = ${SQLITE_INDEX_VERSION}`)
     })
@@ -312,6 +353,7 @@ export class SqliteGlossaryIndex {
     }
 
     const ftsQuery = buildSafeFtsQuery(trimmedQuery)
+    let ftsTotalMatched = false
     if (ftsQuery) {
       try {
         const sql = filterTag
@@ -340,42 +382,54 @@ export class SqliteGlossaryIndex {
         if (matched.length > 0) {
           return matched
         }
+        // 分页偏移越界时先确认 FTS5 是否实际存在结果，防止末页穿透进入 LIKE 回退返回重复条目
+        if (offset > 0) {
+          const probe = this.db
+            .prepare(`SELECT 1 AS hit FROM entries_fts WHERE entries_fts MATCH ? LIMIT 1`)
+            .get(ftsQuery)
+          if (probe) {
+            ftsTotalMatched = true
+          }
+        }
       } catch {
         // FTS5 匹配语法异常时继续走下方的 LIKE 子串查询
       }
     }
 
-    // 针对 CJK 子串或带标点片段的精确子串回退查询
-    const likePattern = `%${escapeLike(trimmedQuery)}%`
+    if (ftsTotalMatched) {
+      return []
+    }
+
+    // 针对 CJK 子串或多词查询的回退匹配：将空白分隔的多关键词拆分为 AND 条件，避免中文多词因保留空格零命中
+    const terms = trimmedQuery.split(/\s+/).filter(Boolean).slice(0, 6)
+    const perTermClauses = terms.map(
+      () =>
+        "(e.term LIKE ? ESCAPE '\\' OR e.core_meaning LIKE ? ESCAPE '\\' OR COALESCE(e.domain, '') LIKE ? ESCAPE '\\' OR COALESCE(e.site, '') LIKE ? ESCAPE '\\')",
+    )
+    const likeBindArgs: string[] = []
+    for (const token of terms) {
+      const pattern = `%${escapeLike(token)}%`
+      likeBindArgs.push(pattern, pattern, pattern, pattern)
+    }
+    const likeWhere = perTermClauses.join(' AND ')
     const likeSql = filterTag
       ? `
         SELECT e.payload_json FROM entries e
-        WHERE (e.term LIKE ? ESCAPE '\\' OR e.core_meaning LIKE ? ESCAPE '\\' OR COALESCE(e.domain, '') LIKE ? ESCAPE '\\' OR COALESCE(e.site, '') LIKE ? ESCAPE '\\')
+        WHERE (${likeWhere})
         ${tagWhereSql}
         ORDER BY e.updated_at DESC
         LIMIT ?
       `
       : `
         SELECT e.payload_json FROM entries e
-        WHERE e.term LIKE ? ESCAPE '\\' OR e.core_meaning LIKE ? ESCAPE '\\' OR COALESCE(e.domain, '') LIKE ? ESCAPE '\\' OR COALESCE(e.site, '') LIKE ? ESCAPE '\\'
+        WHERE (${likeWhere})
         ORDER BY e.updated_at DESC
         LIMIT ? OFFSET ?
       `
     const likeRows = (
       filterTag
-        ? this.db
-            .prepare(likeSql)
-            .all(
-              likePattern,
-              likePattern,
-              likePattern,
-              likePattern,
-              ...tagBindArgs,
-              domainScanLimit,
-            )
-        : this.db
-            .prepare(likeSql)
-            .all(likePattern, likePattern, likePattern, likePattern, limit, offset)
+        ? this.db.prepare(likeSql).all(...likeBindArgs, ...tagBindArgs, domainScanLimit)
+        : this.db.prepare(likeSql).all(...likeBindArgs, limit, offset)
     ) as Array<{ payload_json: string }>
     return applyDomainSlice(this.parseRows(likeRows))
   }

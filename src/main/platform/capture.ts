@@ -98,7 +98,13 @@ export class ElectronCaptureAdapter implements CapturePort {
     if (layout.placements.length === 1) {
       const only = layout.placements[0]!
       const display = displayMap.get(only.displayId)
-      const source = findSourceForDisplay(sources, only.displayId, session.displays.length)
+      const displayIdx = session.displays.findIndex((d) => d.displayId === only.displayId)
+      const source = findSourceForDisplay(
+        sources,
+        only.displayId,
+        session.displays.length,
+        displayIdx,
+      )
       if (!display || !source) {
         throw new GlossaeError('E_CAPTURE_FAILED', '未能匹配目标显示器画面', { retryable: true })
       }
@@ -111,14 +117,35 @@ export class ElectronCaptureAdapter implements CapturePort {
       return cropped.toDataURL()
     }
 
-    // 多屏跨屏合成：按物理坐标分配统一 BGRA 缓冲并逐块贴图
+    // 多屏跨屏合成：校验总像素内存上限（<= 128MB），防止异常坐标触发主进程 OOM 崩溃
+    const MAX_COMPOSITE_CANVAS_BYTES = 128 * 1024 * 1024
     const canvasWidth = layout.width
     const canvasHeight = layout.height
-    const canvas = Buffer.alloc(canvasWidth * canvasHeight * 4)
+    const totalBytes = canvasWidth * canvasHeight * 4
+    if (
+      !Number.isSafeInteger(totalBytes) ||
+      totalBytes <= 0 ||
+      totalBytes > MAX_COMPOSITE_CANVAS_BYTES
+    ) {
+      throw new GlossaeError(
+        'E_CAPTURE_FAILED',
+        '截图合成画布尺寸超出安全上限，请缩小框选区域后重试',
+        {
+          retryable: false,
+        },
+      )
+    }
+    const canvas = Buffer.alloc(totalBytes)
 
     for (const placement of layout.placements) {
       const display = displayMap.get(placement.displayId)
-      const source = findSourceForDisplay(sources, placement.displayId, session.displays.length)
+      const displayIdx = session.displays.findIndex((d) => d.displayId === placement.displayId)
+      const source = findSourceForDisplay(
+        sources,
+        placement.displayId,
+        session.displays.length,
+        displayIdx,
+      )
       if (!display || !source) continue
 
       const cropped = cropSourceToPhysicalRect(source.thumbnail, placement.sourceRect, display)
@@ -158,11 +185,16 @@ function findSourceForDisplay(
   sources: readonly Electron.DesktopCapturerSource[],
   displayId: number,
   displayCount: number,
+  displayIndex = 0,
 ): Electron.DesktopCapturerSource | null {
   const idStr = String(displayId)
   const exact = sources.find((s) => s.display_id === idStr)
   if (exact) return exact
   if (displayCount === 1 && sources[0]) return sources[0]
+  // 部分 Windows 显卡驱动返回空 display_id，按显示器枚举索引顺序回退匹配
+  if (displayIndex >= 0 && displayIndex < sources.length && !sources[displayIndex]?.display_id) {
+    return sources[displayIndex]!
+  }
   return null
 }
 

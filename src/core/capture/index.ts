@@ -128,23 +128,32 @@ export interface CompositeCanvasLayout {
 
 /**
  * 将某块显示器上的 DIP 相对选区矩形换算为物理像素 CaptureDisplayRect。
+ * 先计算物理左右/上下边界再分别钳位至 [0, dispW] 与 [0, dispH]，
+ * 防止指针拖出左/上边缘产生负坐标时将未选中区域向右/向下多截。
  */
 export function buildSingleDisplayRectFromDip(
   dipLocalRect: Rect,
   display: DisplayGeometry,
 ): CaptureDisplayRect | null {
   const scale = display.scaleFactor > 0 ? display.scaleFactor : 1
-  const physX = Math.max(0, Math.round(dipLocalRect.x * scale))
-  const physY = Math.max(0, Math.round(dipLocalRect.y * scale))
-  const maxW = Math.max(0, Math.round(display.bounds.width) - physX)
-  const maxH = Math.max(0, Math.round(display.bounds.height) - physY)
-  const width = Math.min(maxW, Math.round(dipLocalRect.width * scale))
-  const height = Math.min(maxH, Math.round(dipLocalRect.height * scale))
+  const dispW = Math.max(0, Math.round(display.bounds.width))
+  const dispH = Math.max(0, Math.round(display.bounds.height))
+  const rawLeft = Math.round(dipLocalRect.x * scale)
+  const rawTop = Math.round(dipLocalRect.y * scale)
+  const rawRight = Math.round((dipLocalRect.x + dipLocalRect.width) * scale)
+  const rawBottom = Math.round((dipLocalRect.y + dipLocalRect.height) * scale)
+
+  const left = Math.max(0, Math.min(dispW, rawLeft))
+  const top = Math.max(0, Math.min(dispH, rawTop))
+  const right = Math.max(0, Math.min(dispW, rawRight))
+  const bottom = Math.max(0, Math.min(dispH, rawBottom))
+  const width = right - left
+  const height = bottom - top
   if (width <= 0 || height <= 0) return null
   return {
     displayId: display.displayId,
     scaleFactor: scale,
-    rect: { x: physX, y: physY, width, height },
+    rect: { x: left, y: top, width, height },
   }
 }
 
@@ -176,15 +185,25 @@ export function computeCompositeCanvasLayout(
     ? Math.max(...participatingDisplays.map((d) => (d.scaleFactor > 0 ? d.scaleFactor : 1)))
     : 1
 
+  const seenDisplayIds = new Set<number>()
   for (const item of displayRects) {
+    // 按 displayId 去重并按对应显示器物理分辨率严格裁剪，防止重复 displayId 或越界坐标构造超大合成画布
+    if (seenDisplayIds.has(item.displayId)) continue
     const display = displayMap.get(item.displayId)
     if (!display) continue
-    const width = Math.max(0, Math.round(item.rect.width))
-    const height = Math.max(0, Math.round(item.rect.height))
+    seenDisplayIds.add(item.displayId)
+    const dispW = Math.max(0, Math.round(display.bounds.width))
+    const dispH = Math.max(0, Math.round(display.bounds.height))
+    const left = Math.max(0, Math.min(dispW, Math.round(item.rect.x)))
+    const top = Math.max(0, Math.min(dispH, Math.round(item.rect.y)))
+    const right = Math.max(left, Math.min(dispW, Math.round(item.rect.x + item.rect.width)))
+    const bottom = Math.max(top, Math.min(dispH, Math.round(item.rect.y + item.rect.height)))
+    const width = right - left
+    const height = bottom - top
     if (width <= 0 || height <= 0) continue
     const sourceRect: Rect = {
-      x: Math.max(0, Math.round(item.rect.x)),
-      y: Math.max(0, Math.round(item.rect.y)),
+      x: left,
+      y: top,
       width,
       height,
     }
