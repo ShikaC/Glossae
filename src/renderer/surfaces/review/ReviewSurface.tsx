@@ -519,7 +519,7 @@ export function ReviewSurface() {
       const latest = await window.glossae.invoke('draft:get', { draftId: targetDraftId })
       if (activeDraftIdRef.current !== targetDraftId) return
       setDraft(latest)
-      const allOk = report.results.every((r) => r.status === 'ok')
+      const allOk = report.results.length > 0 && report.results.every((r) => r.status === 'ok')
       showToast(
         allOk
           ? isZh
@@ -661,6 +661,7 @@ export function ReviewSurface() {
   const canFinishPartial = Boolean(
     draft?.status === 'partial' &&
     sinkReport &&
+    sinkReport.results.length > 0 &&
     sinkReport.results.every((r) => r.status === 'ok' || r.status === 'blocked'),
   )
   const canRejectDraft = Boolean(

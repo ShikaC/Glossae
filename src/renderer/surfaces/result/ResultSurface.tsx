@@ -207,6 +207,29 @@ export function ResultSurface() {
     }, 3000)
   }
 
+  const handleClosePanel = useCallback((requestId: string) => {
+    // 面板关闭即刻清空渲染态中的截图 preview DataURL、轮次缓存与同步 ref，释放内存并阻断旧响应串扰
+    if (savedAutoCloseTimerRef.current !== null) {
+      window.clearTimeout(savedAutoCloseTimerRef.current)
+      savedAutoCloseTimerRef.current = null
+    }
+    currentRequestIdRef.current = null
+    conversationRequestIdsRef.current.clear()
+    submittingFollowUpRef.current = false
+    pendingFollowUpTextRef.current = null
+    userOpenedReviewRef.current = false
+    setSubmittingFollowUp(false)
+    setOpenPayload(null)
+    setBaseRequestId(null)
+    setTurns([])
+    setActiveDraft(null)
+    activeDraftIdRef.current = null
+    setSinkReport(null)
+    setDraftError(null)
+    setAutoSavedInResult(false)
+    void window.glossae.invoke('result:close', { requestId }).catch(() => undefined)
+  }, [])
+
   useEffect(() => {
     document.documentElement.dataset.transparent = 'true'
     let active = true
@@ -455,9 +478,8 @@ export function ResultSurface() {
         savedAutoCloseTimerRef.current = window.setTimeout(() => {
           savedAutoCloseTimerRef.current = null
           if (!pinnedRef.current && currentRequestIdRef.current === targetReqId) {
-            void window.glossae
-              .invoke('result:close', { requestId: targetReqId })
-              .catch(() => undefined)
+            // 复用统一关闭清理逻辑，同步释放截图 preview DataURL、轮次缓存与同步 ref
+            handleClosePanel(targetReqId)
           }
         }, 320)
       }
@@ -514,7 +536,7 @@ export function ResultSurface() {
       unsubDraftCreated()
       unsubSinkStatus()
     }
-  }, [])
+  }, [handleClosePanel])
 
   useDocumentTheme(config?.theme)
 
@@ -523,29 +545,6 @@ export function ResultSurface() {
   }, [locale])
 
   const retryingRef = useRef(false)
-
-  const handleClosePanel = useCallback((requestId: string) => {
-    // 面板关闭即刻清空渲染态中的截图 preview DataURL、轮次缓存与同步 ref，释放内存并阻断旧响应串扰
-    if (savedAutoCloseTimerRef.current !== null) {
-      window.clearTimeout(savedAutoCloseTimerRef.current)
-      savedAutoCloseTimerRef.current = null
-    }
-    currentRequestIdRef.current = null
-    conversationRequestIdsRef.current.clear()
-    submittingFollowUpRef.current = false
-    pendingFollowUpTextRef.current = null
-    userOpenedReviewRef.current = false
-    setSubmittingFollowUp(false)
-    setOpenPayload(null)
-    setBaseRequestId(null)
-    setTurns([])
-    setActiveDraft(null)
-    activeDraftIdRef.current = null
-    setSinkReport(null)
-    setDraftError(null)
-    setAutoSavedInResult(false)
-    void window.glossae.invoke('result:close', { requestId }).catch(() => undefined)
-  }, [])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

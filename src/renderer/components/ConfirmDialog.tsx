@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef } from 'react'
 import styles from './ConfirmDialog.module.css'
 
 export interface ConfirmDialogProps {
@@ -33,13 +33,27 @@ export function ConfirmDialog({
   const previousFocusRef = useRef<HTMLElement | null>(null)
   const submittingRef = useRef(false)
   const busyRef = useRef(busy)
+  const unlockTimerRef = useRef<number | null>(null)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     busyRef.current = busy
     if (!open || !busy) {
       submittingRef.current = false
     }
+    if (!open && unlockTimerRef.current !== null) {
+      window.clearTimeout(unlockTimerRef.current)
+      unlockTimerRef.current = null
+    }
   }, [open, busy])
+
+  useEffect(() => {
+    return () => {
+      if (unlockTimerRef.current !== null) {
+        window.clearTimeout(unlockTimerRef.current)
+        unlockTimerRef.current = null
+      }
+    }
+  }, [])
 
   useEffect(() => {
     if (!open) return
@@ -117,7 +131,11 @@ export function ConfirmDialog({
         }
       })
     } else {
-      window.setTimeout(() => {
+      if (unlockTimerRef.current !== null) {
+        window.clearTimeout(unlockTimerRef.current)
+      }
+      unlockTimerRef.current = window.setTimeout(() => {
+        unlockTimerRef.current = null
         if (!busyRef.current) {
           submittingRef.current = false
         }

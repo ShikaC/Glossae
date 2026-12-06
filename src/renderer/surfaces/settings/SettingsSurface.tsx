@@ -410,9 +410,11 @@ export function SettingsSurface({
           showToast('success', successMessage ?? t.app.saved)
           return true
         } catch (err) {
-          // 持久化失败时将本地乐观 UI 状态回滚至最后一份服务端确认快照
+          // 持久化失败时将本地乐观 UI 状态、文档主题与嵌入父组件外部主题一并回滚至最后一份服务端确认快照
           if (settingsRef.current) {
             setSettings(settingsRef.current)
+            applyDocumentTheme(settingsRef.current.theme)
+            onSettingsChangedRef.current?.(settingsRef.current)
           }
           const appErr = err as AppError
           showToast('error', `${appErr.code ?? 'ERROR'}: ${appErr.message ?? '保存失败'}`)
@@ -731,23 +733,25 @@ export function SettingsSurface({
       showToast('error', !name ? '引擎名称不能为空' : (check.error?.message ?? '模板无效'))
       return
     }
-    const maxOrder = settings.search.engines.reduce((m, e) => Math.max(m, e.order), 0)
-    const nextEngines = [
-      ...settings.search.engines,
-      {
-        id: crypto.randomUUID(),
-        name,
-        template,
-        builtin: false,
-        enabled: true,
-        order: maxOrder + 10,
-      },
-    ]
-    const ok = await savePatch({
-      search: {
-        engines: nextEngines,
-        activeEngineId: settings.search.activeEngineId,
-      },
+    const newEngineId = crypto.randomUUID()
+    const ok = await savePatch((latest) => {
+      const maxOrder = latest.search.engines.reduce((m, e) => Math.max(m, e.order), 0)
+      return {
+        search: {
+          engines: [
+            ...latest.search.engines,
+            {
+              id: newEngineId,
+              name,
+              template,
+              builtin: false,
+              enabled: true,
+              order: maxOrder + 10,
+            },
+          ],
+          activeEngineId: latest.search.activeEngineId,
+        },
+      }
     })
     if (ok) {
       setCustomEngineName('')
@@ -1487,17 +1491,26 @@ export function SettingsSurface({
                         if (!moved) return
                         nextOrdered.splice(toIdx, 0, moved)
 
-                        const nextInputs: ModelProfileInput[] = nextOrdered.map(toProfileInput)
-                        const nextActiveId = nextInputs[0]?.id ?? null
+                        const nextActiveId = nextOrdered[0]?.id ?? null
                         setSettings({
                           ...settings,
                           profiles: nextOrdered,
                           activeProfileId: nextActiveId,
                         })
-                        void savePatch(
-                          { profiles: nextInputs, activeProfileId: nextActiveId },
-                          isZh ? '已更新模型调用顺序' : 'Model order updated',
-                        )
+                        void savePatch((latest) => {
+                          const latestOrdered = [...latest.profiles]
+                          const lFromIdx = latestOrdered.findIndex((p) => p.id === fromId)
+                          const lToIdx = latestOrdered.findIndex((p) => p.id === toId)
+                          if (lFromIdx < 0 || lToIdx < 0 || lFromIdx === lToIdx) return null
+                          const [lMoved] = latestOrdered.splice(lFromIdx, 1)
+                          if (!lMoved) return null
+                          latestOrdered.splice(lToIdx, 0, lMoved)
+                          const latestInputs: ModelProfileInput[] = latestOrdered.map(toProfileInput)
+                          return {
+                            profiles: latestInputs,
+                            activeProfileId: latestInputs[0]?.id ?? null,
+                          }
+                        }, isZh ? '已更新模型调用顺序' : 'Model order updated')
                       }
 
                       return (
@@ -1665,7 +1678,9 @@ export function SettingsSurface({
                     const nextBudget = Number(val)
                     const nextContext = { ...settings.context, budgetTokens: nextBudget }
                     setSettings({ ...settings, context: nextContext })
-                    void savePatch({ context: nextContext })
+                    void savePatch((latest) => ({
+                      context: { ...latest.context, budgetTokens: nextBudget },
+                    }))
                   }
                 }}
               />
@@ -1687,7 +1702,12 @@ export function SettingsSurface({
                     type="button"
                     className={`${styles.btn} ${styles.btnSm}`}
                     disabled={saving}
-                    onClick={() => void savePatch({ context: settings.context })}
+                    onClick={() => {
+                      const targetBudget = settings.context.budgetTokens
+                      void savePatch((latest) => ({
+                        context: { ...latest.context, budgetTokens: targetBudget },
+                      }))
+                    }}
                   >
                     {t.app.save}
                   </button>
@@ -1700,9 +1720,14 @@ export function SettingsSurface({
                 type="checkbox"
                 checked={settings.context.enableWindowTitle}
                 onChange={(e) => {
-                  const nextContext = { ...settings.context, enableWindowTitle: e.target.checked }
-                  setSettings({ ...settings, context: nextContext })
-                  void savePatch({ context: nextContext })
+                  const checked = e.target.checked
+                  setSettings({
+                    ...settings,
+                    context: { ...settings.context, enableWindowTitle: checked },
+                  })
+                  void savePatch((latest) => ({
+                    context: { ...latest.context, enableWindowTitle: checked },
+                  }))
                 }}
               />
               <span>{t.context.enableWindowTitle}</span>
@@ -1713,9 +1738,14 @@ export function SettingsSurface({
                 type="checkbox"
                 checked={settings.context.enableSurrounding}
                 onChange={(e) => {
-                  const nextContext = { ...settings.context, enableSurrounding: e.target.checked }
-                  setSettings({ ...settings, context: nextContext })
-                  void savePatch({ context: nextContext })
+                  const checked = e.target.checked
+                  setSettings({
+                    ...settings,
+                    context: { ...settings.context, enableSurrounding: checked },
+                  })
+                  void savePatch((latest) => ({
+                    context: { ...latest.context, enableSurrounding: checked },
+                  }))
                 }}
               />
               <span>{t.context.enableSurrounding}</span>
@@ -1727,9 +1757,14 @@ export function SettingsSurface({
                 type="checkbox"
                 checked={settings.context.enableUrl}
                 onChange={(e) => {
-                  const nextContext = { ...settings.context, enableUrl: e.target.checked }
-                  setSettings({ ...settings, context: nextContext })
-                  void savePatch({ context: nextContext })
+                  const checked = e.target.checked
+                  setSettings({
+                    ...settings,
+                    context: { ...settings.context, enableUrl: checked },
+                  })
+                  void savePatch((latest) => ({
+                    context: { ...latest.context, enableUrl: checked },
+                  }))
                 }}
               />
               <span>{t.context.enableUrl}</span>
@@ -1741,9 +1776,14 @@ export function SettingsSurface({
                 type="checkbox"
                 checked={settings.context.enableDocument}
                 onChange={(e) => {
-                  const nextContext = { ...settings.context, enableDocument: e.target.checked }
-                  setSettings({ ...settings, context: nextContext })
-                  void savePatch({ context: nextContext })
+                  const checked = e.target.checked
+                  setSettings({
+                    ...settings,
+                    context: { ...settings.context, enableDocument: checked },
+                  })
+                  void savePatch((latest) => ({
+                    context: { ...latest.context, enableDocument: checked },
+                  }))
                 }}
               />
               <span>{t.context.enableDocument}</span>
@@ -2144,12 +2184,12 @@ export function SettingsSurface({
                     })),
                   ]}
                   onChange={(val) =>
-                    void savePatch({
+                    void savePatch((latest) => ({
                       search: {
-                        engines: settings.search.engines,
+                        engines: latest.search.engines,
                         activeEngineId: val ? val : null,
                       },
-                    })
+                    }))
                   }
                 />
               </div>
@@ -2233,9 +2273,7 @@ export function SettingsSurface({
                             : `Permanently removes "${engine.name}" (${engine.template}) from your search engines.`,
                           confirmLabel: isZh ? '确认删除' : 'Confirm Delete',
                           onConfirm: async () => {
-                            const latest = settingsRef.current
-                            if (!latest) return
-                            await savePatch({
+                            await savePatch((latest) => ({
                               search: {
                                 engines: latest.search.engines.filter(
                                   (item) => item.id !== engine.id,
@@ -2245,7 +2283,7 @@ export function SettingsSurface({
                                     ? null
                                     : latest.search.activeEngineId,
                               },
-                            })
+                            }))
                           },
                         })
                       }
@@ -2336,12 +2374,14 @@ export function SettingsSurface({
                     label: isZh ? opt.labelZh : opt.labelEn,
                   }))}
                   onChange={(val) => {
-                    const nextKnowledge = {
-                      ...settings.knowledge,
-                      draftRetentionDays: Number(val),
-                    }
-                    setSettings({ ...settings, knowledge: nextKnowledge })
-                    void savePatch({ knowledge: nextKnowledge })
+                    const nextDays = Number(val)
+                    setSettings({
+                      ...settings,
+                      knowledge: { ...settings.knowledge, draftRetentionDays: nextDays },
+                    })
+                    void savePatch((latest) => ({
+                      knowledge: { ...latest.knowledge, draftRetentionDays: nextDays },
+                    }))
                   }}
                 />
               </div>
@@ -2351,12 +2391,14 @@ export function SettingsSurface({
                   type="checkbox"
                   checked={settings.knowledge.autoApproveHighConfidence}
                   onChange={(e) => {
-                    const nextKnowledge = {
-                      ...settings.knowledge,
-                      autoApproveHighConfidence: e.target.checked,
-                    }
-                    setSettings({ ...settings, knowledge: nextKnowledge })
-                    void savePatch({ knowledge: nextKnowledge })
+                    const checked = e.target.checked
+                    setSettings({
+                      ...settings,
+                      knowledge: { ...settings.knowledge, autoApproveHighConfidence: checked },
+                    })
+                    void savePatch((latest) => ({
+                      knowledge: { ...latest.knowledge, autoApproveHighConfidence: checked },
+                    }))
                   }}
                 />
                 <span>
@@ -2411,12 +2453,20 @@ export function SettingsSurface({
                   type="checkbox"
                   checked={settings.knowledge.obsidian.enabled}
                   onChange={(e) => {
-                    const nextKnowledge = {
-                      ...settings.knowledge,
-                      obsidian: { ...settings.knowledge.obsidian, enabled: e.target.checked },
-                    }
-                    setSettings({ ...settings, knowledge: nextKnowledge })
-                    void savePatch({ knowledge: nextKnowledge })
+                    const checked = e.target.checked
+                    setSettings({
+                      ...settings,
+                      knowledge: {
+                        ...settings.knowledge,
+                        obsidian: { ...settings.knowledge.obsidian, enabled: checked },
+                      },
+                    })
+                    void savePatch((latest) => ({
+                      knowledge: {
+                        ...latest.knowledge,
+                        obsidian: { ...latest.knowledge.obsidian, enabled: checked },
+                      },
+                    }))
                   }}
                 />
                 <span>
@@ -2469,15 +2519,25 @@ export function SettingsSurface({
                       setCustomFilenameMode(true)
                     } else {
                       setCustomFilenameMode(false)
-                      const nextKnowledge = {
-                        ...settings.knowledge,
-                        obsidian: {
-                          ...settings.knowledge.obsidian,
-                          fileNameTemplate: val,
+                      setSettings({
+                        ...settings,
+                        knowledge: {
+                          ...settings.knowledge,
+                          obsidian: {
+                            ...settings.knowledge.obsidian,
+                            fileNameTemplate: val,
+                          },
                         },
-                      }
-                      setSettings({ ...settings, knowledge: nextKnowledge })
-                      void savePatch({ knowledge: nextKnowledge })
+                      })
+                      void savePatch((latest) => ({
+                        knowledge: {
+                          ...latest.knowledge,
+                          obsidian: {
+                            ...latest.knowledge.obsidian,
+                            fileNameTemplate: val,
+                          },
+                        },
+                      }))
                     }
                   }}
                 />
@@ -2504,7 +2564,18 @@ export function SettingsSurface({
                       type="button"
                       className={`${styles.btn} ${styles.btnSm}`}
                       disabled={saving}
-                      onClick={() => void savePatch({ knowledge: settings.knowledge })}
+                      onClick={() => {
+                        const targetTemplate = settings.knowledge.obsidian.fileNameTemplate
+                        void savePatch((latest) => ({
+                          knowledge: {
+                            ...latest.knowledge,
+                            obsidian: {
+                              ...latest.knowledge.obsidian,
+                              fileNameTemplate: targetTemplate,
+                            },
+                          },
+                        }))
+                      }}
                     >
                       {t.app.save}
                     </button>
@@ -2542,7 +2613,15 @@ export function SettingsSurface({
                       type="button"
                       className={`${styles.btn} ${styles.btnPrimary}`}
                       disabled={saving}
-                      onClick={() => void savePatch({ knowledge: settings.knowledge })}
+                      onClick={() => {
+                        const targetFolder = settings.knowledge.obsidian.folder
+                        void savePatch((latest) => ({
+                          knowledge: {
+                            ...latest.knowledge,
+                            obsidian: { ...latest.knowledge.obsidian, folder: targetFolder },
+                          },
+                        }))
+                      }}
                     >
                       {t.app.save}
                     </button>
@@ -2594,9 +2673,14 @@ export function SettingsSurface({
                   type="checkbox"
                   checked={settings.archive.enabled}
                   onChange={(e) => {
-                    const nextArchive = { ...settings.archive, enabled: e.target.checked }
-                    setSettings({ ...settings, archive: nextArchive })
-                    void savePatch({ archive: nextArchive })
+                    const checked = e.target.checked
+                    setSettings({
+                      ...settings,
+                      archive: { ...settings.archive, enabled: checked },
+                    })
+                    void savePatch((latest) => ({
+                      archive: { ...latest.archive, enabled: checked },
+                    }))
                   }}
                 />
                 <span>
@@ -2611,12 +2695,14 @@ export function SettingsSurface({
                   disabled={!settings.archive.enabled}
                   checked={settings.archive.saveCaptureImages}
                   onChange={(e) => {
-                    const nextArchive = {
-                      ...settings.archive,
-                      saveCaptureImages: e.target.checked,
-                    }
-                    setSettings({ ...settings, archive: nextArchive })
-                    void savePatch({ archive: nextArchive })
+                    const checked = e.target.checked
+                    setSettings({
+                      ...settings,
+                      archive: { ...settings.archive, saveCaptureImages: checked },
+                    })
+                    void savePatch((latest) => ({
+                      archive: { ...latest.archive, saveCaptureImages: checked },
+                    }))
                   }}
                 />
                 <span>

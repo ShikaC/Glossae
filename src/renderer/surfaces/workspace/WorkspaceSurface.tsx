@@ -63,14 +63,19 @@ export function WorkspaceSurface() {
   const [settings, setSettings] = useState<AppSettingsView | null>(null)
   const [view, setView] = useState<WorkspaceView>('settings')
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general')
-  const [summaries, setSummaries] = useState<ArchivedConversationSummary[]>([])
+  const [summaries, setSummariesRaw] = useState<ArchivedConversationSummary[]>([])
+  const summariesRef = useRef<ArchivedConversationSummary[]>([])
+  const setSummaries = useCallback((next: ArchivedConversationSummary[]) => {
+    summariesRef.current = next
+    setSummariesRaw(next)
+  }, [])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [activeConversation, setActiveConversation] = useState<ArchivedConversationRecord | null>(
     null,
   )
   const [filterText, setFilterText] = useState('')
   const [streamingState, setStreamingStateRaw] = useState<WorkspaceStreamingState | null>(null)
-  // 同步追踪活跃流式状态，避免在 React 19 批处理下依赖 setState updater 副作用判断命中
+  // 同步追踪活跃流式状态：在 updater 外基于 ref 同步计算 next 后再写入 state，避免在 React 19 state updater 内产生副作用
   const streamingStateRef = useRef<WorkspaceStreamingState | null>(null)
   const updateStreamingState = useCallback(
     (
@@ -79,11 +84,9 @@ export function WorkspaceSurface() {
         | null
         | ((prev: WorkspaceStreamingState | null) => WorkspaceStreamingState | null),
     ) => {
-      setStreamingStateRaw((prev) => {
-        const next = typeof updater === 'function' ? updater(prev) : updater
-        streamingStateRef.current = next
-        return next
-      })
+      const next = typeof updater === 'function' ? updater(streamingStateRef.current) : updater
+      streamingStateRef.current = next
+      setStreamingStateRaw(next)
     },
     [],
   )
@@ -173,12 +176,17 @@ export function WorkspaceSurface() {
 
     const unsubConversations = window.glossae.on('conversations:changed', (nextSummaries) => {
       setSummaries(nextSummaries)
-      // 若任意正在流式的会话已被归档或删除（不再出现在活跃列表），同步清理其流式状态与缓存，杜绝恢复后 isBusy 永久死锁
+      // 若任意正在流式的会话已被归档或删除（不再出现在活跃列表），同步清理其流式状态与缓存，杜绝恢复后 isBusy 永久死锁；
+      // 豁免未创建会话即报错的占位错误态（conversationId === 'error' 或已有 error），避免被后台列表广播误清
       const activeIds = new Set(nextSummaries.map((item) => item.id))
       const curStream = streamingStateRef.current
-      if (curStream && !activeIds.has(curStream.conversationId)) {
+      if (
+        curStream &&
+        !curStream.error &&
+        curStream.conversationId !== 'error' &&
+        !activeIds.has(curStream.conversationId)
+      ) {
         earlyStreamBufferRef.current.delete(curStream.requestId)
-        streamingStateRef.current = null
         setStreamingState(null)
       }
       const currentId = selectedIdRef.current
@@ -280,7 +288,7 @@ export function WorkspaceSurface() {
       unsubWsDone()
       unsubIndexStatus()
     }
-  }, [loadConversationDetail, selectConversationId, setStreamingState])
+  }, [loadConversationDetail, selectConversationId, setStreamingState, setSummaries])
 
   const effectiveTheme = useDocumentTheme(settings?.theme)
 
@@ -347,22 +355,19 @@ export function WorkspaceSurface() {
   }
 
   async function handleArchiveConversation(conversationId: string): Promise<void> {
-    // 提前捕获当前选中态与候选下一会话，避免归档期间 conversations:changed 先将 selectedIdRef 置空导致失焦
+    // 提前捕获当前选中态；归档完成后再基于最新 summariesRef 计算下一个可用会话，避免陈旧闭包选中已归档/删除项
     const wasSelected = selectedIdRef.current === conversationId
-    const nextCandidate = wasSelected
-      ? (summaries.find((s) => s.id !== conversationId) ?? null)
-      : null
     try {
       await window.glossae.invoke('conversations:archive', { conversationId })
       if (streamingStateRef.current?.conversationId === conversationId) {
         earlyStreamBufferRef.current.delete(streamingStateRef.current.requestId)
-        streamingStateRef.current = null
         setStreamingState(null)
       }
       if (
         wasSelected &&
         (selectedIdRef.current === conversationId || selectedIdRef.current === null)
       ) {
+        const nextCandidate = summariesRef.current.find((s) => s.id !== conversationId) ?? null
         selectConversationId(nextCandidate?.id ?? null)
         if (nextCandidate) {
           void loadConversationDetail(nextCandidate.id)

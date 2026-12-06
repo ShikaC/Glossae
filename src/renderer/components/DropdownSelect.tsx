@@ -157,7 +157,7 @@ export function DropdownSelect({
   useEffect(() => {
     if (!isOpen || highlightIndex < 0 || !menuRef.current) return
     const items = menuRef.current.querySelectorAll<HTMLButtonElement>('[role="option"]')
-    items[highlightIndex]?.scrollIntoView({ block: 'nearest' })
+    items[highlightIndex]?.scrollIntoView?.({ block: 'nearest' })
   }, [isOpen, highlightIndex])
 
   function openMenu(): void {
