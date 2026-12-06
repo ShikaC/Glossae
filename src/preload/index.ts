@@ -43,8 +43,11 @@ const REPLAYABLE_STATE_CHANNELS = new Set<SendChannel>([
 ])
 
 const activeListeners = new Map<SendChannel, Set<(payload: unknown) => void>>()
-const bufferedBeforeSubscribe = new Map<SendChannel, { payload: unknown; gen: number }>()
-const pendingReplayCleanups = new Set<SendChannel>()
+const bufferedBeforeSubscribe = new Map<
+  SendChannel,
+  { payload: unknown; gen: number; delivered: boolean }
+>()
+const pendingReplayCleanupGen = new Map<SendChannel, number>()
 let nextBufferGen = 1
 
 for (const channel of SEND_CHANNELS) {
@@ -59,7 +62,7 @@ for (const channel of SEND_CHANNELS) {
       return
     }
     if (REPLAYABLE_STATE_CHANNELS.has(channel)) {
-      bufferedBeforeSubscribe.set(channel, { payload, gen: nextBufferGen++ })
+      bufferedBeforeSubscribe.set(channel, { payload, gen: nextBufferGen++, delivered: false })
     }
   })
 }
@@ -107,32 +110,39 @@ const glossaeApi: GlossaeBridgeApi = {
     set.add(typedListener)
 
     // 若主进程在组件挂载前已推送过状态事件，延后至微任务确认监听器仍存活后再投递，
-    // 并在同批次全部订阅者消费完后的下一微任务统一清理缓冲：
-    // 1) 防止 React 18/19 StrictMode 双挂载首次 cleanup 丢弃预缓冲状态；
-    // 2) 允许同一渲染 commit 内多个订阅者（如 WorkspaceSurface + SettingsSurface）共享同一份初始状态；
-    // 3) 若期间有更新的实时事件到达，gen 失效立即跳过旧快照投递。
+    // 并在同批次全部订阅者消费完后的下一微任务按 gen 精确清理缓冲：
+    // 1) 防止 React 18/19 StrictMode 双挂载首次 cleanup（未触发交付，delivered=false）提前丢弃预缓冲状态；
+    // 2) 允许同一渲染 commit 内多个订阅者共享同一份初始状态；
+    // 3) 即使订阅者在回调内同步退订（一次性监听），只要已发生至少一次真实交付（delivered=true），仍会清理缓冲；
+    // 4) 按 gen 追踪清理微任务，杜绝跨代阻塞导致新快照滞留。
     const buffered = bufferedBeforeSubscribe.get(channel)
     if (buffered) {
       const { payload: pending, gen } = buffered
-      queueMicrotask(() => {
-        if (set?.has(typedListener) && bufferedBeforeSubscribe.get(channel)?.gen === gen) {
-          listener(pending as IpcSendMap[C])
-        }
-      })
-      if (!pendingReplayCleanups.has(channel)) {
-        pendingReplayCleanups.add(channel)
+      const scheduleCleanupForGen = () => {
+        if (pendingReplayCleanupGen.get(channel) === gen) return
+        pendingReplayCleanupGen.set(channel, gen)
         queueMicrotask(() => {
           queueMicrotask(() => {
-            pendingReplayCleanups.delete(channel)
-            if (
-              bufferedBeforeSubscribe.get(channel)?.gen === gen &&
-              (activeListeners.get(channel)?.size ?? 0) > 0
-            ) {
+            if (pendingReplayCleanupGen.get(channel) === gen) {
+              pendingReplayCleanupGen.delete(channel)
+            }
+            const current = bufferedBeforeSubscribe.get(channel)
+            if (current?.gen === gen && current.delivered) {
               bufferedBeforeSubscribe.delete(channel)
             }
           })
         })
       }
+      queueMicrotask(() => {
+        const current = bufferedBeforeSubscribe.get(channel)
+        if (set?.has(typedListener) && current?.gen === gen) {
+          current.delivered = true
+          // 若同代先前的清理微任务已执行完毕（例如异步微任务延迟订阅），交付后立即补排清理，杜绝已消费快照滞留
+          scheduleCleanupForGen()
+          listener(pending as IpcSendMap[C])
+        }
+      })
+      scheduleCleanupForGen()
     }
 
     return () => {

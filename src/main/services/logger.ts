@@ -40,10 +40,10 @@ const MAX_LOG_MESSAGE_CHARS = 4096
 export function sanitizeLogMessage(raw: string): string {
   const sanitized = raw
     .replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+/gi, 'data:image/[REDACTED]')
-    // 覆盖 Bearer / Basic / Token / Digest 等常见 HTTP 认证方案及后续凭据
-    .replace(/\b((?:Bearer|Basic|Token|Digest)\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[REDACTED]')
+    // 覆盖 Bearer / Basic / Token / Digest / ApiKey 等常见 HTTP 认证方案及后续凭据
+    .replace(/\b((?:Bearer|Basic|Token|Digest|ApiKey)\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[REDACTED]')
     .replace(
-      /((?:x-api-key|x-subscription-token|authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|password|set-cookie|cookie)\s*["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic|Token)\s+)?[^\s"',;}{]{6,}/gi,
+      /((?:x-api-key|x-subscription-token|authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|password|set-cookie|cookie)\s*["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic|Token|Digest|ApiKey)\s+)?[^\s"',;}{]{6,}/gi,
       '$1[REDACTED]',
     )
     .replace(
@@ -126,6 +126,7 @@ export class StructuredLogger {
     if (stat.size < MAX_FILE_BYTES) return
 
     // 按 glossae.log.4 -> 删除, glossae.log.3 -> .4, ..., glossae.log -> .1 轮转
+    let rotatedMain = false
     for (let idx = MAX_ROTATED_FILES - 1; idx >= 1; idx -= 1) {
       const src = idx === 1 ? this.baseFilePath : `${this.baseFilePath}.${idx - 1}`
       const dst = `${this.baseFilePath}.${idx}`
@@ -135,17 +136,18 @@ export class StructuredLogger {
             fs.unlinkSync(dst)
           }
           fs.renameSync(src, dst)
+          if (idx === 1) rotatedMain = true
         } catch {
-          // Windows 文件被占用时若主日志已超 2 倍上限则原位截断，避免无限增长或阻断后续日志
-          if (idx === 1 && stat.size >= MAX_FILE_BYTES * 2) {
-            try {
-              fs.truncateSync(this.baseFilePath, 0)
-            } catch {
-              // ignore truncate failure
-            }
-          }
-          return
+          // 任意序号归档文件被占用时跳过剩余重命名，继续走下方主日志超限截断兜底
+          break
         }
+      }
+    }
+    if (!rotatedMain && stat.size >= MAX_FILE_BYTES * 2) {
+      try {
+        fs.truncateSync(this.baseFilePath, 0)
+      } catch {
+        // ignore truncate failure
       }
     }
   }

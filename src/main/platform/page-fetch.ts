@@ -25,6 +25,8 @@ export interface SafePageFetchOptions {
   fetchImpl?: typeof fetch
   /** 仅用于本地单测与 E2E 放行 127.0.0.1 / localhost 模拟服务器，生产环境默认为 false */
   allowLoopbackForTest?: boolean
+  /** 仅用于单测注入可控 DNS 解析器，允许本地直测 fetchWithPinnedIp 与双栈回退路径 */
+  dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>
   logger?: StructuredLogger
 }
 
@@ -276,7 +278,10 @@ export function assertSafeServiceBaseUrl(
 export async function assertSafeServiceBaseUrlAsync(
   rawUrl: string,
   errorCode: 'E_MODEL_PROFILE_INVALID' | 'E_CONTRACT_INVALID' = 'E_MODEL_PROFILE_INVALID',
-  options?: { skipDnsLookup?: boolean },
+  options?: {
+    skipDnsLookup?: boolean
+    dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>
+  },
 ): Promise<URL> {
   const parsed = assertSafeServiceBaseUrl(rawUrl, errorCode)
   if (options?.skipDnsLookup) {
@@ -284,14 +289,20 @@ export async function assertSafeServiceBaseUrlAsync(
   }
   const cleanHost = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '')
   if (net.isIP(cleanHost) === 0 && cleanHost.toLowerCase() !== 'localhost') {
+    let records: Array<{ address: string; family: number }>
     try {
-      const records = await dns.lookup(cleanHost, { all: true })
-      if (records.some((rec) => isCloudMetadataOrLinkLocalIp(rec.address))) {
-        throw new GlossaeError(errorCode, '服务域名解析指向受限云元数据或链路本地地址')
-      }
+      records = options?.dnsLookup
+        ? await options.dnsLookup(cleanHost)
+        : await dns.lookup(cleanHost, { all: true })
     } catch (err) {
       if (err instanceof GlossaeError) throw err
-      // 域名暂无法解析时交给后续 fetch 统一处理网络错误，避免本地 mock/代理误拦
+      // DNS 查询异常采取 fail-closed，避免攻击者通过首次 SERVFAIL/超时绕过云元数据拦截
+      throw new GlossaeError('E_PROVIDER_TIMEOUT', '服务域名解析失败，请检查网络或服务地址', {
+        retryable: true,
+      })
+    }
+    if (records.length === 0 || records.some((rec) => isCloudMetadataOrLinkLocalIp(rec.address))) {
+      throw new GlossaeError(errorCode, '服务域名解析无效或指向受限云元数据/链路本地地址')
     }
   }
   return parsed
@@ -301,18 +312,23 @@ export class SafePageFetchAdapter implements PageFetchPort {
   private readonly timeoutMs: number
   private readonly fetchImpl: typeof fetch
   private readonly allowLoopbackForTest: boolean
+  private readonly dnsLookup?: (
+    hostname: string,
+  ) => Promise<Array<{ address: string; family: number }>>
   private readonly logger?: StructuredLogger
 
   constructor(options: SafePageFetchOptions = {}) {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch
     this.allowLoopbackForTest = options.allowLoopbackForTest ?? false
+    this.dnsLookup = options.dnsLookup
     this.logger = options.logger
   }
 
-  private async assertSafeUrl(
-    rawUrl: string,
-  ): Promise<{ url: URL; pinnedIp?: { address: string; family: 4 | 6 } }> {
+  private async assertSafeUrl(rawUrl: string): Promise<{
+    url: URL
+    pinnedIps?: Array<{ address: string; family: 4 | 6 }>
+  }> {
     let parsed: URL
     try {
       parsed = new URL(rawUrl.trim())
@@ -325,29 +341,43 @@ export class SafePageFetchAdapter implements PageFetchPort {
     if (!this.allowLoopbackForTest && isBlockedPrivateHost(parsed.hostname)) {
       throw new GlossaeError('E_SEARCH_EXTRACT_FAILED', '出于安全限制，不抓取内网或本机地址')
     }
-    let pinnedIp: { address: string; family: 4 | 6 } | undefined
+    let pinnedIps: Array<{ address: string; family: 4 | 6 }> | undefined
     const rawHost = parsed.hostname.replace(/^\[|\]$/g, '')
     if (
-      !this.allowLoopbackForTest &&
       this.fetchImpl === globalThis.fetch &&
-      net.isIP(rawHost) === 0
+      net.isIP(rawHost) === 0 &&
+      (!this.allowLoopbackForTest || Boolean(this.dnsLookup))
     ) {
       let records: Array<{ address: string; family: number }>
       try {
-        records = await dns.lookup(rawHost.replace(/\.+$/, ''), { all: true })
+        const cleanHost = rawHost.replace(/\.+$/, '')
+        records = this.dnsLookup
+          ? await this.dnsLookup(cleanHost)
+          : await dns.lookup(cleanHost, { all: true })
       } catch {
         throw new GlossaeError('E_SEARCH_EXTRACT_FAILED', '网页域名解析失败，已中止抓取', {
           retryable: true,
         })
       }
-      if (records.length === 0 || records.some((rec) => isBlockedIpAddress(rec.address))) {
+      if (
+        records.length === 0 ||
+        (!this.allowLoopbackForTest && records.some((rec) => isBlockedIpAddress(rec.address)))
+      ) {
         throw new GlossaeError('E_SEARCH_EXTRACT_FAILED', '域名解析指向受限内网地址，已中止抓取')
       }
-      const first = records[0]!
-      const family: 4 | 6 = first.family === 6 || net.isIP(first.address) === 6 ? 6 : 4
-      pinnedIp = { address: first.address, family }
+      // 保留全部已校验 IP（IPv4/IPv6 双栈顺序回退，防止仅 IPv4 网络命中首个不可达 AAAA 直接失败）
+      const seen = new Set<string>()
+      const normalized: Array<{ address: string; family: 4 | 6 }> = []
+      for (const rec of records) {
+        const family: 4 | 6 = rec.family === 6 || net.isIP(rec.address) === 6 ? 6 : 4
+        const key = `${family}:${rec.address}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        normalized.push({ address: rec.address, family })
+      }
+      pinnedIps = normalized
     }
-    return { url: parsed, ...(pinnedIp ? { pinnedIp } : {}) }
+    return { url: parsed, ...(pinnedIps && pinnedIps.length > 0 ? { pinnedIps } : {}) }
   }
 
   async fetchUrl(rawUrl: string, externalSignal?: AbortSignal): Promise<WebPageExtractResult> {
@@ -373,14 +403,17 @@ export class SafePageFetchAdapter implements PageFetchPort {
           'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Glossae/1.0 Safari/537.36',
         Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        'Accept-Encoding': 'identity',
       }
       for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
         if (controller.signal.aborted) {
           throw new GlossaeError('E_SEARCH_EXTRACT_FAILED', '网页抓取已取消', { retryable: false })
         }
         response =
-          this.fetchImpl === globalThis.fetch && safeTarget.pinnedIp
-            ? await fetchWithPinnedIp(currentUrl, safeTarget.pinnedIp, headers, controller.signal)
+          this.fetchImpl === globalThis.fetch &&
+          safeTarget.pinnedIps &&
+          safeTarget.pinnedIps.length > 0
+            ? await fetchWithPinnedIps(currentUrl, safeTarget.pinnedIps, headers, controller.signal)
             : await this.fetchImpl(currentUrl.toString(), {
                 method: 'GET',
                 redirect: 'manual',
@@ -787,7 +820,36 @@ function stripTags(html: string): string {
  * 使用 Node 原生 http/https 并钉扎已校验的公网 IP（自定义 lookup + 保留 Host 与 TLS SNI），
  * 使 DNS 解析校验与 TCP 建连原子绑定，彻底阻断 DNS Rebinding（TOCTOU）攻击。
  */
-function fetchWithPinnedIp(
+async function fetchWithPinnedIps(
+  url: URL,
+  pinnedIps: ReadonlyArray<{ address: string; family: 4 | 6 }>,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<Response> {
+  let lastErr: unknown
+  for (let i = 0; i < pinnedIps.length; i += 1) {
+    if (signal.aborted) {
+      const abortErr = new Error('Aborted')
+      abortErr.name = 'AbortError'
+      throw abortErr
+    }
+    try {
+      return await fetchWithPinnedIp(url, pinnedIps[i]!, headers, signal)
+    } catch (err) {
+      lastErr = err
+      if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        throw err
+      }
+      // 仅在存在更多已校验双栈 IP 候选时回退尝试下一地址
+      if (i + 1 < pinnedIps.length) {
+        continue
+      }
+    }
+  }
+  throw lastErr
+}
+
+export function fetchWithPinnedIp(
   url: URL,
   pinnedIp: { address: string; family: 4 | 6 },
   headers: Record<string, string>,
@@ -802,7 +864,8 @@ function fetchWithPinnedIp(
     }
     const isHttps = url.protocol === 'https:'
     const transport = isHttps ? https : http
-    const sniHost = url.hostname.replace(/^\[|\]$/g, '')
+    // 剥离方括号与 FQDN 尾点（遵守 RFC 6066 SNI 规范）
+    const sniHost = url.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '')
     const pinnedLookup = (
       _hostname: string,
       options: unknown,
@@ -835,7 +898,10 @@ function fetchWithPinnedIp(
         port: url.port ? Number(url.port) : isHttps ? 443 : 80,
         path: `${url.pathname}${url.search}`,
         method: 'GET',
+        // 使用独立一次性连接，避免共享 globalAgent 按 host:port 跨 IP 复用旧 socket
+        agent: false,
         headers: {
+          'Accept-Encoding': 'identity',
           ...headers,
           Host: url.host,
         },
@@ -858,6 +924,10 @@ function fetchWithPinnedIp(
           const status = rawStatus >= 200 && rawStatus <= 599 ? rawStatus : 502
           const nullBodyStatus = status === 204 || status === 205 || status === 304
           const webStream = nullBodyStatus ? null : (Readable.toWeb(res) as ReadableStream)
+          if (nullBodyStatus) {
+            // 显式排空无响应体状态码底层流，避免套接字泄漏
+            res.resume()
+          }
           const response = new Response(webStream, {
             status,
             statusText: res.statusMessage ?? '',

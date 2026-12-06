@@ -858,6 +858,11 @@ export class KnowledgeService {
     }
 
     const nowIso = this.now().toISOString()
+    const previousSnapshots = stoppable.map((retry) => ({
+      retry,
+      updatedAt: retry.updatedAt,
+      targets: retry.targets.map((t) => ({ ...t })),
+    }))
     for (const retry of stoppable) {
       for (const target of retry.targets) {
         if (target.status === 'pending' || target.status === 'failed') {
@@ -867,7 +872,16 @@ export class KnowledgeService {
       }
       retry.updatedAt = nowIso
     }
-    this.persistSinkRetryAtomically()
+    try {
+      this.persistSinkRetryAtomically()
+    } catch (err) {
+      // 持久化失败时回滚内存态，防止内存 blocked 与磁盘 failed 分叉
+      for (const snap of previousSnapshots) {
+        snap.retry.updatedAt = snap.updatedAt
+        snap.retry.targets = snap.targets
+      }
+      throw err
+    }
 
     let primaryReport: SinkReport | null = null
     for (const retry of stoppable) {
@@ -1000,14 +1014,41 @@ export class KnowledgeService {
       return status
     }
 
-    const opened = this.sqliteIndex.open()
+    let opened = this.sqliteIndex.open()
+    if (!opened.ok) {
+      opened = this.sqliteIndex.resetCorruptDatabase()
+    }
     if (opened.ok) {
-      if (opened.needsRebuild || this.isSqliteOutOfSync()) {
+      let needsRebuild = opened.needsRebuild
+      if (!needsRebuild) {
         try {
-          this.sqliteIndex.rebuild(Array.from(this.entries.values()))
-          this.lastRebuiltAt = this.now().toISOString()
+          needsRebuild = this.isSqliteOutOfSync()
         } catch {
-          this.sqliteIndex.close()
+          needsRebuild = true
+        }
+      }
+      if (needsRebuild) {
+        const allEntries = Array.from(this.entries.values())
+        let rebuilt = false
+        try {
+          this.sqliteIndex.rebuild(allEntries)
+          rebuilt = true
+        } catch {
+          const recovered = this.sqliteIndex.resetCorruptDatabase()
+          if (recovered.ok) {
+            try {
+              this.sqliteIndex.rebuild(allEntries)
+              rebuilt = true
+            } catch {
+              this.sqliteIndex.close()
+            }
+          } else {
+            this.sqliteIndex.close()
+          }
+        }
+        if (rebuilt) {
+          this.lastRebuiltAt = this.now().toISOString()
+          this.reconcileSqliteRetriesAfterRebuild()
         }
       }
     }
@@ -1015,6 +1056,35 @@ export class KnowledgeService {
     const status = this.getStatus()
     this.onIndexStatus?.(status)
     return status
+  }
+
+  private reconcileSqliteRetriesAfterRebuild(): void {
+    let retryChanged = false
+    for (const [draftKey, record] of Array.from(this.retryRecords.entries())) {
+      const jsonlOk = record.targets.find((t) => t.sink === 'jsonl')?.status === 'ok'
+      const currentEntry = this.entries.get(record.entryId)
+      const sqliteTarget = record.targets.find((t) => t.sink === 'sqlite')
+      if (
+        jsonlOk &&
+        sqliteTarget &&
+        sqliteTarget.status !== 'ok' &&
+        currentEntry &&
+        Date.parse(currentEntry.updatedAt) >= Date.parse(record.snapshot.updatedAt)
+      ) {
+        sqliteTarget.status = 'ok'
+        delete sqliteTarget.code
+        record.updatedAt = this.now().toISOString()
+        retryChanged = true
+        if (record.targets.every((t) => t.status === 'ok')) {
+          this.transitionDraftAfterSinks(record.draftId, 'written')
+          this.retryRecords.delete(draftKey)
+        }
+        this.onSinkStatus?.(this.buildSinkReport(record))
+      }
+    }
+    if (retryChanged) {
+      this.persistSinkRetrySafe()
+    }
   }
 
   /**
@@ -1046,32 +1116,7 @@ export class KnowledgeService {
       this.lastRebuiltAt = this.now().toISOString()
 
       // 全量重建成功后，仅对 JSONL 已落盘且版本不早于当前重建快照的重试记录收敛 sqlite 目标
-      let retryChanged = false
-      for (const [draftKey, record] of Array.from(this.retryRecords.entries())) {
-        const jsonlOk = record.targets.find((t) => t.sink === 'jsonl')?.status === 'ok'
-        const currentEntry = this.entries.get(record.entryId)
-        const sqliteTarget = record.targets.find((t) => t.sink === 'sqlite')
-        if (
-          jsonlOk &&
-          sqliteTarget &&
-          sqliteTarget.status !== 'ok' &&
-          currentEntry &&
-          Date.parse(currentEntry.updatedAt) >= Date.parse(record.snapshot.updatedAt)
-        ) {
-          sqliteTarget.status = 'ok'
-          delete sqliteTarget.code
-          record.updatedAt = this.now().toISOString()
-          retryChanged = true
-          if (record.targets.every((t) => t.status === 'ok')) {
-            this.transitionDraftAfterSinks(record.draftId, 'written')
-            this.retryRecords.delete(draftKey)
-          }
-          this.onSinkStatus?.(this.buildSinkReport(record))
-        }
-      }
-      if (retryChanged) {
-        this.persistSinkRetrySafe()
-      }
+      this.reconcileSqliteRetriesAfterRebuild()
     } else {
       this.lastRebuiltAt = this.now().toISOString()
     }
@@ -1314,15 +1359,10 @@ export class KnowledgeService {
     }
 
     if (corruptDetected) {
-      if (unrecoverableCount === 0) {
-        this.persistSinkRetryAtomically()
-        this.sinkRetryOk = true
-      } else {
-        this.persistSinkRetryAtomically()
-        this.sinkRetryOk = false
-      }
+      const persisted = this.persistSinkRetrySafe()
+      this.sinkRetryOk = unrecoverableCount === 0 && persisted
     } else if (rebuiltCount > 0) {
-      this.persistSinkRetryAtomically()
+      this.persistSinkRetrySafe()
     }
   }
 
@@ -1655,6 +1695,10 @@ export class KnowledgeService {
             } else if (allCoveredByCurrent) {
               this.retryRecords.delete(oldRetry.draftId)
               this.transitionDraftAfterSinksSafe(oldRetry.draftId, 'written')
+            } else {
+              // 保留尚未被当前目标集合接管的旧派生重试记录时，同步升级快照至最新已落盘释义，防止手动重试倒灌旧内容
+              oldRetry.snapshot = record.snapshot
+              oldRetry.updatedAt = this.now().toISOString()
             }
           }
         }

@@ -31,6 +31,10 @@ export interface SearchViewControllerOptions {
 }
 
 let downloadHookInstalled = false
+let activePolicyDelegate: {
+  isAllowedSubresourceUrl: (rawUrl: string) => boolean
+  allowLoopbackForTest: boolean
+} | null = null
 
 export class SearchViewController {
   private readonly onStatePatch: (patch: Partial<SearchState>) => void
@@ -102,6 +106,11 @@ export class SearchViewController {
   }
 
   private ensureDownloadPolicy(): void {
+    // 始终将共享 partition 的网络策略委托指向当前最新实例，避免多实例/测试重建后旧闭包生效
+    activePolicyDelegate = {
+      isAllowedSubresourceUrl: (rawUrl: string) => this.isAllowedSubresourceUrl(rawUrl),
+      allowLoopbackForTest: this.allowLoopbackForTest,
+    }
     if (downloadHookInstalled) return
     downloadHookInstalled = true
     const searchSession = session.fromPartition(SEARCH_PARTITION)
@@ -115,11 +124,12 @@ export class SearchViewController {
     const blockedDnsCache = new Map<string, number>()
     const BLOCKED_DNS_TTL_MS = 30_000
     searchSession.webRequest.onBeforeRequest((details, callback) => {
-      if (!this.isAllowedSubresourceUrl(details.url)) {
+      const delegate = activePolicyDelegate
+      if (!delegate || !delegate.isAllowedSubresourceUrl(details.url)) {
         callback({ cancel: true })
         return
       }
-      if (this.allowLoopbackForTest) {
+      if (delegate.allowLoopbackForTest) {
         callback({ cancel: false })
         return
       }

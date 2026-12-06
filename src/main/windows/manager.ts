@@ -134,8 +134,23 @@ interface ManagedWindowEntry {
   window: BrowserWindow
   loaded: boolean
   loadCount: number
+  /** 期望可见态标记，防止窗口在 ready-to-show 触发前已被隐藏/关闭时被延迟回调意外重新弹出 */
+  visibleIntent: boolean
   pendingSends: Array<{ channel: SendChannel; payload: unknown }>
 }
+
+const MAX_PENDING_SENDS = 64
+const COALESCIBLE_PENDING_CHANNELS = new Set<SendChannel>([
+  'selection:changed',
+  'context:changed',
+  'result:open',
+  'settings:navigate',
+  'workspace:navigate',
+  'knowledge:init',
+  'draft:init',
+  'app:runtimeConfigChanged',
+  'capture:activate',
+])
 
 interface ManagedCaptureOverlay {
   displayId: number
@@ -162,7 +177,16 @@ export class WindowManager {
   private readonly senderToSurface = new Map<number, WindowSurface>()
   private activeCaptureOwnerSenderId: number | null = null
   private closingCaptureOverlays = false
+  private captureOverlaysVisible = true
   private captureCursorWatchTimer: ReturnType<typeof setInterval> | null = null
+  private readonly onNativeThemeUpdated = (): void => {
+    const bg = nativeTheme.shouldUseDarkColors ? '#11141a' : '#f7f8fa'
+    for (const [surface, entry] of this.singleWindows.entries()) {
+      if (!SURFACE_SPECS[surface].transparent && !entry.window.isDestroyed()) {
+        entry.window.setBackgroundColor(bg)
+      }
+    }
+  }
   private lastCursorDisplayId: number | null = null
   private currentSettingsSection: SettingsSection = 'general'
   private currentKnowledgeState: KnowledgeOpenState = { view: 'entries' }
@@ -215,14 +239,7 @@ export class WindowManager {
       })
     }
 
-    nativeTheme.on('updated', () => {
-      const bg = nativeTheme.shouldUseDarkColors ? '#11141a' : '#f7f8fa'
-      for (const [surface, entry] of this.singleWindows.entries()) {
-        if (!SURFACE_SPECS[surface].transparent && !entry.window.isDestroyed()) {
-          entry.window.setBackgroundColor(bg)
-        }
-      }
-    })
+    nativeTheme.on('updated', this.onNativeThemeUpdated)
   }
 
   setReloadCallbacks(callbacks: {
@@ -251,6 +268,10 @@ export class WindowManager {
     if (this.dockHideTimer) {
       clearTimeout(this.dockHideTimer)
       this.dockHideTimer = null
+    }
+    if (this.captureCursorWatchTimer) {
+      clearInterval(this.captureCursorWatchTimer)
+      this.captureCursorWatchTimer = null
     }
   }
 
@@ -339,6 +360,7 @@ export class WindowManager {
       this.currentSettingsSection = target.section
     }
     const entry = this.ensureSingleWindow('settings', { show: true })
+    entry.visibleIntent = true
     if (entry.window.isMinimized()) {
       entry.window.restore()
     }
@@ -361,6 +383,7 @@ export class WindowManager {
   openSettings(section: SettingsSection = 'general'): BrowserWindow {
     this.currentSettingsSection = section
     const entry = this.ensureSingleWindow('settings', { show: true })
+    entry.visibleIntent = true
     if (entry.window.isMinimized()) {
       entry.window.restore()
     }
@@ -385,6 +408,7 @@ export class WindowManager {
       }
     }
     const entry = this.ensureSingleWindow('knowledge', { show: true })
+    entry.visibleIntent = true
     if (entry.window.isMinimized()) {
       entry.window.restore()
     }
@@ -408,6 +432,7 @@ export class WindowManager {
     this.reviewDraftFetched = false
 
     const entry = this.ensureSingleWindow('review', { show: true })
+    entry.visibleIntent = true
     if (entry.window.isMinimized()) {
       entry.window.restore()
     }
@@ -436,6 +461,8 @@ export class WindowManager {
     this.clearReviewHandshakeTimer()
     const entry = this.singleWindows.get('review')
     if (entry && !entry.window.isDestroyed()) {
+      entry.visibleIntent = false
+      entry.pendingSends = entry.pendingSends.filter((msg) => msg.channel !== 'draft:init')
       entry.window.hide()
     }
   }
@@ -485,6 +512,7 @@ export class WindowManager {
       if (this.currentReviewDraftId !== draftId || this.reviewDraftFetched) return
       const entry = this.singleWindows.get('review')
       if (entry && !entry.window.isDestroyed()) {
+        entry.visibleIntent = false
         this.options.logger?.warn('window', {
           code: 'E_RENDERER_TIMEOUT',
           message: `审核窗口未在 2 秒内调用 draft:get（draftId=${draftId}），已隐藏窗口并保留草稿`,
@@ -555,6 +583,10 @@ export class WindowManager {
   hideToolbar(selectionId: string): void {
     const entry = this.singleWindows.get('toolbar')
     if (!entry || entry.window.isDestroyed()) return
+    entry.visibleIntent = false
+    entry.pendingSends = entry.pendingSends.filter(
+      (msg) => msg.channel !== 'selection:changed' && msg.channel !== 'context:changed',
+    )
     this.sendToEntry(entry, 'toolbar:hide', { selectionId })
     entry.window.hide()
   }
@@ -672,8 +704,17 @@ export class WindowManager {
   hideResultPanel(): void {
     const entry = this.singleWindows.get('result')
     if (!entry || entry.window.isDestroyed()) return
-    // 清空尚未送达的 result:open，防止窗口首次加载完成时重放已关闭会话的旧载荷
-    entry.pendingSends = entry.pendingSends.filter((msg) => msg.channel !== 'result:open')
+    entry.visibleIntent = false
+    // 清空尚未送达的旧会话结果与流式事件，防止窗口首次加载完成时重放已关闭会话
+    entry.pendingSends = entry.pendingSends.filter(
+      (msg) =>
+        msg.channel !== 'result:open' &&
+        msg.channel !== 'ai:started' &&
+        msg.channel !== 'ai:delta' &&
+        msg.channel !== 'ai:done' &&
+        msg.channel !== 'ai:error' &&
+        msg.channel !== 'draft:create',
+    )
     entry.window.hide()
   }
 
@@ -917,6 +958,7 @@ export class WindowManager {
    * 截图抓取前临时隐藏全部覆盖层，抓取完成后恢复可见，保证画面无遮罩污染。
    */
   async setCaptureOverlaysVisible(visible: boolean): Promise<void> {
+    this.captureOverlaysVisible = visible
     for (const overlay of this.captureOverlays.values()) {
       if (overlay.window.isDestroyed()) continue
       if (visible) {
@@ -971,6 +1013,7 @@ export class WindowManager {
    * 销毁全部截图覆盖层窗口并清理映射与定时器。
    */
   closeCaptureOverlays(): void {
+    this.captureOverlaysVisible = true
     if (this.captureCursorWatchTimer) {
       clearInterval(this.captureCursorWatchTimer)
       this.captureCursorWatchTimer = null
@@ -981,6 +1024,7 @@ export class WindowManager {
     this.closingCaptureOverlays = true
     try {
       for (const overlay of this.captureOverlays.values()) {
+        overlay.pendingSends.length = 0
         this.senderToSurface.delete(overlay.senderId)
         if (!overlay.window.isDestroyed()) {
           overlay.window.destroy()
@@ -1017,9 +1061,11 @@ export class WindowManager {
   }
 
   destroyAll(): void {
-    this.isQuitting = true
+    this.markQuitting()
+    nativeTheme.off('updated', this.onNativeThemeUpdated)
     this.closeCaptureOverlays()
     for (const entry of this.singleWindows.values()) {
+      entry.pendingSends.length = 0
       if (!entry.window.isDestroyed()) {
         entry.window.destroy()
       }
@@ -1121,7 +1167,7 @@ export class WindowManager {
     })
 
     win.once('ready-to-show', () => {
-      if (win.isDestroyed()) return
+      if (win.isDestroyed() || !this.captureOverlaysVisible) return
       if (isInitialActive) {
         win.show()
         win.focus()
@@ -1131,9 +1177,14 @@ export class WindowManager {
     })
 
     win.on('closed', () => {
+      overlay.pendingSends.length = 0
       this.senderToSurface.delete(senderId)
       if (this.captureOverlays.get(display.displayId) === overlay) {
         this.captureOverlays.delete(display.displayId)
+      }
+      if (this.captureOverlays.size === 0 && this.captureCursorWatchTimer) {
+        clearInterval(this.captureCursorWatchTimer)
+        this.captureCursorWatchTimer = null
       }
       if (!this.closingCaptureOverlays) {
         this.onCaptureOverlayDestroyed?.(senderId)
@@ -1165,7 +1216,7 @@ export class WindowManager {
     }
     if (overlay.window.isDestroyed()) return false
     if (!overlay.loaded) {
-      overlay.pendingSends.push({ channel, payload })
+      this.enqueuePendingSend(overlay.pendingSends, channel, payload)
       return true
     }
     overlay.window.webContents.send(channel, payload)
@@ -1240,6 +1291,7 @@ export class WindowManager {
       window: win,
       loaded: false,
       loadCount: 0,
+      visibleIntent: opts.show,
       pendingSends: [],
     }
     this.singleWindows.set(surface, entry)
@@ -1248,6 +1300,10 @@ export class WindowManager {
 
     win.webContents.on('did-start-loading', () => {
       entry.loaded = false
+      // 仅在重载（loadCount > 0）时丢弃旧页排队消息，保留首次冷启动期间写入的 result:open / workspace:navigate 等首帧消息
+      if (entry.loadCount > 0) {
+        entry.pendingSends.length = 0
+      }
     })
 
     win.webContents.on('did-finish-load', () => {
@@ -1308,6 +1364,7 @@ export class WindowManager {
             this.hideResultPanel()
           }
         } else {
+          entry.visibleIntent = false
           win.hide()
         }
       }
@@ -1339,6 +1396,7 @@ export class WindowManager {
     }
 
     win.on('closed', () => {
+      entry.pendingSends.length = 0
       this.senderToSurface.delete(senderId)
       if (this.singleWindows.get(surface) === entry) {
         this.singleWindows.delete(surface)
@@ -1350,7 +1408,7 @@ export class WindowManager {
 
     if (opts.show) {
       win.once('ready-to-show', () => {
-        if (win.isDestroyed()) return
+        if (win.isDestroyed() || !entry.visibleIntent) return
         if (surface === 'toolbar' || surface === 'result' || surface === 'search') {
           win.showInactive()
         } else {
@@ -1384,12 +1442,44 @@ export class WindowManager {
     if (entry.window.isDestroyed()) return false
 
     if (!entry.loaded) {
-      entry.pendingSends.push({ channel, payload })
+      this.enqueuePendingSend(entry.pendingSends, channel, payload)
       return true
     }
 
     entry.window.webContents.send(channel, payload)
     return true
+  }
+
+  private enqueuePendingSend(
+    queue: Array<{ channel: SendChannel; payload: unknown }>,
+    channel: SendChannel,
+    payload: unknown,
+  ): void {
+    if (COALESCIBLE_PENDING_CHANNELS.has(channel)) {
+      const idx = queue.findIndex((item) => item.channel === channel)
+      if (idx >= 0) {
+        queue[idx] = { channel, payload }
+        return
+      }
+    }
+    if (queue.length >= MAX_PENDING_SENDS) {
+      // 队列满时优先驱逐最早的流式增量帧，次选驱逐最早的非关键控制帧，避免挤出 result:open / ai:started 等初始化控制帧
+      const deltaIdx = queue.findIndex(
+        (item) => item.channel === 'ai:delta' || item.channel === 'workspace:aiDelta',
+      )
+      if (deltaIdx >= 0) {
+        queue.splice(deltaIdx, 1)
+      } else {
+        const nonControlIdx = queue.findIndex(
+          (item) =>
+            !COALESCIBLE_PENDING_CHANNELS.has(item.channel) &&
+            item.channel !== 'ai:started' &&
+            item.channel !== 'workspace:aiStarted',
+        )
+        queue.splice(nonControlIdx >= 0 ? nonControlIdx : 0, 1)
+      }
+    }
+    queue.push({ channel, payload })
   }
 
   /**

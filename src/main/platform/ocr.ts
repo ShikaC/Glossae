@@ -114,21 +114,56 @@ export class GutenOcrAdapter implements OcrPort {
 
   /**
    * 串行调度器：task 返回 { resultPromise, donePromise }，
-   * 调用方等待 resultPromise（支持超时提前返回），而串行队列锁在底层 donePromise 真正 settle 后才释放，
-   * 杜绝超时的不可取消 ONNX/WASM 推理与后续任务并发访问同一实例。
+   * 调用方等待含“排队 + 推理”总预算的超时竞速，而串行队列锁在底层 donePromise 真正 settle 后才释放，
+   * 既杜绝不可取消 ONNX/WASM 推理与后续任务并发访问同一实例，也避免前序任务挂死时后续排队调用永久卡死且无法触发超时。
    */
   private enqueueSerialWithSettle<T>(
-    task: () => { resultPromise: Promise<T>; donePromise: Promise<unknown> },
+    task: (remainingTimeoutMs: number) => {
+      resultPromise: Promise<T>
+      donePromise: Promise<unknown>
+    },
+    totalTimeoutMs: number,
   ): Promise<T> {
+    const enqueuedAt = Date.now()
     const prev = this.serialQueue
     let release!: () => void
     this.serialQueue = new Promise<void>((resolve) => {
       release = resolve
     })
-    return prev.then(() => {
+
+    let abortedBeforeStart = false
+    let waitTimer: ReturnType<typeof setTimeout> | null = null
+
+    const waitTimeoutPromise = new Promise<never>((_resolve, reject) => {
+      waitTimer = setTimeout(() => {
+        abortedBeforeStart = true
+        this.logger?.warn('ocr', {
+          code: 'E_OCR_FAILED',
+          message: '本地 OCR 队列等待超时',
+        })
+        reject(
+          new GlossaeError('E_OCR_FAILED', '本地文字识别超时，请重试或重新框选', {
+            retryable: true,
+          }),
+        )
+      }, totalTimeoutMs)
+    })
+
+    const runPromise = prev.then(() => {
+      if (waitTimer) {
+        clearTimeout(waitTimer)
+        waitTimer = null
+      }
+      if (abortedBeforeStart) {
+        // 等待期间已超时返回给调用方，直接释放锁避免无效推理与悬空 Promise
+        release()
+        return undefined as unknown as T
+      }
+      const elapsed = Date.now() - enqueuedAt
+      const remainingMs = Math.max(1000, totalTimeoutMs - elapsed)
       let handles: { resultPromise: Promise<T>; donePromise: Promise<unknown> }
       try {
-        handles = task()
+        handles = task(remainingMs)
       } catch (err) {
         release()
         return Promise.reject(err)
@@ -139,11 +174,21 @@ export class GutenOcrAdapter implements OcrPort {
       )
       return handles.resultPromise
     })
+
+    // 防止 waitTimeoutPromise 胜出后 runPromise 晚到 reject 引发 UnhandledPromiseRejection
+    void runPromise.catch(() => undefined)
+
+    return Promise.race([runPromise, waitTimeoutPromise]).finally(() => {
+      if (waitTimer) {
+        clearTimeout(waitTimer)
+        waitTimer = null
+      }
+    })
   }
 
   async recognize(imageDataUrl: string, _languages: readonly string[]): Promise<string> {
     void _languages
-    return this.enqueueSerialWithSettle(() => {
+    return this.enqueueSerialWithSettle((remainingTimeoutMs) => {
       // 延迟至实际获得串行锁后再解码与转换 RGBA，防止排队任务堆积巨型像素缓冲
       const rawImg = nativeImage.createFromDataURL(imageDataUrl)
       if (rawImg.isEmpty()) {
@@ -226,7 +271,7 @@ export class GutenOcrAdapter implements OcrPort {
               timer = setTimeout(() => {
                 timedOut = true
                 reject(new Error('本地 OCR 推理超时'))
-              }, OCR_DETECT_TIMEOUT_MS)
+              }, remainingTimeoutMs)
             }),
           ])
 
@@ -259,6 +304,6 @@ export class GutenOcrAdapter implements OcrPort {
       })()
 
       return { resultPromise, donePromise: settledDetectPromise }
-    })
+    }, OCR_DETECT_TIMEOUT_MS)
   }
 }

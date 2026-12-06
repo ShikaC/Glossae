@@ -8,6 +8,7 @@ import type {
   ArchivedConversationTurn,
 } from '@core/conversations/index'
 import { deriveConversationTitle } from '@core/conversations/index'
+import { stripOcrTextFromAnswer } from '@core/review/transitions'
 import { GlossaeError } from '@contracts/errors'
 import type { ConversationTurn } from '@contracts/types'
 import type { StructuredLogger } from './logger'
@@ -168,6 +169,10 @@ export class ConversationArchiveService {
     const now = params.turn.createdAt || new Date().toISOString()
     const allowCapturePersistence = archiveCfg.saveCaptureImages
     const safeOcrText = allowCapturePersistence ? params.ocrText : undefined
+    const safeTurn: ArchivedConversationTurn =
+      !allowCapturePersistence && params.turn.answer
+        ? { ...params.turn, answer: stripOcrTextFromAnswer(params.turn.answer) }
+        : params.turn
     const previousSnapshot = this.records.map((rec) => ({
       ...rec,
       turns: rec.turns.map((t) => ({ ...t })),
@@ -184,8 +189,8 @@ export class ConversationArchiveService {
       newlyWrittenAsset = assetName
 
       const title = deriveConversationTitle({
-        answerTitle: params.turn.answer?.title,
-        promptText: params.turn.promptText,
+        answerTitle: safeTurn.answer?.title,
+        promptText: safeTurn.promptText,
         selectionText: params.selectionText,
         windowTitle: params.windowTitle,
         fallback: params.titleHint,
@@ -206,17 +211,15 @@ export class ConversationArchiveService {
         hasCaptureImage: Boolean(assetName),
         createdAt: now,
         updatedAt: now,
-        turns: [params.turn],
+        turns: [safeTurn],
       }
       this.records.unshift(existing)
     } else {
-      const existingTurnIndex = existing.turns.findIndex(
-        (t) => t.requestId === params.turn.requestId,
-      )
+      const existingTurnIndex = existing.turns.findIndex((t) => t.requestId === safeTurn.requestId)
       if (existingTurnIndex >= 0) {
-        existing.turns[existingTurnIndex] = params.turn
+        existing.turns[existingTurnIndex] = safeTurn
       } else {
-        existing.turns.push(params.turn)
+        existing.turns.push(safeTurn)
       }
 
       // 若是空白自由对话收到首条消息，用首轮标题更新会话名称
@@ -225,8 +228,8 @@ export class ConversationArchiveService {
         existing.turns.length === 1
       ) {
         existing.title = deriveConversationTitle({
-          answerTitle: params.turn.answer?.title,
-          promptText: params.turn.promptText,
+          answerTitle: safeTurn.answer?.title,
+          promptText: safeTurn.promptText,
           selectionText: params.selectionText,
           windowTitle: params.windowTitle,
           fallback: params.titleHint,

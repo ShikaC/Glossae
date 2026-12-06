@@ -18,7 +18,7 @@ import type { SelectionContextService } from '../services/selection'
 import type { SettingsService } from '../services/settings'
 import type { ModelUsageService } from '../services/usage'
 import { createEmptyModelUsageStats } from '@core/routing/index'
-import { assertSafeServiceBaseUrlAsync } from '../platform/page-fetch'
+import { assertSafeServiceBaseUrl } from '../platform/page-fetch'
 import { IpcRouter } from './router'
 
 /**
@@ -216,10 +216,8 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
       throw new GlossaeError('E_PROVIDER_BAD_REQUEST', '模型适配器尚未初始化')
     }
     if ('baseUrl' in payload) {
-      const parsedUrl = await assertSafeServiceBaseUrlAsync(
-        payload.baseUrl,
-        'E_MODEL_PROFILE_INVALID',
-      )
+      // 入口先执行同步协议/元数据/片段校验；真实出站前的异步 DNS 复检由 providerPort.listModels 统一负责，避免重复查 DNS 并兼容 mock provider
+      const parsedUrl = assertSafeServiceBaseUrl(payload.baseUrl, 'E_MODEL_PROFILE_INVALID')
 
       let apiKey = payload.apiKey?.trim() ?? ''
       if (!apiKey && payload.profileId) {

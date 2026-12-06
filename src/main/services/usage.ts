@@ -166,14 +166,23 @@ export class ModelUsageService {
     this.byProfile = createNullProtoMap()
     if (!this.saveToDisk()) {
       this.byProfile = prev
+      const entries = Object.values(prev)
+      let latestUsedAt: string | null = null
+      for (const s of entries) {
+        if (s.lastUsedAt && (!latestUsedAt || s.lastUsedAt > latestUsedAt)) {
+          latestUsedAt = s.lastUsedAt
+        }
+      }
       return {
         ...createEmptyModelUsageStats('__global__'),
-        totalRequests: Object.values(prev).reduce((sum, s) => sum + s.totalRequests, 0),
-        successRequests: Object.values(prev).reduce((sum, s) => sum + s.successRequests, 0),
-        failedRequests: Object.values(prev).reduce((sum, s) => sum + s.failedRequests, 0),
-        promptTokens: Object.values(prev).reduce((sum, s) => sum + s.promptTokens, 0),
-        completionTokens: Object.values(prev).reduce((sum, s) => sum + s.completionTokens, 0),
-        totalTokens: Object.values(prev).reduce((sum, s) => sum + s.totalTokens, 0),
+        totalRequests: entries.reduce((sum, s) => sum + s.totalRequests, 0),
+        successRequests: entries.reduce((sum, s) => sum + s.successRequests, 0),
+        failedRequests: entries.reduce((sum, s) => sum + s.failedRequests, 0),
+        promptTokens: entries.reduce((sum, s) => sum + s.promptTokens, 0),
+        completionTokens: entries.reduce((sum, s) => sum + s.completionTokens, 0),
+        totalTokens: entries.reduce((sum, s) => sum + s.totalTokens, 0),
+        hasEstimatedTokens: entries.some((s) => s.hasEstimatedTokens),
+        lastUsedAt: latestUsedAt,
       }
     }
     return createEmptyModelUsageStats('__global__')
