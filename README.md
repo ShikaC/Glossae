@@ -1,17 +1,28 @@
-# Glossae
+<p align="center">
+  <img src="build/icon.png" width="112" height="112" alt="Glossae Logo" />
+</p>
 
-**面向 macOS 与 Windows 的本地优先桌面阅读助手** — 划词或全选即刻发起解释、翻译、总结与润色，内置多屏截图离线 OCR、混合联网查证与多语言回答，并将审核确认的术语沉淀至本地知识库与 Obsidian。
+<h1 align="center">Glossae</h1>
 
-简体中文 | [English](README.en.md)
+<p align="center">
+  <strong>面向 macOS 与 Windows 的本地优先桌面阅读助手</strong><br />
+  划词或全选即刻发起解释、翻译、总结与润色，内置多屏截图离线 OCR、混合联网查证与多语言回答，并将审核确认的术语沉淀至本地知识库与 Obsidian。
+</p>
 
-[![Version](https://img.shields.io/badge/Version-0.1.0--preview-2563eb.svg)](CHANGELOG.md)
-[![Status](https://img.shields.io/badge/Status-Early%20Development%20%26%20Testing-f59e0b.svg)](#当前状态)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20Windows%20x64-informational.svg)](#当前状态)
-[![Stack](https://img.shields.io/badge/Stack-Electron%20%2B%20React%20%2B%20TypeScript-61dafb.svg)](#架构概览)
+<p align="center">
+  简体中文 | <a href="docs/README.en.md">English</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/ShikaC/Glossae/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/Release-v0.1.0--preview-2563eb.svg" alt="Release v0.1.0-preview" /></a>
+  <a href="#当前状态"><img src="https://img.shields.io/badge/Status-Early%20Development%20%26%20Testing-f59e0b.svg" alt="Status" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <a href="#当前状态"><img src="https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20Windows%20x64-informational.svg" alt="Platform" /></a>
+  <a href="#架构概览"><img src="https://img.shields.io/badge/Stack-Electron%20%2B%20React%20%2B%20TypeScript-61dafb.svg" alt="Stack" /></a>
+</p>
 
 > [!WARNING]
-> **早期测试与开发阶段提示**：Glossae 当前（`v0.1.0`）仍处于活跃的测试与迭代开发阶段，属于早期预览项目，尚未达到成熟稳定产品的完备度。功能交互、界面细节、数据格式与跨平台兼容性均可能持续调整；欢迎试用并反馈问题，接入重要 Obsidian 笔记库前请先做好备份。
+> **早期测试与开发阶段提示**：Glossae 当前（`v0.1.0`）处于活跃的测试与迭代开发阶段，属于早期预览版本。功能交互、界面细节、数据格式与跨平台兼容性均会持续演进；欢迎试用并反馈问题，接入重要 Obsidian 笔记库前请先做好备份。
 
 ---
 
@@ -24,6 +35,7 @@
 - **悬浮搜索窗与只读正文抓取**：独立 `persist:search` 分区隔离搜索会话，支持多搜索引擎切换、基于 Mozilla Readability 的安全正文抓取（SSRF 内网/回环守卫）与一键「解释当前页面」。
 - **BYOK 多模型与混合联网查证**：原生适配 OpenAI 兼容与 Anthropic Messages 双协议流式输出，API Key 经系统 `safeStorage` 加密存储；支持 DuckDuckGo（免 Key）、SearXNG、Tavily、Brave 混合联网查证，参考来源支持折叠查看。
 - **主窗口分类工作台与本地知识库 / Obsidian 同步**：左侧会话栏支持按**全部 / 解释 / 总结 / 翻译 / 润色 / 截图 / 对话**分类筛选；术语知识库聚焦收录「解释」动作产生的词条，经独立审核窗口确认后按 `JSONL → Obsidian → SQLite FTS5` 顺序落盘，完整保留 Obsidian 用户自定义 frontmatter 与托管块外正文，并在后续划词解释时自动回灌个人术语表。
+- **全新视觉标识与打包签名保障**：采用原创 18° 左侧贯通双划应用图标与自适应深浅色状态栏模板图；macOS 打包内置 `after-sign` ad-hoc 兜底签名与 `codesign` 校验，保障 Bundle 标识与系统权限稳定绑定。
 
 ## 界面预览
 
@@ -62,23 +74,28 @@
 
 ## 当前状态
 
-- **开发阶段**：**测试开发阶段（Early Development & Testing）** —— 当前为初步预览版本（`0.1.0`），仍处于高频打磨与问题修复期，整体成熟度、边缘场景覆盖与长期稳定性持续完善中。
-- **当前版本**：`0.1.0`（详见 [CHANGELOG.md](CHANGELOG.md)）
-- **规格基线**：[PROJECT-SPEC.md](PROJECT-SPEC.md)（产品与架构基线）
+- **开发阶段**：**测试开发阶段（Early Development & Testing）** —— 当前已发布预发布版本 [`v0.1.0`](https://github.com/ShikaC/Glossae/releases/tag/v0.1.0)，处于高频打磨与问题修复期，边缘场景覆盖与长期稳定性持续完善中。
+- **当前版本**：`0.1.0`（详见 [CHANGELOG.md](docs/CHANGELOG.md)）
+- **规格基线**：[PROJECT-SPEC.md](docs/PROJECT-SPEC.md)（产品与架构基线）
 - **验证覆盖**：核心能力覆盖单元、契约、集成及真实 Electron Playwright 端到端验收测试。
 - **双端验证状态**：
-  - **macOS 14+（Apple Silicon）**：已完成本地构建、真实 `arm64` 打包及打包态原生模块与 ONNX OCR 推理冒烟（`pnpm verify:packaged`）。
-  - **Windows 10 22H2+ / Windows 11（x64）**：已完成跨平台实现与 GitHub Actions `build-win` 自动打包验证，真机完整冒烟待签字归档。
+  - **macOS 14+（Apple Silicon）**：已发布 `v0.1.0` 预发布安装包（`.dmg` / `.zip`），完成真实 `arm64` 打包、ad-hoc Bundle 签名校验及原生模块与 ONNX OCR 推理冒烟（`pnpm verify:packaged`）。
+  - **Windows 10 22H2+ / Windows 11（x64）**：已完成跨平台实现与 GitHub Actions `build-win` 自动打包校验，真机完整冒烟待签字归档。
 - **许可证**：[MIT](LICENSE)
 
-## 快速开始
+## 下载与快速开始
 
-### 环境要求
+### 下载预发布安装包
 
-- Node.js `>= 24.0.0`
-- pnpm `12.23.0`
+前往 [GitHub Releases](https://github.com/ShikaC/Glossae/releases) 下载最新版本：
 
-### 本地运行
+- **macOS（Apple Silicon `arm64`）**：下载 `Glossae-0.1.0-arm64.dmg`（推荐）或 `Glossae-0.1.0-arm64-mac.zip`，并可通过同目录 `SHA256SUMS.txt` 校验完整性。
+  > 首次运行提示：当前测试包采用本地 ad-hoc 签名，首次打开若触发 macOS Gatekeeper 提示，请在「系统设置 → 隐私与安全性」点击 **仍要打开**，或在终端执行一次 `xattr -dr com.apple.quarantine /Applications/Glossae.app`。
+- **Windows（`x64`）**：可通过本地 `pnpm package:win` 构建，或在 GitHub Actions 发版工作流产物中获取 NSIS 安装包与便携版。
+
+### 从源码运行
+
+环境要求：Node.js `>= 24.0.0`、pnpm `12.23.0`。
 
 ```bash
 git clone https://github.com/ShikaC/Glossae.git
@@ -100,7 +117,7 @@ pnpm build           # electron-vite 生产构建（关闭源映射）
 pnpm test:e2e        # Playwright 真实 Electron 端到端验收测试
 pnpm package:mac     # 构建 macOS arm64 dmg 与 zip 安装产物
 pnpm package:win     # 构建 Windows x64 NSIS 安装包与便携版
-pnpm verify:packaged # 对 release/ 中已打包应用执行原生模块与 OCR ONNX 真实冒烟
+pnpm verify:packaged # 对 release/ 中已打包应用执行签名、原生模块与 OCR ONNX 真实冒烟
 pnpm check:licenses  # 生产依赖许可证白名单核查
 ```
 
@@ -119,7 +136,7 @@ src/
 
 ## 平台权限、隐私与已知约束
 
-- **macOS 系统权限**：
+- **macOS 系统权限**（可在设置页一键发起权限请求）：
   - **辅助功能（Accessibility）**：用于全局划词、全选监听与多段结构补读。
   - **屏幕录制（Screen Recording）**：用于周边局部语境 OCR 与截图解释。
   - **自动化（AppleEvents）**：用于读取来源应用标题并在点击「定位原文」时切回原窗口。
@@ -127,7 +144,7 @@ src/
   - 截图图像与 OCR 全文默认仅在内存中处理，关闭会话即释放；会话留档默认仅保留纯文本（`saveCaptureImages: false`），落盘文件权限为 `0o600`，可在设置中随时关闭或一键清空。
   - 模型 API Key 与搜索密钥仅保存在本机 `safeStorage` 加密存储中，日志与设置视图严格脱敏。
   - 隐私排除应用列表实时同步至底层原生钩子，对密码管理器等受保护应用严格跳过划词读取与模拟复制。
-- **Windows 已知约束**：当前尚未配置 Windows 代码签名证书，安装与首次运行可能触发 Microsoft Defender SmartScreen 提示；将在正式公开发布前完成签名接入。
+- **签名已知约束**：当前尚未接入 Apple Developer ID 公证证书与 Windows 代码签名证书；macOS 打包已内置 ad-hoc 签名以绑定 `com.glossae.app` 与系统权限，Windows 首次安装可能触发 Microsoft Defender SmartScreen 提示，均将在正式公开发布前完成正式签名接入。
 
 ## 开发与验收流程
 
@@ -135,11 +152,11 @@ src/
 
 ## 相关文档
 
-- [项目说明书](PROJECT-SPEC.md)
-- [变更记录](CHANGELOG.md)
-- [贡献指南](CONTRIBUTING.md)
-- [行为准则](CODE_OF_CONDUCT.md)
-- [安全策略](SECURITY.md)
+- [项目说明书](docs/PROJECT-SPEC.md)
+- [变更记录](docs/CHANGELOG.md)
+- [贡献指南](.github/CONTRIBUTING.md)
+- [行为准则](.github/CODE_OF_CONDUCT.md)
+- [安全策略](.github/SECURITY.md)
 - [架构决策：可维护的模块化单体](docs/decisions/0001-maintainable-architecture.md)
 - [规格决策：核心状态与边界裁决](docs/decisions/0002-specification-resolutions.md)
 

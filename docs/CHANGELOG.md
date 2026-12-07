@@ -14,11 +14,12 @@
 - **悬浮搜索窗与混合联网查证**：提供独立 `persist:search` 分区的悬浮搜索窗、带 SSRF 防护的 Mozilla Readability 正文抓取与「解释当前页面」；支持 DuckDuckGo、SearXNG、Tavily、Brave 混合联网查证与官网简介附抓。
 - **BYOK 多模型与用量统计**：支持 OpenAI 兼容与 Anthropic Messages 双协议流式输出、`safeStorage` 密钥加密、故障转移链与本地模型使用量统计。
 - **主窗口分类工作台与本地知识库 / Obsidian 同步**：主窗口侧边栏支持按「全部 / 解释 / 总结 / 翻译 / 润色 / 截图 / 对话」分类筛选历史会话；术语知识库聚焦收录「解释」动作产生的词条，经独立审核窗口确认后按 `JSONL → Obsidian → SQLite FTS5` 顺序持久化，保留 Obsidian 用户 frontmatter 与托管块外正文，并在后续解释中自动回灌已收录术语。
-- **双端打包与工程门禁**：提供 `electron-builder` macOS arm64 / Windows x64 打包配置、打包产物原生模块与 ONNX OCR 冒烟脚本（`pnpm verify:packaged`）及生产依赖许可证核查脚本（`pnpm check:licenses`）。
+- **双端打包与工程门禁**：提供 `electron-builder` macOS arm64 / Windows x64 打包配置、macOS 无开发者证书时的 `after-sign` ad-hoc 兜底签名、打包产物签名/原生模块与 ONNX OCR 冒烟脚本（`pnpm verify:packaged`）及生产依赖许可证核查脚本（`pnpm check:licenses`）。
+- **全新视觉标识**：采用原创 18° 左侧贯通双划应用图标与自适应系统深浅色的状态栏模板图。
 
 ### Changed
 
-- 全面清理面向用户的内部阶段编号与调试代号，统一正式产品界面文案与错误提示。
+- 全面清理面向用户的内部阶段编号与调试代号，统一正式产品界面文案、设置页权限请求按钮样式与错误提示。
 - 优化多轮追问校验策略，消除追问回复中的「证据未匹配」误报，并默认关闭润色会话追问的自动联网触发。
 
 ### Security

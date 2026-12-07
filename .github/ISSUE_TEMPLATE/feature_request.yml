@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        请先阅读 [项目说明书](../../PROJECT-SPEC.md)，说明请求与当前范围的关系。
+        请先阅读 [项目说明书](../../docs/PROJECT-SPEC.md)，说明请求与当前范围的关系。
   - type: textarea
     id: problem
     attributes:
