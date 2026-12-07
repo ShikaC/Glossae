@@ -251,7 +251,7 @@ export const contextUpdatePayloadSchema: z.ZodType<ContextUpdatePayload> = z.dis
           .string()
           .max(4096)
           .refine((val) => !val.trim() || isHttpOrHttpsUrl(val), {
-            message: 'L3 pageUrl 仅允许空值或 http/https 链接',
+            message: '页面链接仅允许空值或 http/https 链接',
           })
           .optional(),
       })
@@ -632,6 +632,7 @@ const archivedConversationSummarySchema = z.object({
   id: nonEmptyString,
   title: z.string(),
   origin: z.enum(['selection', 'capture', 'link', 'page', 'chat']),
+  primaryAction: modelActionIdSchema.optional(),
   sourceApp: z.string().optional(),
   windowTitle: z.string().optional(),
   pageUrl: z.string().optional(),

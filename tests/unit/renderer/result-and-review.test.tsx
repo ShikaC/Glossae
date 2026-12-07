@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React, { act } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { SinkReport } from '@contracts/types'
+import type { ResultOpenPayload, SinkReport } from '@contracts/types'
 import { ResultSurface } from '@renderer/surfaces/result/ResultSurface'
 import { ReviewSurface } from '@renderer/surfaces/review/ReviewSurface'
 import {
@@ -304,5 +304,82 @@ describe('ResultSurface 与 ReviewSurface 状态隔离回归', () => {
     })
     expect(harness.container.textContent).toContain('草稿 B 已不存在')
     expect(harness.container.querySelector('input[aria-label="术语"]')).toBeNull()
+  })
+
+  it('ResultSurface 润色结果直接展示纯文本片段（不显示分点与证据框），并提供直接复制图标按钮', async () => {
+    const copiedTexts: string[] = []
+    const { emit } = createMockGlossaeBridge(async (channel, payload) => {
+      if (channel === 'app:getRuntimeConfig') return makeRuntimeConfig()
+      if (channel === 'result:ready') return { ok: true }
+      if (channel === 'clipboard:writeText') {
+        copiedTexts.push((payload as { text: string }).text)
+        return null
+      }
+      return null
+    })
+
+    await act(async () => {
+      harness.root.render(<ResultSurface />)
+      await Promise.resolve()
+    })
+
+    const polishedParagraphs = '第一段润色完成的连贯文本。\n\n第二段同样保留原始段落结构。'
+    await act(async () => {
+      emit('result:open', {
+        requestId: 'req-polish-1',
+        baseRequestId: 'req-polish-1',
+        requestKind: 'first',
+        actionId: 'polish',
+        selectionId: null,
+        view: {
+          mode: 'selection',
+          origin: 'selection',
+          hasDocumentText: false,
+          hasOcrText: false,
+          selectionPreview: '原始需要润色的文本',
+          preparation: 'ready',
+        },
+      } satisfies ResultOpenPayload)
+    })
+
+    await act(async () => {
+      emit('ai:done', {
+        requestId: 'req-polish-1',
+        answer: {
+          title: '润色',
+          kind: 'passage',
+          coreMeaning: polishedParagraphs,
+          keyPoints: ['即使兜底传入也不应展示的分点'],
+          evidenceSpan: '不应展示的证据片段',
+          confidence: 'high',
+          alternatives: [],
+          domain: '软件',
+          site: null,
+        },
+      })
+    })
+
+    expect(harness.container.textContent).toContain('第一段润色完成的连贯文本。')
+    expect(harness.container.textContent).toContain('第二段同样保留原始段落结构。')
+    expect(harness.container.textContent).not.toContain('修改说明')
+    expect(harness.container.textContent).not.toContain('即使兜底传入也不应展示的分点')
+    expect(harness.container.textContent).not.toContain('证据片段')
+    expect(harness.container.textContent).not.toContain('置信度')
+
+    const copyBtn = harness.container.querySelector(
+      'button[aria-label="复制结果"]',
+    ) as HTMLButtonElement | null
+    expect(copyBtn).not.toBeNull()
+    expect(copyBtn!.querySelector('svg')).not.toBeNull()
+    // 复制图标按钮位于助手回答气泡正下方，而非输入栏内部
+    const followUpInput = harness.container.querySelector('textarea[aria-label="追问输入框"]')
+    expect(followUpInput).not.toBeNull()
+    expect(followUpInput!.parentElement!.contains(copyBtn)).toBe(false)
+
+    await act(async () => {
+      copyBtn!.click()
+      await Promise.resolve()
+    })
+    expect(copiedTexts).toEqual([polishedParagraphs])
   })
 })

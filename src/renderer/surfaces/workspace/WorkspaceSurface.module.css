@@ -203,6 +203,40 @@
   color: var(--text-muted);
 }
 
+.categoryFilterBar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px 2px 4px;
+}
+
+.categoryPill {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-app);
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.categoryPill:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.categoryPillActive {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  font-weight: 500;
+}
+
 .convTrail {
   position: relative;
   display: inline-flex;
@@ -505,6 +539,19 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.assistantActions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: -6px;
+  padding-left: 2px;
+}
+
+.assistantActionBtn {
+  width: 26px;
+  height: 26px;
 }
 
 .sectionLabelRow {

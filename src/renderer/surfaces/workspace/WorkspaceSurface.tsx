@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AppError,
   AppSettingsView,
-  ArchivedConversationOrigin,
   ArchivedConversationRecord,
   ArchivedConversationSummary,
   SettingsSection,
@@ -12,6 +11,13 @@ import { getMessages } from '@renderer/i18n/index'
 import { applyDocumentTheme, useDocumentTheme } from '@renderer/theme'
 import { KnowledgeBrowser } from '@renderer/surfaces/knowledge/KnowledgeBrowser'
 import { SettingsSurface } from '@renderer/surfaces/settings/SettingsSurface'
+import {
+  CONVERSATION_CATEGORIES,
+  formatArchiveCategoryLabel,
+  formatConversationCategoryLabel,
+  resolveConversationCategory,
+  type ConversationCategory,
+} from '@renderer/utils/formatters'
 import { ConversationThreadPane, type WorkspaceStreamingState } from './ConversationThreadPane'
 import styles from './WorkspaceSurface.module.css'
 
@@ -43,22 +49,6 @@ function isSameLocalDay(iso: string): boolean {
   )
 }
 
-function shortOriginTag(origin: ArchivedConversationOrigin, isZh: boolean): string {
-  switch (origin) {
-    case 'capture':
-      return isZh ? '截图' : 'IMG'
-    case 'link':
-      return isZh ? '链接' : 'URL'
-    case 'page':
-      return isZh ? '页面' : 'WEB'
-    case 'chat':
-      return isZh ? '对话' : 'CHAT'
-    case 'selection':
-    default:
-      return isZh ? '划词' : 'TXT'
-  }
-}
-
 export function WorkspaceSurface() {
   const [settings, setSettings] = useState<AppSettingsView | null>(null)
   const [view, setView] = useState<WorkspaceView>('settings')
@@ -74,6 +64,7 @@ export function WorkspaceSurface() {
     null,
   )
   const [filterText, setFilterText] = useState('')
+  const [categoryFilter, setCategoryFilter] = useState<'all' | ConversationCategory>('all')
   const [streamingState, setStreamingStateRaw] = useState<WorkspaceStreamingState | null>(null)
   // 同步追踪活跃流式状态：在 updater 外基于 ref 同步计算 next 后再写入 state，避免在 React 19 state updater 内产生副作用
   const streamingStateRef = useRef<WorkspaceStreamingState | null>(null)
@@ -329,15 +320,32 @@ export function WorkspaceSurface() {
     }
   }
 
+  const availableCategories = useMemo(() => {
+    const present = new Set<ConversationCategory>()
+    for (const item of summaries) {
+      present.add(resolveConversationCategory(item))
+    }
+    return CONVERSATION_CATEGORIES.filter((cat) => present.has(cat))
+  }, [summaries])
+
   const filteredSummaries = useMemo(() => {
     const q = filterText.trim().toLowerCase()
-    if (!q) return summaries
-    return summaries.filter(
-      (item) =>
+    return summaries.filter((item) => {
+      const category = resolveConversationCategory(item)
+      if (categoryFilter !== 'all' && category !== categoryFilter) {
+        return false
+      }
+      if (!q) return true
+      const catZh = formatConversationCategoryLabel(category, true).toLowerCase()
+      const catEn = formatConversationCategoryLabel(category, false).toLowerCase()
+      return (
         item.title.toLowerCase().includes(q) ||
-        (item.sourceApp?.toLowerCase().includes(q) ?? false),
-    )
-  }, [summaries, filterText])
+        (item.sourceApp?.toLowerCase().includes(q) ?? false) ||
+        catZh.includes(q) ||
+        catEn.includes(q)
+      )
+    })
+  }, [summaries, filterText, categoryFilter])
 
   const groupedSummaries = useMemo(() => {
     const today: ArchivedConversationSummary[] = []
@@ -560,7 +568,7 @@ export function WorkspaceSurface() {
         <div className={styles.convMain}>
           <span className={styles.convTitle}>{item.title}</span>
           <span className={styles.convMeta}>
-            <span className={styles.convOriginTag}>{shortOriginTag(item.origin, isZh)}</span>
+            <span className={styles.convOriginTag}>{formatArchiveCategoryLabel(item, isZh)}</span>
             {item.sourceApp && <span>{item.sourceApp}</span>}
           </span>
         </div>
@@ -653,8 +661,40 @@ export function WorkspaceSurface() {
 
         <div className={styles.listHeader}>
           <span>{isZh ? '历史会话' : 'Conversations'}</span>
-          <span>{summaries.length}</span>
+          <span>
+            {categoryFilter === 'all' && !filterText.trim()
+              ? summaries.length
+              : `${filteredSummaries.length}/${summaries.length}`}
+          </span>
         </div>
+
+        {(availableCategories.length > 1 || categoryFilter !== 'all') && (
+          <div
+            className={styles.categoryFilterBar}
+            role="group"
+            aria-label={isZh ? '按类型筛选会话' : 'Filter conversations by category'}
+          >
+            <button
+              type="button"
+              aria-pressed={categoryFilter === 'all'}
+              className={`${styles.categoryPill} ${categoryFilter === 'all' ? styles.categoryPillActive : ''}`}
+              onClick={() => setCategoryFilter('all')}
+            >
+              {isZh ? '全部' : 'All'}
+            </button>
+            {availableCategories.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                aria-pressed={categoryFilter === cat}
+                className={`${styles.categoryPill} ${categoryFilter === cat ? styles.categoryPillActive : ''}`}
+                onClick={() => setCategoryFilter(cat)}
+              >
+                {formatConversationCategoryLabel(cat, isZh)}
+              </button>
+            ))}
+          </div>
+        )}
 
         {summaries.length > 4 && (
           <input

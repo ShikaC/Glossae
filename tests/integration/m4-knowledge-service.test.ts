@@ -956,7 +956,7 @@ describe('M4 集成测试：草稿生命周期、多目标持久化、崩溃恢�
     expect(kb.getDraft(createdDrafts[2]!).status).toBe('draft')
     expect(kb.searchEntries('Phantom')).toHaveLength(0)
 
-    // 4. 非 explain 动作（如 translate）即使 high 置信度也保留待审核，不自动写入知识库
+    // 4. 非 explain 动作（如 translate）即使 high 置信度既不自动写入知识库，也不进入待审核草稿队列
     selectionService.handleSelectionDetected({
       id: 'sel-translate',
       text: 'TranslatedTerm',
@@ -973,8 +973,7 @@ describe('M4 集成测试：草稿生命周期、多目标持久化、崩溃恢�
     await wait4
     await new Promise((r) => setTimeout(r, 30))
 
-    expect(createdDrafts).toHaveLength(4)
-    expect(kb.getDraft(createdDrafts[3]!).status).toBe('draft')
+    expect(createdDrafts).toHaveLength(3)
     expect(kb.searchEntries('TranslatedTerm')).toHaveLength(0)
 
     // 5. 修订草稿二阶段查重：既有条目 domain="GitHub" + site="github.com" 且追问无 site 时保持 dedupeKey 一致并可正常合并入库

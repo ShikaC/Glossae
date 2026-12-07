@@ -38,6 +38,7 @@ function toSummary(conv: ArchivedConversationRecord) {
     id: conv.id,
     title: conv.title,
     origin: conv.origin,
+    ...(conv.primaryAction ? { primaryAction: conv.primaryAction } : {}),
     turnCount: conv.turnCount,
     hasCaptureImage: conv.hasCaptureImage,
     createdAt: conv.createdAt,
@@ -220,5 +221,185 @@ describe('WorkspaceSurface 发送与归档竞态回归', () => {
     await typeAndSendMessage(harness.container, '归档失败后继续提问')
     expect(sentCount).toBe(1)
     expect(cancelledRequests).toEqual([])
+  })
+
+  it('主窗口按首轮动作对非主页面会话分类（解释/总结/润色/对话）并支持胶囊筛选与气泡下方图标复制', async () => {
+    const convExplain: ArchivedConversationRecord = {
+      id: 'conv-explain',
+      title: '解释 RAG',
+      origin: 'selection',
+      primaryAction: 'explain',
+      sourceApp: 'Chrome',
+      turnCount: 1,
+      hasCaptureImage: false,
+      createdAt: '2026-12-07T00:00:00.000Z',
+      updatedAt: '2026-12-07T00:03:00.000Z',
+      turns: [
+        {
+          requestId: 'r-exp',
+          requestKind: 'first',
+          actionId: 'explain',
+          promptText: 'RAG',
+          answer: {
+            title: 'RAG',
+            kind: 'term',
+            coreMeaning: 'RAG 是检索增强生成。',
+            keyPoints: [],
+            evidenceSpan: 'RAG',
+            confidence: 'high',
+            alternatives: [],
+            domain: 'AI',
+          },
+          createdAt: '2026-12-07T00:03:00.000Z',
+        },
+      ],
+    }
+    const convSummarize: ArchivedConversationRecord = {
+      id: 'conv-summarize',
+      title: '总结长文架构',
+      origin: 'selection',
+      primaryAction: 'summarize',
+      sourceApp: 'Chrome',
+      turnCount: 1,
+      hasCaptureImage: false,
+      createdAt: '2026-12-07T00:00:00.000Z',
+      updatedAt: '2026-12-07T00:02:00.000Z',
+      turns: [
+        {
+          requestId: 'r-sum',
+          requestKind: 'first',
+          actionId: 'summarize',
+          promptText: '长文',
+          answer: {
+            title: '架构',
+            kind: 'document',
+            coreMeaning: '总结全文要点。',
+            keyPoints: ['要点 1'],
+            evidenceSpan: '',
+            confidence: 'high',
+            alternatives: [],
+            domain: null,
+          },
+          createdAt: '2026-12-07T00:02:00.000Z',
+        },
+      ],
+    }
+    const convPolish: ArchivedConversationRecord = {
+      id: 'conv-polish',
+      title: '润色项目介绍',
+      origin: 'selection',
+      primaryAction: 'polish',
+      sourceApp: 'Chrome',
+      turnCount: 1,
+      hasCaptureImage: false,
+      createdAt: '2026-12-07T00:00:00.000Z',
+      updatedAt: '2026-12-07T00:01:00.000Z',
+      turns: [
+        {
+          requestId: 'r-pol',
+          requestKind: 'first',
+          actionId: 'polish',
+          promptText: '原始文本',
+          answer: {
+            title: '润色',
+            kind: 'passage',
+            coreMeaning: '第一段润色文本。\n\n第二段润色文本。',
+            keyPoints: [],
+            evidenceSpan: '',
+            confidence: 'high',
+            alternatives: [],
+            domain: null,
+          },
+          createdAt: '2026-12-07T00:01:00.000Z',
+        },
+      ],
+    }
+
+    const byId = new Map([
+      [convExplain.id, convExplain],
+      [convSummarize.id, convSummarize],
+      [convPolish.id, convPolish],
+    ])
+    const copiedTexts: string[] = []
+
+    createMockGlossaeBridge(async (channel, payload) => {
+      if (channel === 'settings:get') {
+        return makeSettingsView({
+          onboardingCompleted: true,
+          activeProfileId: 'p1',
+          profiles: [
+            {
+              id: 'p1',
+              name: 'Model 1',
+              protocol: 'openai',
+              baseUrl: 'https://api.example.com/v1',
+              model: 'model-1',
+              vision: false,
+              jsonMode: true,
+              contextWindow: 16000,
+              maxOutputTokens: 1024,
+              temperature: 0.2,
+              apiKeyLastFour: '1111',
+            },
+          ],
+        })
+      }
+      if (channel === 'conversations:list') {
+        return [toSummary(convExplain), toSummary(convSummarize), toSummary(convPolish)]
+      }
+      if (channel === 'conversations:get') {
+        const id = (payload as { conversationId: string }).conversationId
+        return { conversation: byId.get(id) ?? null }
+      }
+      if (channel === 'clipboard:writeText') {
+        copiedTexts.push((payload as { text: string }).text)
+        return null
+      }
+      return null
+    })
+
+    await act(async () => {
+      harness.root.render(<WorkspaceSurface />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const listEl = harness.container.querySelector('[aria-label="历史会话列表"]')!
+    expect(listEl.textContent).toContain('解释')
+    expect(listEl.textContent).toContain('总结')
+    expect(listEl.textContent).toContain('润色')
+    expect(listEl.textContent).not.toContain('划词')
+
+    // 点击“总结”分类胶囊，仅展示总结类会话
+    const filterBar = harness.container.querySelector('[aria-label="按类型筛选会话"]')!
+    const summarizePill = Array.from(filterBar.querySelectorAll('button')).find(
+      (b) => b.textContent === '总结',
+    ) as HTMLButtonElement | undefined
+    expect(summarizePill).toBeDefined()
+    await act(async () => {
+      summarizePill!.click()
+      await Promise.resolve()
+    })
+    expect(listEl.textContent).toContain('总结长文架构')
+    expect(listEl.textContent).not.toContain('解释 RAG')
+    expect(listEl.textContent).not.toContain('润色项目介绍')
+
+    // 切回“全部”并点击当前选中会话的回答气泡正下方复制图标
+    const allPill = Array.from(filterBar.querySelectorAll('button')).find(
+      (b) => b.textContent === '全部',
+    ) as HTMLButtonElement
+    await act(async () => {
+      allPill.click()
+      await Promise.resolve()
+    })
+    const copyBtn = harness.container.querySelector(
+      'button[aria-label="复制结果"]',
+    ) as HTMLButtonElement | null
+    expect(copyBtn).not.toBeNull()
+    await act(async () => {
+      copyBtn!.click()
+      await Promise.resolve()
+    })
+    expect(copiedTexts).toEqual(['RAG 是检索增强生成。'])
   })
 })

@@ -860,6 +860,214 @@ describe('M1a 统一请求管线集成测试', () => {
       { profileId: 'p-non-vision', hasImage: false },
     ])
     wsPipeline.disposeAll()
+
+    // 验证主进程请求管线按 answerLanguage（显式指定与 auto 跟随系统语言）同步多语言系统提示词
+    const capturedSystems: string[] = []
+    let langDoneCount = 0
+    const langProvider: ProviderPort = {
+      async *stream(req) {
+        capturedSystems.push(req.system)
+        yield {
+          type: 'text',
+          text: JSON.stringify({
+            title: 'Muse',
+            kind: 'term',
+            coreMeaning: 'Personal AI agent.',
+            keyPoints: [],
+            evidenceSpan: 'Muse',
+            confidence: 'high',
+            alternatives: [],
+            domain: 'AI',
+          }),
+        }
+        yield { type: 'done' }
+      },
+      async listModels() {
+        return []
+      },
+      async test() {
+        return { ok: true, latencyMs: 1 }
+      },
+    }
+
+    const langPipeline = new RequestPipelineService({
+      settingsService,
+      selectionService,
+      providerPort: langProvider,
+      windowPort: new FakeWindowPort(),
+      conversationArchive: archive,
+      getSystemLocale: () => 'fr-FR',
+      callbacks: {
+        hideToolbar: () => undefined,
+        openResultPanel: () => undefined,
+        closeResultPanel: () => undefined,
+        sendAiStarted: () => undefined,
+        sendAiDelta: () => undefined,
+        sendAiDone: () => undefined,
+        sendAiError: () => undefined,
+        writeClipboardText: () => undefined,
+        openExternalUrl: async () => undefined,
+        sendWorkspaceAiDone: () => {
+          langDoneCount += 1
+        },
+      },
+    })
+
+    // 1. answerLanguage = 'auto' 且 language = 'system' -> 跟随 getSystemLocale() = 'fr-FR'
+    settingsService.updateSettings({ language: 'system', answerLanguage: 'auto' })
+    langPipeline.runWorkspaceChatTurn({
+      conversationId: 'doc-conv-1',
+      instruction: 'Explique Muse',
+    })
+    await waitFor(() => langDoneCount === 1)
+    expect(capturedSystems[0]).toContain('Vous êtes Glossae')
+    expect(capturedSystems[0]).toContain('Règles de réponse aux relances')
+
+    // 2. 显式切换为 ja-JP -> 全量切换为日文追问约束提示词
+    settingsService.updateSettings({ answerLanguage: 'ja-JP' })
+    langPipeline.runWorkspaceChatTurn({
+      conversationId: 'doc-conv-1',
+      instruction: 'Muse を説明して',
+    })
+    await waitFor(() => langDoneCount === 2)
+    expect(capturedSystems[1]).toContain('あなたは Glossae デスクトップ読書アシスタント')
+    expect(capturedSystems[1]).toContain('追加質問への回答ルール')
+    langPipeline.disposeAll()
+
+    // 验证润色动作：不触发自动联网搜索、跳过慢速 L2 OCR 等待不报 contextTimeout、跳过证据匹配，且仅“解释”进入待审核知识库
+    let webSearchCalledForPolish = 0
+    const autoDraftActions: string[] = []
+    let polishDoneAnswer: AiDonePayload['answer'] | null = null
+    let polishRequestId = ''
+    const polishProvider: ProviderPort = {
+      async *stream() {
+        yield {
+          type: 'text',
+          text: JSON.stringify({
+            title: '润色',
+            kind: 'passage',
+            coreMeaning: '这套方案运行在 Windows 本机，整合了查询插件与群内工具，开箱即用。',
+            keyPoints: ['不应展示的分点修改说明'],
+            evidenceSpan: '不应展示的引用',
+            confidence: 'high',
+            alternatives: ['备选'],
+            domain: '软件工具',
+          }),
+        }
+        yield { type: 'done' }
+      },
+      async listModels() {
+        return []
+      },
+      async test() {
+        return { ok: true, latencyMs: 1 }
+      },
+    }
+
+    settingsService.updateSettings({
+      search: {
+        engines: settingsService.getSettingsView().search.engines,
+        activeEngineId: settingsService.getSettingsView().search.activeEngineId,
+        webSearch: { mode: 'builtin', trigger: 'auto', provider: 'duckduckgo' },
+      },
+    })
+
+    const slowL2SelectionService = new SelectionContextService({
+      settingsService,
+      onSelectionShow: () => undefined,
+      onToolbarHide: () => undefined,
+      onContextChanged: () => undefined,
+      captureSurroundingL2: () =>
+        new Promise((resolve) => setTimeout(() => resolve({ surrounding: '慢速上下文' }), 500)),
+    })
+
+    const fakeKnowledge = {
+      createAutoDraft(input: { action: string }) {
+        autoDraftActions.push(input.action)
+        return {
+          id: `draft-${autoDraftActions.length}`,
+          status: 'draft' as const,
+          action: input.action as 'explain',
+        } as never
+      },
+      createOrUpdateRevisionDraft() {
+        return { draftId: 'rev-1', draft: { id: 'rev-1', status: 'draft' as const } as never }
+      },
+      lookupFeedbackEntries() {
+        return []
+      },
+    }
+
+    const polishPipeline = new RequestPipelineService({
+      settingsService,
+      selectionService: slowL2SelectionService,
+      providerPort: polishProvider,
+      windowPort: new FakeWindowPort(),
+      knowledgeService: fakeKnowledge,
+      l2WaitTimeoutMs: 40,
+      webSearchPort: {
+        async search() {
+          webSearchCalledForPolish += 1
+          return []
+        },
+      },
+      callbacks: {
+        hideToolbar: () => undefined,
+        openResultPanel: (payload) => {
+          polishRequestId = payload.requestId
+        },
+        closeResultPanel: () => undefined,
+        sendAiStarted: () => undefined,
+        sendAiDelta: () => undefined,
+        sendAiDone: (payload) => {
+          polishDoneAnswer = payload.answer
+        },
+        sendAiError: () => undefined,
+        writeClipboardText: () => undefined,
+        openExternalUrl: async () => undefined,
+      },
+    })
+
+    slowL2SelectionService.handleSelectionDetected({
+      id: 'sel-polish-1',
+      text: '把几个插件合在一起跑在 Windows 本地，做群聊机器人。',
+      sourceApp: 'Notes',
+      surface: 'external',
+      bounds: { x: 10, y: 10, width: 100, height: 20 },
+      capturedAt: '2026-12-07T00:00:00Z',
+    })
+    polishPipeline.runToolbarAction({ actionId: 'polish', selectionId: 'sel-polish-1' })
+    polishPipeline.handleResultReady(polishRequestId)
+    await waitFor(() => polishDoneAnswer !== null)
+
+    expect(webSearchCalledForPolish).toBe(0)
+    expect(polishDoneAnswer!.coreMeaning).toContain('这套方案运行在 Windows 本机')
+    expect(polishDoneAnswer!.keyPoints).toEqual([])
+    expect(polishDoneAnswer!.evidenceSpan).toBe('')
+    expect(polishDoneAnswer!.alternatives).toEqual([])
+    expect(polishDoneAnswer!.evidenceUnverified).toBeUndefined()
+    expect(polishDoneAnswer!.degradedReasons ?? []).not.toContain('contextTimeout')
+    expect(autoDraftActions).toEqual([])
+    expect(() => polishPipeline.createRevisionDraft(polishRequestId)).toThrow(/仅“解释”动作/)
+
+    // 总结与翻译同样不进入待审核知识库；仅解释进入待审核知识库
+    for (const actionId of ['summarize', 'translate', 'explain'] as const) {
+      polishDoneAnswer = null
+      const selId = `sel-${actionId}-1`
+      slowL2SelectionService.handleSelectionDetected({
+        id: selId,
+        text: '测试词条内容',
+        sourceApp: 'Notes',
+        surface: 'external',
+        bounds: { x: 10, y: 10, width: 100, height: 20 },
+        capturedAt: '2026-12-07T00:00:00Z',
+      })
+      polishPipeline.runToolbarAction({ actionId, selectionId: selId })
+      polishPipeline.handleResultReady(polishRequestId)
+      await waitFor(() => polishDoneAnswer !== null)
+    }
+    expect(autoDraftActions).toEqual(['explain'])
+    polishPipeline.disposeAll()
   })
 })
 

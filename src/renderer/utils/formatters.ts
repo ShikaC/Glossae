@@ -1,4 +1,4 @@
-import type { ArchivedConversationOrigin, DraftEntryView } from '@contracts/types'
+import type { ArchivedConversationOrigin, DraftEntryView, ModelActionId } from '@contracts/types'
 
 /**
  * 统一的「联网查证」默认追问提示词（结果面板与主工作台共用）。
@@ -20,6 +20,62 @@ export function formatDurationMs(ms: number): string {
 
 export function formatIsoDateTime(iso: string): string {
   return iso.slice(0, 19).replace('T', ' ')
+}
+
+export type ConversationCategory =
+  'explain' | 'translate' | 'summarize' | 'polish' | 'capture' | 'chat'
+
+export const CONVERSATION_CATEGORIES: readonly ConversationCategory[] = [
+  'explain',
+  'summarize',
+  'translate',
+  'polish',
+  'capture',
+  'chat',
+]
+
+/**
+ * 解析主窗口与归档列表中会话的展示分类：
+ * - 主页面直接发起的自由对话归类为 chat（对话）
+ * - 截图来源归类为 capture（截图）
+ * - 其余外部发起会话（划词/链接/页面）按首轮动作归类为 explain/translate/summarize/polish
+ */
+export function resolveConversationCategory(item: {
+  origin: ArchivedConversationOrigin
+  primaryAction?: ModelActionId
+}): ConversationCategory {
+  if (item.origin === 'chat') return 'chat'
+  if (item.origin === 'capture') return 'capture'
+  if (item.primaryAction) return item.primaryAction
+  if (item.origin === 'link') return 'summarize'
+  return 'explain'
+}
+
+export function formatConversationCategoryLabel(
+  category: ConversationCategory,
+  isZh: boolean,
+): string {
+  switch (category) {
+    case 'explain':
+      return isZh ? '解释' : 'Explain'
+    case 'translate':
+      return isZh ? '翻译' : 'Translate'
+    case 'summarize':
+      return isZh ? '总结' : 'Summarize'
+    case 'polish':
+      return isZh ? '润色' : 'Polish'
+    case 'capture':
+      return isZh ? '截图' : 'Capture'
+    case 'chat':
+      return isZh ? '对话' : 'Chat'
+  }
+}
+
+export function formatArchiveCategoryLabel(
+  item: { origin: ArchivedConversationOrigin; primaryAction?: ModelActionId },
+  isZh: boolean,
+): string {
+  return formatConversationCategoryLabel(resolveConversationCategory(item), isZh)
 }
 
 export function formatArchiveOriginLabel(

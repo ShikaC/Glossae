@@ -7,7 +7,7 @@ import type {
   ArchivedConversationSummary,
   ArchivedConversationTurn,
 } from '@core/conversations/index'
-import { deriveConversationTitle } from '@core/conversations/index'
+import { deriveConversationTitle, isGenericPolishTitle } from '@core/conversations/index'
 import { stripOcrTextFromAnswer } from '@core/review/transitions'
 import { getErrorMessage, GlossaeError } from '@contracts/errors'
 import type { ConversationTurn } from '@contracts/types'
@@ -54,11 +54,30 @@ function parseImageDataUrl(dataUrl: string): { mime: string; ext: string; buffer
   }
 }
 
+function resolveDisplayTitle(rec: ArchivedConversationRecord): string {
+  const primaryAction = rec.turns[0]?.actionId ?? rec.primaryAction
+  if (primaryAction === 'polish' && isGenericPolishTitle(rec.title)) {
+    const firstTurn = rec.turns[0]
+    return deriveConversationTitle({
+      actionId: 'polish',
+      answerTitle: firstTurn?.answer?.title,
+      answerCoreMeaning: firstTurn?.answer?.coreMeaning,
+      selectionText: rec.selectionText,
+      promptText: firstTurn?.promptText,
+      windowTitle: rec.windowTitle,
+      fallback: rec.title,
+    })
+  }
+  return rec.title
+}
+
 function toSummary(rec: ArchivedConversationRecord): ArchivedConversationSummary {
+  const primaryAction = rec.turns[0]?.actionId ?? rec.primaryAction
   return {
     id: rec.id,
-    title: rec.title,
+    title: resolveDisplayTitle(rec),
     origin: rec.origin,
+    ...(primaryAction ? { primaryAction } : {}),
     ...(rec.sourceApp ? { sourceApp: rec.sourceApp } : {}),
     ...(rec.windowTitle ? { windowTitle: rec.windowTitle } : {}),
     ...(rec.pageUrl ? { pageUrl: rec.pageUrl } : {}),
@@ -109,8 +128,11 @@ export class ConversationArchiveService {
     const captureImageDataUrl = found.captureImageAsset
       ? this.readAssetAsDataUrl(found.captureImageAsset)
       : undefined
+    const primaryAction = found.turns[0]?.actionId ?? found.primaryAction
     return {
       ...found,
+      title: resolveDisplayTitle(found),
+      ...(primaryAction ? { primaryAction } : {}),
       turns: found.turns.map((t) => ({ ...t })),
       ...(captureImageDataUrl ? { captureImageDataUrl } : {}),
     }
@@ -190,7 +212,9 @@ export class ConversationArchiveService {
       newlyWrittenAsset = assetName
 
       const title = deriveConversationTitle({
+        actionId: safeTurn.actionId,
         answerTitle: safeTurn.answer?.title,
+        answerCoreMeaning: safeTurn.answer?.coreMeaning,
         promptText: safeTurn.promptText,
         selectionText: params.selectionText,
         windowTitle: params.windowTitle,
@@ -201,6 +225,7 @@ export class ConversationArchiveService {
         id: params.conversationId,
         title,
         origin: params.origin,
+        primaryAction: safeTurn.actionId,
         ...(params.sourceApp ? { sourceApp: params.sourceApp } : {}),
         ...(params.windowTitle ? { windowTitle: params.windowTitle } : {}),
         ...(params.pageUrl ? { pageUrl: params.pageUrl } : {}),

@@ -668,6 +668,7 @@ function bootstrapMainProcess(): void {
     pageFetchPort,
     webSearchPort,
     getWebSearchApiKey: () => settingsService.getDecryptedWebSearchApiKey(),
+    getSystemLocale: () => app.getLocale(),
     usageService,
     logger,
     callbacks: {

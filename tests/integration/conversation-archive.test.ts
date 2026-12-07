@@ -207,10 +207,12 @@ describe('会话留档、本地截图资产清理与主窗工作台续聊集成�
     const assetsDir = path.join(userDataDir, 'conversation-assets')
     expect(fs.readdirSync(assetsDir)).toHaveLength(1)
 
-    // 4. 模拟重启重载 ConversationArchiveService，验证历史轮次与截图 data URL 完整还原
+    // 4. 模拟重启重载 ConversationArchiveService，验证历史轮次、primaryAction 派生与截图 data URL 完整还原
     const reloaded = new ConversationArchiveService({ userDataDir, settingsService })
     const restored = reloaded.getById(firstReqId)
     expect(restored).not.toBeNull()
+    expect(restored?.primaryAction).toBe('explain')
+    expect(reloaded.listSummaries()[0]?.primaryAction).toBe('explain')
     expect(restored?.turns).toHaveLength(2)
     expect(restored?.turns[0]?.answer?.coreMeaning).toBe('首轮回答内容')
     expect(restored?.turns[0]?.durationMs).toBeGreaterThan(0)
@@ -247,6 +249,34 @@ describe('会话留档、本地截图资产清理与主窗工作台续聊集成�
     expect(archive.deleteConversation(firstReqId)).toBe(true)
     expect(archive.listSummaries()).toHaveLength(0)
     expect(fs.readdirSync(assetsDir)).toHaveLength(0)
+
+    // 6.5. 验证润色会话命名格式为“润色-[主要内容]”，并兼容历史旧泛化标题“润色”的动态派生
+    archive.upsertTurn({
+      conversationId: 'conv-polish-named',
+      origin: 'selection',
+      selectionText: '将 AstrBot 与 NapCat 整合为 Windows 本机群机器人',
+      turn: {
+        requestId: 'req-polish-named',
+        requestKind: 'first',
+        actionId: 'polish',
+        promptText: '润色',
+        answer: {
+          title: '润色',
+          kind: 'passage',
+          coreMeaning: '将 AstrBot 与 NapCat 整合为 Windows 本机群机器人。',
+          keyPoints: [],
+          evidenceSpan: '',
+          confidence: 'high',
+          alternatives: [],
+          domain: null,
+        },
+        createdAt: new Date().toISOString(),
+      },
+    })
+    const polishSummary = archive.listSummaries().find((item) => item.id === 'conv-polish-named')
+    expect(polishSummary?.title).toBe('润色-将 AstrBot 与 NapCat 整合为 Windows 本机群机器人')
+    expect(polishSummary?.primaryAction).toBe('polish')
+    archive.deleteConversation('conv-polish-named')
 
     // 7. 关闭 saveCaptureImages 后再留档，仅存文字不写图片文件
     settingsService.updateSettings({

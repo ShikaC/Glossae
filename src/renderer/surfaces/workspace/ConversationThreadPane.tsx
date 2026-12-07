@@ -7,9 +7,16 @@ import type {
 } from '@contracts/types'
 import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
 import { DocumentAttachmentCard } from '@renderer/components/DocumentAttachmentCard'
-import { GlobeIcon, PauseIcon, SendArrowIcon, WebVerifyIcon } from '@renderer/components/Icons'
 import {
-  formatArchiveOriginLabel,
+  CheckIcon,
+  CopyIcon,
+  GlobeIcon,
+  PauseIcon,
+  SendArrowIcon,
+  WebVerifyIcon,
+} from '@renderer/components/Icons'
+import {
+  formatArchiveCategoryLabel,
   formatDurationMs,
   VERIFY_ON_WEB_PROMPT,
 } from '@renderer/utils/formatters'
@@ -40,8 +47,6 @@ interface ConversationThreadPaneProps {
   onArchiveConversation: (conversationId: string) => void
   onOpenModelSettings: () => void
 }
-
-const formatOriginLabel = formatArchiveOriginLabel
 
 function clipSuggestionTopic(raw: string, maxChars = 18): string {
   const cleaned = raw.replace(/\s+/g, ' ').trim()
@@ -159,7 +164,11 @@ export function ConversationThreadPane({
     [recentConversations, currentConvId, isZh],
   )
   const webSearchOn =
-    webSearchOverride?.convId === currentConvId ? webSearchOverride.value : defaultWebSearchAuto
+    webSearchOverride?.convId === currentConvId
+      ? webSearchOverride.value
+      : conversation?.primaryAction === 'polish'
+        ? false
+        : defaultWebSearchAuto
   const expandedImage = currentConvId !== null && expandedImageConvId === currentConvId
 
   const activeStreaming = streamingState
@@ -224,6 +233,25 @@ export function ConversationThreadPane({
     }
   }
 
+  const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!copiedTurnId) return
+    const timer = window.setTimeout(() => setCopiedTurnId(null), 1500)
+    return () => window.clearTimeout(timer)
+  }, [copiedTurnId])
+
+  async function handleCopyTurnText(turnId: string, text: string): Promise<void> {
+    const normalized = text.trim()
+    if (!normalized) return
+    try {
+      await window.glossae.invoke('clipboard:writeText', { text: normalized })
+      setCopiedTurnId(turnId)
+    } catch {
+      // 忽略剪贴板写入瞬时异常
+    }
+  }
+
   async function handleOpenSource(url: string): Promise<void> {
     try {
       await window.glossae.invoke('shell:openExternal', { url })
@@ -255,7 +283,13 @@ export function ConversationThreadPane({
       <header className={styles.chatHeader}>
         <div className={styles.chatHeaderLeft}>
           <span className={styles.originBadge}>
-            {formatOriginLabel(conversation?.origin ?? 'chat', isZh)}
+            {formatArchiveCategoryLabel(
+              {
+                origin: conversation?.origin ?? 'chat',
+                primaryAction: conversation?.primaryAction ?? conversation?.turns[0]?.actionId,
+              },
+              isZh,
+            )}
           </span>
           <h1 className={styles.chatTitle}>
             {conversation?.title || (isZh ? '新会话' : 'New Conversation')}
@@ -386,126 +420,147 @@ export function ConversationThreadPane({
                     </div>
                   )}
 
-                  {turn.answer && (
-                    <>
-                      <div>
-                        <div className={styles.sectionLabelRow}>
-                          <div className={styles.sectionLabel}>
-                            {turn.requestKind === 'followUp'
+                  {turn.answer &&
+                    (() => {
+                      const isPolishPureText =
+                        turn.actionId === 'polish' && turn.requestKind !== 'followUp'
+                      const primaryLabel =
+                        turn.requestKind === 'followUp'
+                          ? isZh
+                            ? '回复'
+                            : 'Answer'
+                          : turn.actionId === 'polish'
+                            ? isZh
+                              ? '润色结果'
+                              : 'Polished Text'
+                            : turn.actionId === 'translate'
                               ? isZh
-                                ? '回复'
-                                : 'Answer'
-                              : isZh
-                                ? '核心含义'
-                                : 'Core Meaning'}
-                          </div>
-                          {turn.durationMs !== undefined && (
-                            <span
-                              className={styles.durationTag}
-                              title={isZh ? '本次模型推理耗时' : 'Model inference duration'}
-                            >
-                              {turn.reasoningDurationMs !== undefined
+                                ? '译文'
+                                : 'Translation'
+                              : turn.actionId === 'summarize'
                                 ? isZh
-                                  ? `思考 ${formatDurationMs(turn.reasoningDurationMs)} · 耗时 ${formatDurationMs(turn.durationMs)}`
-                                  : `Think ${formatDurationMs(turn.reasoningDurationMs)} · ${formatDurationMs(turn.durationMs)}`
+                                  ? '摘要'
+                                  : 'Summary'
                                 : isZh
-                                  ? `耗时 ${formatDurationMs(turn.durationMs)}`
-                                  : formatDurationMs(turn.durationMs)}
-                            </span>
-                          )}
-                        </div>
-                        <div className={styles.coreText}>
-                          {formatReadableAnswerText(turn.answer.coreMeaning)}
-                        </div>
-                      </div>
-
-                      {turn.answer.keyPoints.length > 0 && (
-                        <div>
-                          <div className={styles.sectionLabel}>
-                            {isZh ? '要点补充' : 'Key Points'}
-                          </div>
-                          <ul className={styles.keyPoints}>
-                            {turn.answer.keyPoints.map((pt, i) => (
-                              <li key={`${i}-${pt.slice(0, 12)}`}>{pt}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-
-                      {turn.answer.evidenceSpan && (
-                        <div className={styles.evidenceBox}>
-                          <div className={styles.sectionLabel}>
-                            {isZh ? '证据片段' : 'Evidence'}
-                          </div>
-                          <p className={styles.evidenceQuote}>{turn.answer.evidenceSpan}</p>
-                        </div>
-                      )}
-
-                      {turn.answer.webSources && turn.answer.webSources.length > 0 && (
-                        <details
-                          className={styles.webSourcesBox}
-                          aria-label={isZh ? '联网参考来源' : 'Web Reference Sources'}
-                        >
-                          <summary className={styles.webSourcesSummary}>
-                            <span className={styles.webSourcesChevron} aria-hidden="true" />
-                            <span>
-                              {isZh
-                                ? `参考来源（${turn.answer.webSources.length} 条）`
-                                : `Reference Sources (${turn.answer.webSources.length})`}
-                            </span>
-                          </summary>
-                          <ul className={styles.webSourcesList}>
-                            {turn.answer.webSources.map((src, srcIdx) => (
-                              <li key={`${src.url}-${srcIdx}`}>
-                                <button
-                                  type="button"
-                                  className={styles.webSourceLink}
-                                  title={src.url}
-                                  onClick={() => void handleOpenSource(src.url)}
+                                  ? '核心含义'
+                                  : 'Core Meaning'
+                      return (
+                        <>
+                          <div>
+                            <div className={styles.sectionLabelRow}>
+                              <div className={styles.sectionLabel}>{primaryLabel}</div>
+                              {turn.durationMs !== undefined && (
+                                <span
+                                  className={styles.durationTag}
+                                  title={isZh ? '本次模型推理耗时' : 'Model inference duration'}
                                 >
-                                  <span>{src.title}</span>
-                                  {src.siteName && (
-                                    <span className={styles.webSourceSite}>{src.siteName}</span>
-                                  )}
-                                </button>
-                                {src.snippet && (
-                                  <div className={styles.webSourceSnippet}>{src.snippet}</div>
-                                )}
-                              </li>
-                            ))}
-                          </ul>
-                        </details>
-                      )}
+                                  {turn.reasoningDurationMs !== undefined
+                                    ? isZh
+                                      ? `思考 ${formatDurationMs(turn.reasoningDurationMs)} · 耗时 ${formatDurationMs(turn.durationMs)}`
+                                      : `Think ${formatDurationMs(turn.reasoningDurationMs)} · ${formatDurationMs(turn.durationMs)}`
+                                    : isZh
+                                      ? `耗时 ${formatDurationMs(turn.durationMs)}`
+                                      : formatDurationMs(turn.durationMs)}
+                                </span>
+                              )}
+                            </div>
+                            <div className={styles.coreText}>
+                              {isPolishPureText
+                                ? turn.answer.coreMeaning
+                                : formatReadableAnswerText(turn.answer.coreMeaning)}
+                            </div>
+                          </div>
 
-                      <div className={styles.metaRow}>
-                        <span className={styles.badge}>
-                          {isZh ? '置信度' : 'Confidence'}: {turn.answer.confidence}
-                        </span>
-                        {turn.answer.domain && (
-                          <span className={styles.badge}>
-                            {isZh ? '领域' : 'Domain'}: {turn.answer.domain}
-                          </span>
-                        )}
-                        {turn.answer.site && (
-                          <span className={styles.badge}>
-                            {isZh ? '站点' : 'Site'}: {turn.answer.site}
-                          </span>
-                        )}
-                        {turn.answer.webSources && turn.answer.webSources.length > 0 && (
-                          <span className={styles.badge}>
-                            {isZh
-                              ? `已联网查证（${turn.answer.webSources.length} 条）`
-                              : `Web Verified (${turn.answer.webSources.length})`}
-                          </span>
-                        )}
-                        {turn.answer.degradedReasons?.includes('webSearchFailed') && (
-                          <span className={`${styles.badge} ${styles.badgeWarn}`}>
-                            {isZh ? '联网检索失败' : 'Web Search Failed'}
-                          </span>
-                        )}
-                      </div>
-                    </>
-                  )}
+                          {!isPolishPureText && turn.answer.keyPoints.length > 0 && (
+                            <div>
+                              <div className={styles.sectionLabel}>
+                                {isZh ? '要点补充' : 'Key Points'}
+                              </div>
+                              <ul className={styles.keyPoints}>
+                                {turn.answer.keyPoints.map((pt, i) => (
+                                  <li key={`${i}-${pt.slice(0, 12)}`}>{pt}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          {!isPolishPureText && turn.answer.evidenceSpan && (
+                            <div className={styles.evidenceBox}>
+                              <div className={styles.sectionLabel}>
+                                {isZh ? '证据片段' : 'Evidence'}
+                              </div>
+                              <p className={styles.evidenceQuote}>{turn.answer.evidenceSpan}</p>
+                            </div>
+                          )}
+
+                          {turn.answer.webSources && turn.answer.webSources.length > 0 && (
+                            <details
+                              className={styles.webSourcesBox}
+                              aria-label={isZh ? '联网参考来源' : 'Web Reference Sources'}
+                            >
+                              <summary className={styles.webSourcesSummary}>
+                                <span className={styles.webSourcesChevron} aria-hidden="true" />
+                                <span>
+                                  {isZh
+                                    ? `参考来源（${turn.answer.webSources.length} 条）`
+                                    : `Reference Sources (${turn.answer.webSources.length})`}
+                                </span>
+                              </summary>
+                              <ul className={styles.webSourcesList}>
+                                {turn.answer.webSources.map((src, srcIdx) => (
+                                  <li key={`${src.url}-${srcIdx}`}>
+                                    <button
+                                      type="button"
+                                      className={styles.webSourceLink}
+                                      title={src.url}
+                                      onClick={() => void handleOpenSource(src.url)}
+                                    >
+                                      <span>{src.title}</span>
+                                      {src.siteName && (
+                                        <span className={styles.webSourceSite}>{src.siteName}</span>
+                                      )}
+                                    </button>
+                                    {src.snippet && (
+                                      <div className={styles.webSourceSnippet}>{src.snippet}</div>
+                                    )}
+                                  </li>
+                                ))}
+                              </ul>
+                            </details>
+                          )}
+
+                          {turn.actionId !== 'polish' && (
+                            <div className={styles.metaRow}>
+                              <span className={styles.badge}>
+                                {isZh ? '置信度' : 'Confidence'}: {turn.answer.confidence}
+                              </span>
+                              {turn.answer.domain && (
+                                <span className={styles.badge}>
+                                  {isZh ? '领域' : 'Domain'}: {turn.answer.domain}
+                                </span>
+                              )}
+                              {turn.answer.site && (
+                                <span className={styles.badge}>
+                                  {isZh ? '站点' : 'Site'}: {turn.answer.site}
+                                </span>
+                              )}
+                              {turn.answer.webSources && turn.answer.webSources.length > 0 && (
+                                <span className={styles.badge}>
+                                  {isZh
+                                    ? `已联网查证（${turn.answer.webSources.length} 条）`
+                                    : `Web Verified (${turn.answer.webSources.length})`}
+                                </span>
+                              )}
+                              {turn.answer.degradedReasons?.includes('webSearchFailed') && (
+                                <span className={`${styles.badge} ${styles.badgeWarn}`}>
+                                  {isZh ? '联网检索失败' : 'Web Search Failed'}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </>
+                      )
+                    })()}
 
                   {idx === 0 && conversation.ocrText && (
                     <details className={styles.ocrBox}>
@@ -514,6 +569,40 @@ export function ConversationThreadPane({
                     </details>
                   )}
                 </div>
+                {turn.answer && turn.answer.coreMeaning.trim() && (
+                  <div className={styles.assistantActions}>
+                    <span className={styles.iconBtnWrap}>
+                      <button
+                        type="button"
+                        className={`${styles.iconBtn} ${styles.assistantActionBtn}`}
+                        aria-label={isZh ? '复制结果' : 'Copy Result'}
+                        aria-describedby={`workspace-copy-tip-${turn.requestId}`}
+                        onClick={() =>
+                          void handleCopyTurnText(turn.requestId, turn.answer!.coreMeaning)
+                        }
+                      >
+                        {copiedTurnId === turn.requestId ? (
+                          <CheckIcon size={15} />
+                        ) : (
+                          <CopyIcon size={15} />
+                        )}
+                      </button>
+                      <span
+                        id={`workspace-copy-tip-${turn.requestId}`}
+                        role="tooltip"
+                        className={styles.iconTooltip}
+                      >
+                        {copiedTurnId === turn.requestId
+                          ? isZh
+                            ? '已复制'
+                            : 'Copied'
+                          : isZh
+                            ? '复制结果'
+                            : 'Copy Result'}
+                      </span>
+                    </span>
+                  </div>
+                )}
               </div>
             )
           })}

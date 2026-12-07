@@ -53,6 +53,7 @@ import {
   type DocumentSegment,
   type ModelProfile,
 } from '@core/routing/index'
+import { resolveAnswerLanguage } from '@core/settings/index'
 import { isAbortError } from '../providers/http'
 import type { CaptureExplainLaunchPayload } from './capture'
 import type { ConversationArchiveService } from './conversations'
@@ -186,6 +187,7 @@ export interface RequestPipelineOptions {
   pageFetchPort?: PageFetchPort
   webSearchPort?: WebSearchPort
   getWebSearchApiKey?: () => string | null
+  getSystemLocale?: () => string
   usageService?: ModelUsageService
   logger?: StructuredLogger
   readyTimeoutMs?: number
@@ -241,6 +243,7 @@ export class RequestPipelineService {
   private readonly pageFetchPort?: PageFetchPort
   private readonly webSearchPort?: WebSearchPort
   private readonly getWebSearchApiKey?: () => string | null
+  private readonly getSystemLocale?: () => string
   private readonly usageService?: ModelUsageService
   private readonly logger?: StructuredLogger
   private readonly readyTimeoutMs: number
@@ -263,10 +266,22 @@ export class RequestPipelineService {
     this.pageFetchPort = options.pageFetchPort
     this.webSearchPort = options.webSearchPort
     this.getWebSearchApiKey = options.getWebSearchApiKey
+    this.getSystemLocale = options.getSystemLocale
     this.usageService = options.usageService
     this.logger = options.logger
     this.readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS
     this.l2WaitTimeoutMs = options.l2WaitTimeoutMs ?? DEFAULT_L2_WAIT_TIMEOUT_MS
+  }
+
+  private resolveEffectiveAnswerLanguage(settings: {
+    answerLanguage?: string
+    language: 'system' | 'zh-CN' | 'en-US'
+  }): string {
+    return resolveAnswerLanguage(
+      settings.answerLanguage,
+      settings.language,
+      this.getSystemLocale?.(),
+    )
   }
 
   getActiveRequestId(): string | null {
@@ -292,7 +307,9 @@ export class RequestPipelineService {
 
     const hadPendingL2 = this.selectionService.hasPendingL2(params.selectionId)
     const frozenRecord = this.selectionService.freezeForRun(params.selectionId)
-    const shouldAwaitPendingL2 = hadPendingL2 && !frozenRecord.userEditedL2
+    // 润色仅作用于选中文本本身，无需等待周围屏幕 OCR 前后文，避免 1.5s 无效阻塞与上下文超时误报
+    const shouldAwaitPendingL2 =
+      params.actionId !== 'polish' && hadPendingL2 && !frozenRecord.userEditedL2
 
     // 新的首轮请求先中止并释放旧对话
     this.disposeActiveConversation()
@@ -805,6 +822,9 @@ export class RequestPipelineService {
       throw new GlossaeError('E_DRAFT_STATE', '知识库服务尚未初始化')
     }
     const record = this.requireCompletedRequest(requestId)
+    if (record.actionId !== 'explain') {
+      throw new GlossaeError('E_REQUEST_STATE', '仅“解释”动作的结果可收录至术语知识库')
+    }
     if (record.answer.interrupted) {
       throw new GlossaeError(
         'E_REQUEST_STATE',
@@ -1103,10 +1123,12 @@ export class RequestPipelineService {
       if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) return
 
       // === 阶段 2：M3 混合联网搜索增强（builtin 四源 + 官网直抓 / native 原生透传） ===
+      // 润色动作为纯文本改写，不响应自动联网触发，仅在用户显式启用联网查证时执行
       const webSearchCfg = settings.search.webSearch
       const wantsWebSearch =
         record.enableWebSearch === true ||
         (record.enableWebSearch !== false &&
+          record.actionId !== 'polish' &&
           webSearchCfg.mode !== 'off' &&
           webSearchCfg.trigger === 'auto')
 
@@ -1145,6 +1167,8 @@ export class RequestPipelineService {
       let emittedStreamDelta = false
       let emittedProgressDelta = false
 
+      const effectiveAnswerLanguage = this.resolveEffectiveAnswerLanguage(settings)
+
       const runSingleProviderPass = async (passParams: {
         passSnapshot: ContextSnapshot
         attachImage: boolean
@@ -1164,6 +1188,7 @@ export class RequestPipelineService {
             actionId: record.actionId,
             context: passParams.passSnapshot,
             translationTargetLanguage: settings.translationTargetLanguage,
+            answerLanguage: effectiveAnswerLanguage,
             instruction: record.instruction,
             history:
               record.requestKind === 'followUp'
@@ -1455,6 +1480,7 @@ export class RequestPipelineService {
               documentTitle: candidateSnapshot.selection,
               profile,
               translationTargetLanguage: settings.translationTargetLanguage,
+              answerLanguage: effectiveAnswerLanguage,
               signal: abortController.signal,
               mapUsage: candidateMapUsage,
               onProgressEmitted: () => {
@@ -1469,6 +1495,7 @@ export class RequestPipelineService {
               context: candidateSnapshot,
               actionId: record.actionId,
               translationTargetLanguage: settings.translationTargetLanguage,
+              answerLanguage: effectiveAnswerLanguage,
               instruction: record.instruction,
               maxInputTokens: Math.max(1024, profile.contextWindow - profile.maxOutputTokens),
               ...(candidateWebSources.length > 0 ? { webSources: candidateWebSources } : {}),
@@ -1889,9 +1916,10 @@ export class RequestPipelineService {
         ...(reasoningDurationMs !== undefined ? { reasoningDurationMs } : {}),
       })
 
-      // M4（AC-13 / AC-54 / AC-72）：仅首轮未中断模型动作自动创建/刷新 draftKind = 'auto' 草稿，追问不自动生成
+      // 仅首轮未中断的“解释”动作自动创建/刷新待审核草稿；润色、总结、翻译及追问均不进入待审核知识库
       if (
         this.knowledgeService &&
+        record.actionId === 'explain' &&
         record.requestKind === 'first' &&
         !finalAnswer.interrupted &&
         (!record.autoDraft || record.autoDraft.status === 'draft')
@@ -2050,6 +2078,7 @@ export class RequestPipelineService {
     documentTitle: string
     profile: NonNullable<ReturnType<SettingsService['getActiveProfile']>>
     translationTargetLanguage: string
+    answerLanguage: string
     signal: AbortSignal
     mapUsage: {
       promptTokens: number
@@ -2090,6 +2119,7 @@ export class RequestPipelineService {
           actionId: params.record.actionId,
           documentTitle: params.documentTitle,
           translationTargetLanguage: params.translationTargetLanguage,
+          answerLanguage: params.answerLanguage,
         })
 
         let summary: string
@@ -2174,7 +2204,9 @@ export class RequestPipelineService {
     skipEvidenceModelRetry = false,
   ): Promise<AnswerPayload> {
     // 严格遵守截图零落盘边界：未开启 saveCaptureImages 时禁止将截图 OCR 原文前 40 字回退为可持久化标题
-    const saveCaptureImages = this.settingsService.getSettingsView().archive.saveCaptureImages
+    const currentSettings = this.settingsService.getSettingsView()
+    const effectiveAnswerLanguage = this.resolveEffectiveAnswerLanguage(currentSettings)
+    const saveCaptureImages = currentSettings.archive.saveCaptureImages
     const allowCaptureSelection = snapshot.origin !== 'capture' || saveCaptureImages
     const fallbackTitle = this.getFallbackTitle(snapshot, allowCaptureSelection)
     let modelRetryUsed = false
@@ -2207,7 +2239,11 @@ export class RequestPipelineService {
         estimateTokens(record.rawStreamBuffer) > maxSchemaRepairTokens
           ? truncateTextHeadTail(record.rawStreamBuffer, maxSchemaRepairTokens)
           : record.rawStreamBuffer
-      const repairPrompt = buildSchemaRepairPrompt(boundedRawForRepair)
+      const repairPrompt = buildSchemaRepairPrompt(
+        boundedRawForRepair,
+        effectiveAnswerLanguage,
+        record.actionId,
+      )
       const repairedRaw = await this.collectStreamText(
         {
           profile,
@@ -2229,6 +2265,21 @@ export class RequestPipelineService {
     }
 
     let answer = parsed.answer
+
+    // 润色动作首轮直接输出完整改写文本片段，跳过原文证据匹配校验并收口分点与证据字段
+    if (record.actionId === 'polish' && record.requestKind !== 'followUp') {
+      return {
+        ...answer,
+        keyPoints: [],
+        evidenceSpan: '',
+        alternatives: [],
+      }
+    }
+
+    // 多轮追问面向用户提问或修订指令，未提供 evidenceSpan 时直接返回，不产生「证据未匹配」误报
+    if (record.requestKind === 'followUp' && !answer.evidenceSpan.trim()) {
+      return answer
+    }
 
     // AC-41：视觉通道无 OCR 文本或页面抓取失败降级时，跳过文本证据匹配与证据模型重试，直接标 low + evidenceUnverified
     if (
@@ -2298,6 +2349,7 @@ export class RequestPipelineService {
       const repairPrompt = buildEvidenceRepairPrompt({
         previousJson: JSON.stringify(answer),
         evidenceSources: corpus,
+        answerLanguage: effectiveAnswerLanguage,
       })
       const repairedRaw = await this.collectStreamText(
         {
@@ -2585,10 +2637,19 @@ export class RequestPipelineService {
         capturedAt: new Date().toISOString(),
       }
 
+      const effectiveWorkspaceActionId: ModelActionId =
+        params.record.turns[0]?.actionId ??
+        (params.record.primaryAction === 'polish' ||
+        params.record.primaryAction === 'summarize' ||
+        params.record.primaryAction === 'translate'
+          ? params.record.primaryAction
+          : 'explain')
+
       const webSearchCfg = settings.search.webSearch
       const wantsWebSearch =
         params.enableWebSearch === true ||
         (params.enableWebSearch !== false &&
+          effectiveWorkspaceActionId !== 'polish' &&
           webSearchCfg.mode !== 'off' &&
           webSearchCfg.trigger === 'auto')
       let useNativeWebSearch = wantsWebSearch && webSearchCfg.mode === 'native'
@@ -2610,13 +2671,15 @@ export class RequestPipelineService {
       }
 
       let streamedAnyText = false
+      const effectiveAnswerLanguage = this.resolveEffectiveAnswerLanguage(settings)
       const runPass = async (nativeFlag: boolean, sources: WebSourceRef[]) => {
         // 按当前候选模型能力动态决定是否附带留档截图，避免视觉主模型故障转移至纯文本备选模型时传图触发 400
         const attachWorkspaceImage = Boolean(persistedImageDataUrl && profile.vision)
         const prompt = buildActionPrompt({
-          actionId: 'explain',
+          actionId: effectiveWorkspaceActionId,
           context: snapshot,
           translationTargetLanguage: settings.translationTargetLanguage,
+          answerLanguage: effectiveAnswerLanguage,
           instruction,
           history: historyTurns.length > 0 ? historyTurns : undefined,
           includeDocumentText: hasPersistedDoc,
@@ -2805,10 +2868,14 @@ export class RequestPipelineService {
       if (!passResult || abortController.signal.aborted) return
 
       const fallbackTitle = sliceByCodePoints(instruction, 40)
-      const parsed = parseModelAnswerJson(passResult.rawBuffer, 'explain', fallbackTitle)
+      const parsed = parseModelAnswerJson(
+        passResult.rawBuffer,
+        effectiveWorkspaceActionId,
+        fallbackTitle,
+      )
       let answer: AnswerPayload = parsed.ok
         ? parsed.answer
-        : buildSchemaFallbackAnswer(passResult.rawBuffer, 'explain', fallbackTitle)
+        : buildSchemaFallbackAnswer(passResult.rawBuffer, effectiveWorkspaceActionId, fallbackTitle)
 
       if (degradedReasons.length > 0) {
         answer = {
@@ -2843,7 +2910,7 @@ export class RequestPipelineService {
       const turn: ArchivedConversationTurn = {
         requestId,
         requestKind: isFirstTurn ? 'first' : 'followUp',
-        actionId: 'explain',
+        actionId: effectiveWorkspaceActionId,
         promptText: instruction,
         answer,
         ...(wantsWebSearch ? { enableWebSearch: true } : {}),

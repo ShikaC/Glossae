@@ -12,6 +12,8 @@ import type {
 import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
 import { DocumentAttachmentCard } from '@renderer/components/DocumentAttachmentCard'
 import {
+  CheckIcon,
+  CopyIcon,
   GlobeIcon,
   PauseIcon,
   PinIcon,
@@ -134,8 +136,8 @@ function getActionLabels(
         : { action: 'Summarize', primary: 'Summary', keyPoints: 'Key Points' }
     case 'polish':
       return isZh
-        ? { action: '润色', primary: '改写结果', keyPoints: '修改说明' }
-        : { action: 'Polish', primary: 'Rewritten', keyPoints: 'Changes' }
+        ? { action: '润色', primary: '润色结果', keyPoints: '修改说明' }
+        : { action: 'Polish', primary: 'Polished Text', keyPoints: 'Changes' }
   }
 }
 
@@ -165,6 +167,13 @@ export function ResultSurface() {
   const [baseRequestId, setBaseRequestId] = useState<string | null>(null)
   const [turns, setTurns] = useState<ConversationTurnItem[]>([])
   const [pinned, setPinned] = useState(false)
+  const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!copiedTurnId) return
+    const timer = window.setTimeout(() => setCopiedTurnId(null), 1500)
+    return () => window.clearTimeout(timer)
+  }, [copiedTurnId])
   const [expandedCaptureImage, setExpandedCaptureImage] = useState(false)
   const [followUpText, setFollowUpText] = useState('')
   const [followUpWebSearch, setFollowUpWebSearch] = useState(false)
@@ -241,7 +250,8 @@ export function ResultSurface() {
         setAutoSavedInResult(false)
         const curCfg = configRef.current
         setFollowUpWebSearch(
-          Boolean(curCfg?.search.webSearch.enabled && curCfg.search.webSearch.trigger === 'auto'),
+          payload.actionId !== 'polish' &&
+            Boolean(curCfg?.search.webSearch.enabled && curCfg.search.webSearch.trigger === 'auto'),
         )
         pendingFollowUpTextRef.current = null
         setTurns([
@@ -782,6 +792,19 @@ export function ResultSurface() {
     }
   }
 
+  async function handleCopyTurnResult(turnId: string, rawText: string): Promise<void> {
+    const text = rawText.trim()
+    if (!text) return
+    try {
+      await window.glossae.invoke('clipboard:writeText', { text })
+      setCopiedTurnId(turnId)
+      showToast(isZh ? '已复制到剪贴板' : 'Copied to clipboard')
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '复制失败' : 'Failed to copy'))
+    }
+  }
+
   async function handleCopyCaptureImage(): Promise<void> {
     if (!openPayload) return
     try {
@@ -1317,9 +1340,11 @@ export function ResultSurface() {
                         <div className={styles.coreText}>
                           {hasStartedText ? (
                             <>
-                              {formatReadableAnswerText(
-                                progressive.coreMeaning || turn.answer?.coreMeaning || '',
-                              ) ||
+                              {(turn.actionId === 'polish' && turn.requestKind !== 'followUp'
+                                ? progressive.coreMeaning || turn.answer?.coreMeaning || ''
+                                : formatReadableAnswerText(
+                                    progressive.coreMeaning || turn.answer?.coreMeaning || '',
+                                  )) ||
                                 (turn.answer
                                   ? isZh
                                     ? '（已中断，暂无内容）'
@@ -1354,46 +1379,50 @@ export function ResultSurface() {
                       </div>
                     )}
 
-                    {!turn.error && progressive.keyPoints.length > 0 && (
-                      <div>
-                        <div className={styles.sectionLabel}>{labels.keyPoints}</div>
-                        <ul className={styles.keyPoints}>
-                          {progressive.keyPoints.map((point, index, list) => (
-                            <li key={`kp-${index}`}>
-                              {point}
-                              {showKeyPointCursor && index === list.length - 1 && (
-                                <span className={styles.streamingCursor} aria-hidden="true" />
-                              )}
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-
-                    {!turn.error && progressive.evidenceSpan && (
-                      <div className={styles.evidenceBox}>
-                        <div className={styles.evidenceHeader}>
-                          <span className={styles.sectionLabel}>
-                            {isZh ? '证据片段' : 'Evidence'}
-                          </span>
-                          {showCompletedMeta && (
-                            <button
-                              type="button"
-                              className={styles.btn}
-                              onClick={() => void handleLocateEvidence(turn.requestId)}
-                            >
-                              {isZh ? '定位原文' : 'Locate Source'}
-                            </button>
-                          )}
+                    {!turn.error &&
+                      !(turn.actionId === 'polish' && turn.requestKind !== 'followUp') &&
+                      progressive.keyPoints.length > 0 && (
+                        <div>
+                          <div className={styles.sectionLabel}>{labels.keyPoints}</div>
+                          <ul className={styles.keyPoints}>
+                            {progressive.keyPoints.map((point, index, list) => (
+                              <li key={`kp-${index}`}>
+                                {point}
+                                {showKeyPointCursor && index === list.length - 1 && (
+                                  <span className={styles.streamingCursor} aria-hidden="true" />
+                                )}
+                              </li>
+                            ))}
+                          </ul>
                         </div>
-                        <p className={styles.evidenceQuote}>
-                          {progressive.evidenceSpan}
-                          {showEvidenceCursor && (
-                            <span className={styles.streamingCursor} aria-hidden="true" />
-                          )}
-                        </p>
-                      </div>
-                    )}
+                      )}
+
+                    {!turn.error &&
+                      !(turn.actionId === 'polish' && turn.requestKind !== 'followUp') &&
+                      progressive.evidenceSpan && (
+                        <div className={styles.evidenceBox}>
+                          <div className={styles.evidenceHeader}>
+                            <span className={styles.sectionLabel}>
+                              {isZh ? '证据片段' : 'Evidence'}
+                            </span>
+                            {showCompletedMeta && (
+                              <button
+                                type="button"
+                                className={styles.btn}
+                                onClick={() => void handleLocateEvidence(turn.requestId)}
+                              >
+                                {isZh ? '定位原文' : 'Locate Source'}
+                              </button>
+                            )}
+                          </div>
+                          <p className={styles.evidenceQuote}>
+                            {progressive.evidenceSpan}
+                            {showEvidenceCursor && (
+                              <span className={styles.streamingCursor} aria-hidden="true" />
+                            )}
+                          </p>
+                        </div>
+                      )}
 
                     {showTailProgress && (
                       <div className={styles.metaRow}>
@@ -1426,15 +1455,17 @@ export function ResultSurface() {
                                   : 'Saved to Glossary'}
                             </span>
                           )}
-                        <span className={styles.badge}>
-                          {isZh ? '置信度' : 'Confidence'}: {turn.answer.confidence}
-                        </span>
-                        {turn.answer.domain && (
+                        {turn.actionId !== 'polish' && (
+                          <span className={styles.badge}>
+                            {isZh ? '置信度' : 'Confidence'}: {turn.answer.confidence}
+                          </span>
+                        )}
+                        {turn.actionId !== 'polish' && turn.answer.domain && (
                           <span className={styles.badge}>
                             {isZh ? '领域' : 'Domain'}: {turn.answer.domain}
                           </span>
                         )}
-                        {turn.answer.site && (
+                        {turn.actionId !== 'polish' && turn.answer.site && (
                           <span className={styles.badge}>
                             {isZh ? '站点' : 'Site'}: {turn.answer.site}
                           </span>
@@ -1562,6 +1593,40 @@ export function ResultSurface() {
                       </details>
                     )}
                   </div>
+                  {!turn.streaming && !turn.error && Boolean(turn.answer?.coreMeaning.trim()) && (
+                    <div className={styles.assistantActions}>
+                      <span className={styles.iconBtnWrap}>
+                        <button
+                          type="button"
+                          className={`${styles.iconBtn} ${styles.assistantActionBtn}`}
+                          aria-label={isZh ? '复制结果' : 'Copy Result'}
+                          aria-describedby={`result-copy-tip-${turn.requestId}`}
+                          onClick={() =>
+                            void handleCopyTurnResult(turn.requestId, turn.answer!.coreMeaning)
+                          }
+                        >
+                          {copiedTurnId === turn.requestId ? (
+                            <CheckIcon size={15} />
+                          ) : (
+                            <CopyIcon size={15} />
+                          )}
+                        </button>
+                        <span
+                          id={`result-copy-tip-${turn.requestId}`}
+                          role="tooltip"
+                          className={styles.iconTooltip}
+                        >
+                          {copiedTurnId === turn.requestId
+                            ? isZh
+                              ? '已复制'
+                              : 'Copied'
+                            : isZh
+                              ? '复制结果'
+                              : 'Copy Result'}
+                        </span>
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
             )
@@ -1723,6 +1788,7 @@ export function ResultSurface() {
           )
           const showIncompleteSinkBanner = Boolean(sinkReport && !allSinksOk)
           const showReviewAndSave = Boolean(
+            openPayload.actionId === 'explain' &&
             !streaming &&
             activeAnswer &&
             !activeAnswer.interrupted &&
@@ -1731,6 +1797,7 @@ export function ResultSurface() {
             !(sinkReport && sinkReport.draftId === activeDraft.id && allSinksOk),
           )
           const showUpdateTerm = Boolean(
+            openPayload.actionId === 'explain' &&
             !streaming &&
             activeAnswer &&
             !activeAnswer.interrupted &&
