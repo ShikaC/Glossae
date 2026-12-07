@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import styles from './DocumentAttachmentCard.module.css'
 
 /**
@@ -40,23 +40,68 @@ export function DocumentAttachmentCard({
 }: DocumentAttachmentCardProps) {
   const [previewOpen, setPreviewOpen] = useState(false)
   const [copiedLocal, setCopiedLocal] = useState(false)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  const previousFocusRef = useRef<HTMLElement | null>(null)
+  const copyTimerRef = useRef<number | null>(null)
 
   const displayTitle = useMemo(() => deriveDocDisplayTitle(title, text, isZh), [title, text, isZh])
   const charCount = useMemo(() => Array.from(text).length, [text])
   const formattedCount = useMemo(() => charCount.toLocaleString(), [charCount])
 
   useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
     if (!previewOpen) return
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const focusTimer = window.setTimeout(() => {
+      const dialog = dialogRef.current
+      const firstBtn = dialog?.querySelector<HTMLElement>('button, [tabindex="0"]')
+      ;(firstBtn ?? dialog)?.focus()
+    }, 0)
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
+        e.stopImmediatePropagation()
         setPreviewOpen(false)
+        return
+      }
+      if (e.key === 'Tab' && dialogRef.current) {
+        const focusables = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        )
+        if (focusables.length === 0) return
+        const first = focusables[0]!
+        const last = focusables[focusables.length - 1]!
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault()
+          last.focus()
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault()
+          first.focus()
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown, true)
-    return () => window.removeEventListener('keydown', onKeyDown, true)
+    return () => {
+      window.clearTimeout(focusTimer)
+      window.removeEventListener('keydown', onKeyDown, true)
+      if (previousFocusRef.current?.isConnected) {
+        previousFocusRef.current.focus()
+      }
+    }
   }, [previewOpen])
 
   async function handleCopyAll(): Promise<void> {
@@ -64,7 +109,13 @@ export function DocumentAttachmentCard({
       await window.glossae.invoke('clipboard:writeText', { text })
       setCopiedLocal(true)
       onCopied?.()
-      window.setTimeout(() => setCopiedLocal(false), 2000)
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null
+        setCopiedLocal(false)
+      }, 2000)
     } catch {
       // 忽略剪贴板瞬时异常
     }
@@ -149,6 +200,8 @@ export function DocumentAttachmentCard({
           role="presentation"
         >
           <div
+            ref={dialogRef}
+            tabIndex={-1}
             className={styles.modalDialog}
             role="dialog"
             aria-modal="true"

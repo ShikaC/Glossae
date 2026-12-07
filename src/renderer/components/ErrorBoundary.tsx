@@ -35,12 +35,41 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     void _info
   }
 
+  override componentDidMount(): void {
+    window.addEventListener('keydown', this.handleWindowKeyDown)
+  }
+
+  override componentWillUnmount(): void {
+    window.removeEventListener('keydown', this.handleWindowKeyDown)
+  }
+
+  private handleWindowKeyDown = (e: KeyboardEvent): void => {
+    if (!this.state.hasError) return
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      this.handleCloseWindow()
+    }
+  }
+
   private handleReset = (): void => {
     this.setState({ hasError: false, errorMessage: '' })
   }
 
   private handleReload = (): void => {
     window.location.reload()
+  }
+
+  private handleCloseWindow = (): void => {
+    const surface = this.props.surfaceName
+    if (surface === 'search') {
+      void window.glossae?.invoke('search:close').catch(() => window.close())
+      return
+    }
+    if (surface === 'review') {
+      void window.glossae?.invoke('review:close').catch(() => window.close())
+      return
+    }
+    window.close()
   }
 
   override render(): ReactNode {
@@ -110,6 +139,21 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             }}
           >
             {isZh ? '重新加载窗口' : 'Reload Window'}
+          </button>
+          <button
+            type="button"
+            onClick={this.handleCloseWindow}
+            style={{
+              padding: '6px 14px',
+              borderRadius: '6px',
+              border: '1px solid rgba(128, 128, 128, 0.35)',
+              background: 'transparent',
+              color: 'inherit',
+              cursor: 'pointer',
+              fontSize: '13px',
+            }}
+          >
+            {isZh ? '关闭窗口 (Esc)' : 'Close Window (Esc)'}
           </button>
         </div>
       </div>

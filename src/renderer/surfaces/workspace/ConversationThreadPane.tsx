@@ -2,12 +2,17 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { extractStreamingAnswerPreview, formatReadableAnswerText } from '@contracts/facade'
 import type {
   AppError,
-  ArchivedConversationOrigin,
   ArchivedConversationRecord,
   ArchivedConversationSummary,
 } from '@contracts/types'
 import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
 import { DocumentAttachmentCard } from '@renderer/components/DocumentAttachmentCard'
+import { GlobeIcon, PauseIcon, SendArrowIcon, WebVerifyIcon } from '@renderer/components/Icons'
+import {
+  formatArchiveOriginLabel,
+  formatDurationMs,
+  VERIFY_ON_WEB_PROMPT,
+} from '@renderer/utils/formatters'
 import styles from './WorkspaceSurface.module.css'
 
 export interface WorkspaceStreamingState {
@@ -36,31 +41,7 @@ interface ConversationThreadPaneProps {
   onOpenModelSettings: () => void
 }
 
-function formatDurationMs(ms: number): string {
-  if (ms < 60_000) {
-    return `${Math.max(0.1, ms / 1000).toFixed(1)}s`
-  }
-  const totalSec = Math.round(ms / 1000)
-  const mins = Math.floor(totalSec / 60)
-  const secs = totalSec % 60
-  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`
-}
-
-function formatOriginLabel(origin: ArchivedConversationOrigin, isZh: boolean): string {
-  switch (origin) {
-    case 'capture':
-      return isZh ? '截图' : 'Capture'
-    case 'link':
-      return isZh ? '链接' : 'Link'
-    case 'page':
-      return isZh ? '页面' : 'Page'
-    case 'chat':
-      return isZh ? '对话' : 'Chat'
-    case 'selection':
-    default:
-      return isZh ? '划词' : 'Selection'
-  }
-}
+const formatOriginLabel = formatArchiveOriginLabel
 
 function clipSuggestionTopic(raw: string, maxChars = 18): string {
   const cleaned = raw.replace(/\s+/g, ' ').trim()
@@ -191,8 +172,17 @@ export function ConversationThreadPane({
         : null
     : null
 
+  const [submitting, setSubmitting] = useState(false)
+  const autoScrollRef = useRef(true)
+
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
+    autoScrollRef.current = true
+  }, [conversation?.id])
+
+  useEffect(() => {
+    if (autoScrollRef.current) {
+      endRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
+    }
   }, [conversation?.turns.length, activeStreaming?.rawTextBuffer, activeStreaming?.reasoningBuffer])
 
   async function handleSubmit(customInstruction?: string, forceWebSearch?: boolean): Promise<void> {
@@ -206,6 +196,8 @@ export function ConversationThreadPane({
         : baseText
     if (!combined) return
     submittingRef.current = true
+    setSubmitting(true)
+    autoScrollRef.current = true
     const submittedConvId = currentConvIdRef.current
     const submittedDraft = draftRef.current
     const submittedAttachment = attachedLongTextRef.current
@@ -215,20 +207,20 @@ export function ConversationThreadPane({
         instruction: combined,
         enableWebSearch: forceWebSearch ?? webSearchOn,
       })
-      // 仅当未切离原会话（或空白态首次发消息且草稿与附件均未被用户改写）时清空输入框，防止异步返回误删新会话草稿
+      // 仅当草稿与附件均未被用户改写且位于对应会话时清空输入框，防止异步返回误删用户新键入内容
       if (
         ok &&
         !customInstruction &&
-        (currentConvIdRef.current === submittedConvId ||
-          (submittedConvId === null &&
-            draftRef.current === submittedDraft &&
-            attachedLongTextRef.current === submittedAttachment))
+        draftRef.current === submittedDraft &&
+        attachedLongTextRef.current === submittedAttachment &&
+        (currentConvIdRef.current === submittedConvId || submittedConvId === null)
       ) {
         setDraft('')
         setAttachedLongText(null)
       }
     } finally {
       submittingRef.current = false
+      setSubmitting(false)
     }
   }
 
@@ -249,7 +241,7 @@ export function ConversationThreadPane({
     !streamingState.error &&
     streamingState.conversationId !== (conversation?.id ?? null),
   )
-  const composerDisabled = !hasActiveModel || isBusy || otherConversationBusy
+  const composerDisabled = !hasActiveModel || isBusy || otherConversationBusy || submitting
   const canVerifyOnWeb = Boolean(
     conversation &&
     conversation.turns.some((t) => Boolean(t.answer)) &&
@@ -283,7 +275,13 @@ export function ConversationThreadPane({
         )}
       </header>
 
-      <div className={styles.chatBody}>
+      <div
+        className={styles.chatBody}
+        onScroll={(e) => {
+          const el = e.currentTarget
+          autoScrollRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48
+        }}
+      >
         <div className={styles.chatInner}>
           {(!conversation || conversation.turns.length === 0) && !activeStreaming && (
             <div className={styles.welcomeBox}>
@@ -312,6 +310,7 @@ export function ConversationThreadPane({
                       key={item.label}
                       type="button"
                       className={styles.suggestionBtn}
+                      disabled={composerDisabled}
                       onClick={() => void handleSubmit(item.prompt, false)}
                     >
                       {item.label}
@@ -461,6 +460,7 @@ export function ConversationThreadPane({
                                 <button
                                   type="button"
                                   className={styles.webSourceLink}
+                                  title={src.url}
                                   onClick={() => void handleOpenSource(src.url)}
                                 >
                                   <span>{src.title}</span>
@@ -623,21 +623,7 @@ export function ConversationThreadPane({
                     setWebSearchOverride({ convId: currentConvId, value: !webSearchOn })
                   }
                 >
-                  <svg
-                    width="17"
-                    height="17"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.8"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <circle cx="12" cy="12" r="9.5" />
-                    <path d="M2.5 12h19" />
-                    <path d="M12 2.5a14.5 14.5 0 0 1 0 19 14.5 14.5 0 0 1 0-19Z" />
-                  </svg>
+                  <GlobeIcon size={17} />
                 </button>
                 <span id="workspace-web-toggle-tip" role="tooltip" className={styles.iconTooltip}>
                   {webSearchOn
@@ -658,31 +644,12 @@ export function ConversationThreadPane({
                     aria-describedby="workspace-web-verify-tip"
                     onClick={() =>
                       void handleSubmit(
-                        isZh
-                          ? '请联网搜索并核验上述内容，严格结合上一轮提问所属的领域与场景，只聚焦最吻合的含义并补充准确背景与参考来源，过滤无关同名义项。'
-                          : 'Please search the web to verify the above within the exact domain of the previous context, focusing only on the matching meaning and filtering out unrelated homonyms.',
+                        isZh ? VERIFY_ON_WEB_PROMPT.zh : VERIFY_ON_WEB_PROMPT.en,
                         true,
                       )
                     }
                   >
-                    <svg
-                      width="17"
-                      height="17"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="M20 11.5a8.5 8.5 0 1 0-8.5 8.5" />
-                      <path d="M3 11.5h17" />
-                      <path d="M11.5 3a12.5 12.5 0 0 0 0 17" />
-                      <path d="M11.5 3c2.2 2.2 3.5 5.2 3.7 8.5" />
-                      <circle cx="17.2" cy="17.2" r="3.2" />
-                      <path d="m19.6 19.6 2.2 2.2" />
-                    </svg>
+                    <WebVerifyIcon />
                   </button>
                   <span id="workspace-web-verify-tip" role="tooltip" className={styles.iconTooltip}>
                     {isZh ? '联网查证' : 'Verify on Web'}
@@ -700,10 +667,7 @@ export function ConversationThreadPane({
                     aria-describedby="workspace-pause-tip"
                     onClick={() => onCancelStreaming(activeStreaming.requestId)}
                   >
-                    <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true">
-                      <rect x="6.5" y="5" width="3.5" height="14" rx="1" fill="currentColor" />
-                      <rect x="14" y="5" width="3.5" height="14" rx="1" fill="currentColor" />
-                    </svg>
+                    <PauseIcon />
                   </button>
                   <span
                     id="workspace-pause-tip"
@@ -723,20 +687,7 @@ export function ConversationThreadPane({
                     disabled={composerDisabled || (!draft.trim() && !attachedLongText)}
                     onClick={() => void handleSubmit()}
                   >
-                    <svg
-                      width="18"
-                      height="18"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2.1"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="M12 19V5" />
-                      <path d="m6 11 6-6 6 6" />
-                    </svg>
+                    <SendArrowIcon />
                   </button>
                   <span
                     id="workspace-send-tip"

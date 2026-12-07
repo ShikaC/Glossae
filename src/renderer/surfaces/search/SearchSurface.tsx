@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { AppError, RuntimeConfigView, SearchState } from '@contracts/types'
-import { getMessages } from '@renderer/i18n/index'
-import { useDocumentTheme } from '@renderer/theme'
+import type { AppError, SearchState } from '@contracts/types'
+import { PinIcon } from '@renderer/components/Icons'
+import { useRuntimeConfig } from '@renderer/hooks/useRuntimeConfig'
+import { useToast } from '@renderer/hooks/useToast'
+import { isImeComposing } from '@renderer/utils/keyboard'
 import styles from './SearchSurface.module.css'
 
 /**
@@ -24,7 +26,7 @@ const EMPTY_STATE: SearchState = {
 }
 
 export function SearchSurface() {
-  const [config, setConfig] = useState<RuntimeConfigView | null>(null)
+  const { config, isZh } = useRuntimeConfig()
   const [state, setState] = useState<SearchState>(EMPTY_STATE)
   const [queryInput, setQueryInput] = useState('')
   const [pinned, setPinned] = useState(false)
@@ -36,38 +38,32 @@ export function SearchSurface() {
     text?: string
     error?: AppError
   } | null>(null)
-  const [toast, setToast] = useState<string | null>(null)
+  const { toast, showToast } = useToast(3000)
   const inputRef = useRef<HTMLInputElement | null>(null)
   const lastStateUrlRef = useRef<string>('')
   const lastStateQueryRef = useRef<string>('')
   const extractBusyRef = useRef(false)
+  const extractSeqRef = useRef(0)
+  const hasPreviewRef = useRef(false)
   const explainBusyRef = useRef(false)
 
-  function showToast(text: string): void {
-    setToast(text)
-    window.setTimeout(() => {
-      setToast((prev) => (prev === text ? null : prev))
-    }, 3000)
-  }
+  useEffect(() => {
+    hasPreviewRef.current = extractedPreview !== null
+  }, [extractedPreview])
 
   useEffect(() => {
-    let active = true
-    void window.glossae
-      .invoke('app:getRuntimeConfig')
-      .then((view) => {
-        if (active) setConfig(view)
-      })
-      .catch(() => undefined)
-
-    const unsubConfig = window.glossae.on('app:runtimeConfigChanged', (next) => {
-      setConfig(next)
-    })
-
     const unsubState = window.glossae.on('search:state', (next) => {
       const urlChanged = next.url !== lastStateUrlRef.current
-      const queryChanged = Boolean(next.query !== lastStateQueryRef.current)
+      const queryChanged = next.query !== lastStateQueryRef.current
       if (urlChanged || queryChanged) {
+        extractSeqRef.current += 1
         extractBusyRef.current = false
+        if (hasPreviewRef.current) {
+          hasPreviewRef.current = false
+          void window.glossae
+            .invoke('search:extract', { action: 'closePreview' })
+            .catch(() => undefined)
+        }
         setExtractedForUrl(null)
         setExtractedPreview(null)
         setExtracting(false)
@@ -87,6 +83,7 @@ export function SearchSurface() {
       }
       extractBusyRef.current = false
       setExtracting(false)
+      hasPreviewRef.current = true
       setExtractedPreview(payload)
       if (!payload.error && payload.text) {
         setExtractedForUrl(payload.url || lastStateUrlRef.current || '__extracted__')
@@ -94,26 +91,15 @@ export function SearchSurface() {
     })
 
     return () => {
-      active = false
-      unsubConfig()
       unsubState()
       unsubExtracted()
     }
   }, [])
 
-  const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
-  const isZh = locale === 'zh-CN'
-
-  useDocumentTheme(config?.theme)
-
-  useEffect(() => {
-    document.documentElement.lang = locale
-  }, [locale])
-
   // 键盘快捷键（PROJECT-SPEC.md 7.3）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return
+      if (isImeComposing(e)) return
       if (e.key === 'Escape') {
         e.preventDefault()
         if (extractedPreview) {
@@ -123,7 +109,7 @@ export function SearchSurface() {
             .catch(() => undefined)
           return
         }
-        void window.glossae.invoke('search:close')
+        void window.glossae.invoke('search:close').catch(() => undefined)
         return
       }
       const mod = e.metaKey || e.ctrlKey
@@ -135,7 +121,7 @@ export function SearchSurface() {
         inputRef.current?.select()
       } else if (lower === 'r') {
         e.preventDefault()
-        void window.glossae.invoke('search:navigate', { action: 'reload' })
+        void window.glossae.invoke('search:navigate', { action: 'reload' }).catch(() => undefined)
       } else if (lower === 'o' && e.shiftKey) {
         e.preventDefault()
         void window.glossae.invoke('search:openExternal').catch(() => undefined)
@@ -157,6 +143,12 @@ export function SearchSurface() {
     const trimmed = queryInput.trim()
     if (!trimmed) return
     setExtractedForUrl(null)
+    if (hasPreviewRef.current) {
+      hasPreviewRef.current = false
+      void window.glossae
+        .invoke('search:extract', { action: 'closePreview' })
+        .catch(() => undefined)
+    }
     setExtractedPreview(null)
     try {
       await window.glossae.invoke('search:update', {
@@ -172,6 +164,12 @@ export function SearchSurface() {
   async function handleEngineChange(nextEngineId: string): Promise<void> {
     if (!nextEngineId) return
     setExtractedForUrl(null)
+    if (hasPreviewRef.current) {
+      hasPreviewRef.current = false
+      void window.glossae
+        .invoke('search:extract', { action: 'closePreview' })
+        .catch(() => undefined)
+    }
     setExtractedPreview(null)
     try {
       await window.glossae.invoke('search:update', {
@@ -204,21 +202,28 @@ export function SearchSurface() {
 
   async function handleExtractPage(): Promise<void> {
     if (extractBusyRef.current) return
+    const seq = ++extractSeqRef.current
     extractBusyRef.current = true
     setExtracting(true)
     try {
       await window.glossae.invoke('search:extract', { action: 'extract' })
     } catch (err) {
+      if (extractSeqRef.current !== seq) return
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '正文提取失败' : 'Failed to extract page'))
     } finally {
-      // 无论 search:extracted 事件是否因 URL 规范化差异被过滤，invoke 结束后都必须释放提取锁
-      extractBusyRef.current = false
-      setExtracting(false)
+      // 仅当未发生切页或新提取时释放锁，防止旧页面完成回调提前解锁新页面提取
+      if (extractSeqRef.current === seq) {
+        extractBusyRef.current = false
+        setExtracting(false)
+      }
     }
   }
 
   function handleCloseExtractPreview(): void {
+    extractSeqRef.current += 1
+    extractBusyRef.current = false
+    setExtracting(false)
     setExtractedPreview(null)
     void window.glossae.invoke('search:extract', { action: 'closePreview' }).catch(() => undefined)
   }
@@ -403,42 +408,7 @@ export function SearchSurface() {
           title={pinned ? (isZh ? '取消置顶' : 'Unpin') : isZh ? '置顶' : 'Pin'}
           onClick={() => void handleTogglePin()}
         >
-          {pinned ? (
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M12 17v5" />
-              <path
-                d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1Z"
-                fill="currentColor"
-              />
-            </svg>
-          ) : (
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <g transform="rotate(42 12 12)">
-                <path d="M12 17v5" />
-                <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1Z" />
-              </g>
-            </svg>
-          )}
+          <PinIcon pinned={pinned} />
         </button>
 
         <button

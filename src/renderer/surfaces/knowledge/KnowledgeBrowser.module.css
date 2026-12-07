@@ -221,24 +221,6 @@
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
-/* 保留 tokens.css 全局自定义下拉箭头，严禁使用 background 简写覆盖 background-image */
-.select {
-  min-width: 124px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  background-color: var(--bg-app);
-  color: var(--text-primary);
-  padding: 6px 34px 6px 10px;
-  font-size: 12.5px;
-  line-height: 1.4;
-}
-
-.select:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-  border-color: var(--accent);
-}
-
 .btn {
   border: 1px solid var(--border-strong);
   background: var(--bg-subtle);

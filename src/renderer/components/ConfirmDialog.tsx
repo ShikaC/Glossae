@@ -125,11 +125,13 @@ export function ConfirmDialog({
     }
     // 若调用方返回 Promise，保持锁直至异步任务 settle；若为同步回调则延后一帧检查 busyRef 避免 React 19 提交前提前解锁
     if (ret && typeof (ret as PromiseLike<unknown>).then === 'function') {
-      void Promise.resolve(ret).finally(() => {
-        if (!busyRef.current) {
-          submittingRef.current = false
-        }
-      })
+      void Promise.resolve(ret)
+        .catch(() => undefined)
+        .finally(() => {
+          if (!busyRef.current) {
+            submittingRef.current = false
+          }
+        })
     } else {
       if (unlockTimerRef.current !== null) {
         window.clearTimeout(unlockTimerRef.current)

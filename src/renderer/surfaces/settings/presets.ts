@@ -161,30 +161,50 @@ export const OBSIDIAN_FILENAME_PRESETS: readonly SelectPresetOption<string>[] = 
 ]
 
 const MODIFIER_KEYS = new Set(['Meta', 'Control', 'Shift', 'Alt', 'AltGraph', 'CapsLock'])
+// 不前置拦截 'Dead'：macOS 下 Option+E/I/N/U/` 派发 e.key === 'Dead'，需放行至下方物理 e.code 映射；无合法物理码的死键由末尾 return null 兜底
+const IGNORED_NON_ACCELERATOR_KEYS = new Set(['Process', 'Unidentified', 'Compose'])
+
+const PHYSICAL_CODE_KEY_MAP: Readonly<Record<string, string>> = {
+  Equal: '=',
+  Minus: '-',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Backslash: '\\',
+  Semicolon: ';',
+  Quote: "'",
+  Comma: ',',
+  Period: '.',
+  Slash: '/',
+  Backquote: '`',
+}
 
 function normalizeKeyForAccelerator(e: KeyboardEvent): string | null {
-  if (MODIFIER_KEYS.has(e.key)) return null
+  if (MODIFIER_KEYS.has(e.key) || IGNORED_NON_ACCELERATOR_KEYS.has(e.key)) return null
   if (e.key === 'Escape') return 'Esc'
   if (e.key === ' ') return 'Space'
   if (e.key === 'ArrowUp') return 'Up'
   if (e.key === 'ArrowDown') return 'Down'
   if (e.key === 'ArrowLeft') return 'Left'
   if (e.key === 'ArrowRight') return 'Right'
+  if (e.key === '+') return 'Plus'
 
-  // 优先用物理按键 code 处理 Shift/Option 组合键导致的符号变形（如 Option+E -> Dead）
+  // 优先用物理按键 code 处理 Shift/Option 组合键导致的符号变形（如 Option+E -> Dead、Shift+= -> +）
   if (/^Key[A-Z]$/.test(e.code)) {
     return e.code.slice(3)
   }
   if (/^Digit[0-9]$/.test(e.code)) {
     return e.code.slice(5)
   }
-  if (/^F([1-9]|1[0-2])$/.test(e.key)) {
+  if (e.code in PHYSICAL_CODE_KEY_MAP) {
+    return PHYSICAL_CODE_KEY_MAP[e.code]!
+  }
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(e.key)) {
     return e.key
   }
-  if (e.key.length === 1) {
+  if (/^[a-zA-Z0-9]$/.test(e.key)) {
     return e.key.toUpperCase()
   }
-  return e.key
+  return null
 }
 
 /**
@@ -193,13 +213,18 @@ function normalizeKeyForAccelerator(e: KeyboardEvent): string | null {
  */
 export function formatKeyboardEventToAccelerator(
   e: KeyboardEvent,
-  options?: { allowSingleKey?: boolean },
+  options?: { allowSingleKey?: boolean; isMac?: boolean },
 ): string | null {
   const mainKey = normalizeKeyForAccelerator(e)
   if (!mainKey) return null
 
   const parts: string[] = []
-  if (e.metaKey || e.ctrlKey) parts.push('CommandOrControl')
+  if (options?.isMac) {
+    if (e.metaKey) parts.push('CommandOrControl')
+    if (e.ctrlKey) parts.push('Control')
+  } else if (e.metaKey || e.ctrlKey) {
+    parts.push('CommandOrControl')
+  }
   if (e.shiftKey) parts.push('Shift')
   if (e.altKey) parts.push('Alt')
 
@@ -216,8 +241,10 @@ export function formatAcceleratorForDisplay(accelerator: string, isMac: boolean)
     .split('+')
     .map((part) => {
       if (part === 'CommandOrControl') return isMac ? '⌘' : 'Ctrl'
+      if (part === 'Control') return isMac ? '⌃' : 'Ctrl'
       if (part === 'Shift') return isMac ? '⇧' : 'Shift'
       if (part === 'Alt') return isMac ? '⌥' : 'Alt'
+      if (part === 'Plus') return '+'
       if (part === 'Esc' || part === 'Escape') return 'Esc'
       return part
     })

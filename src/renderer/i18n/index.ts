@@ -16,10 +16,7 @@ export interface Messages {
     cancel: string
     delete: string
     add: string
-    edit: string
-    copy: string
     copied: string
-    test: string
     close: string
   }
   nav: {
@@ -47,10 +44,6 @@ export interface Messages {
     languageSystem: string
     languageZh: string
     languageEn: string
-    theme: string
-    themeSystem: string
-    themeLight: string
-    themeDark: string
     translationTarget: string
     launchAtLogin: string
     silentLaunch: string
@@ -60,8 +53,6 @@ export interface Messages {
     excludedAppsHint: string
   }
   model: {
-    activeProfile: string
-    noActiveProfile: string
     profilesTitle: string
     addProfile: string
     emptyProfiles: string
@@ -82,7 +73,6 @@ export interface Messages {
     vision: string
     jsonMode: string
     testConnection: string
-    saveFirstToTest: string
   }
   context: {
     budgetTokens: string
@@ -101,21 +91,13 @@ export interface Messages {
     addEngine: string
     testTemplate: string
     clearData: string
-    enabled: string
-    setDefault: string
   }
   knowledge: {
-    jsonlPath: string
-    sqliteStatus: string
-    obsidianEnabled: string
     obsidianVault: string
     pickVault: string
-    obsidianFolder: string
     obsidianTemplate: string
-    templatePreview: string
     copyTemplate: string
     draftRetentionDays: string
-    rebuildIndex: string
     entriesCount: string
     draftsCount: string
   }
@@ -130,15 +112,6 @@ export interface Messages {
     openLogs: string
     openRepository: string
   }
-  skeleton: {
-    milestoneBadge: string
-    runtimeConfigTitle: string
-    languageLabel: string
-    themeLabel: string
-    modelReady: string
-    modelUnconfigured: string
-    openSettings: string
-  }
 }
 
 const ZH_CN: Messages = {
@@ -151,10 +124,7 @@ const ZH_CN: Messages = {
     cancel: '取消',
     delete: '删除',
     add: '添加',
-    edit: '编辑',
-    copy: '复制',
     copied: '已复制',
-    test: '测试',
     close: '关闭',
   },
   nav: {
@@ -183,10 +153,6 @@ const ZH_CN: Messages = {
     languageSystem: '跟随系统',
     languageZh: '简体中文',
     languageEn: 'English',
-    theme: '主题外观',
-    themeSystem: '跟随系统',
-    themeLight: '浅色',
-    themeDark: '深色',
     translationTarget: '翻译目标语言',
     launchAtLogin: '开机自启',
     silentLaunch: '静默启动',
@@ -196,8 +162,6 @@ const ZH_CN: Messages = {
     excludedAppsHint: '选中这些应用中的文字时，悬浮工具栏保持隐藏。',
   },
   model: {
-    activeProfile: '当前使用模型',
-    noActiveProfile: '未选择模型',
     profilesTitle: '模型列表',
     addProfile: '新增模型',
     emptyProfiles: '尚未配置模型。点击“新增模型”添加 OpenAI 兼容或 Anthropic 模型服务。',
@@ -218,7 +182,6 @@ const ZH_CN: Messages = {
     vision: '支持视觉识图能力',
     jsonMode: '启用 OpenAI JSON 模式',
     testConnection: '测试连接',
-    saveFirstToTest: '保存后即可直接测试连接',
   },
   context: {
     budgetTokens: '默认语境预算 (tokens)',
@@ -237,21 +200,13 @@ const ZH_CN: Messages = {
     addEngine: '添加自定义引擎',
     testTemplate: '校验模板',
     clearData: '清除搜索会话数据',
-    enabled: '启用',
-    setDefault: '设为默认',
   },
   knowledge: {
-    jsonlPath: 'JSONL 真相源路径',
-    sqliteStatus: 'SQLite FTS5 索引',
-    obsidianEnabled: '启用 Obsidian 笔记视图写入',
     obsidianVault: 'Obsidian Vault 路径',
     pickVault: '选择目录',
-    obsidianFolder: 'Vault 内子目录（支持 {{domain}}）',
     obsidianTemplate: '文件名模板（须含 {{term}} 且为 .md）',
-    templatePreview: 'Markdown 模板预览（只读）',
     copyTemplate: '复制模板',
     draftRetentionDays: '草稿保留天数',
-    rebuildIndex: '重建 SQLite 索引',
     entriesCount: '已收录条目',
     draftsCount: '待审核草稿',
   },
@@ -266,15 +221,6 @@ const ZH_CN: Messages = {
     openLogs: '打开日志目录',
     openRepository: '访问开源仓库',
   },
-  skeleton: {
-    milestoneBadge: 'M0 窗口骨架',
-    runtimeConfigTitle: '只读运行时配置（不含密钥）',
-    languageLabel: '界面语言',
-    themeLabel: '当前主题',
-    modelReady: '已配置可用模型',
-    modelUnconfigured: '尚未配置可用模型',
-    openSettings: '打开设置',
-  },
 }
 
 const EN_US: Messages = {
@@ -287,10 +233,7 @@ const EN_US: Messages = {
     cancel: 'Cancel',
     delete: 'Delete',
     add: 'Add',
-    edit: 'Edit',
-    copy: 'Copy',
     copied: 'Copied',
-    test: 'Test',
     close: 'Close',
   },
   nav: {
@@ -320,10 +263,6 @@ const EN_US: Messages = {
     languageSystem: 'Follow System',
     languageZh: '简体中文',
     languageEn: 'English',
-    theme: 'Theme',
-    themeSystem: 'Follow System',
-    themeLight: 'Light',
-    themeDark: 'Dark',
     translationTarget: 'Translation Target Language',
     launchAtLogin: 'Launch at Login',
     silentLaunch: 'Silent Launch',
@@ -333,8 +272,6 @@ const EN_US: Messages = {
     excludedAppsHint: 'Toolbar stays hidden when selecting text inside these apps.',
   },
   model: {
-    activeProfile: 'Active Model',
-    noActiveProfile: 'No active model',
     profilesTitle: 'Models',
     addProfile: 'Add Model',
     emptyProfiles:
@@ -356,7 +293,6 @@ const EN_US: Messages = {
     vision: 'Supports Vision Input',
     jsonMode: 'Enable OpenAI JSON Mode',
     testConnection: 'Test Connection',
-    saveFirstToTest: 'Save to test connection',
   },
   context: {
     budgetTokens: 'Default Context Budget (tokens)',
@@ -375,21 +311,13 @@ const EN_US: Messages = {
     addEngine: 'Add Custom Engine',
     testTemplate: 'Validate Template',
     clearData: 'Clear Search Session Data',
-    enabled: 'Enabled',
-    setDefault: 'Set Default',
   },
   knowledge: {
-    jsonlPath: 'JSONL Source Path',
-    sqliteStatus: 'SQLite FTS5 Index',
-    obsidianEnabled: 'Enable Obsidian Markdown View',
     obsidianVault: 'Obsidian Vault Path',
     pickVault: 'Choose Folder',
-    obsidianFolder: 'Relative Subfolder (supports {{domain}})',
     obsidianTemplate: 'Filename Template (requires {{term}} and .md)',
-    templatePreview: 'Markdown Template Preview (Read-only)',
     copyTemplate: 'Copy Template',
     draftRetentionDays: 'Draft Retention (days)',
-    rebuildIndex: 'Rebuild SQLite Index',
     entriesCount: 'Entries',
     draftsCount: 'Pending Drafts',
   },
@@ -403,15 +331,6 @@ const EN_US: Messages = {
     openUserData: 'Open Data Folder',
     openLogs: 'Open Logs Folder',
     openRepository: 'Open Source Repository',
-  },
-  skeleton: {
-    milestoneBadge: 'M0 Window Skeleton',
-    runtimeConfigTitle: 'Read-only Runtime Config (No Secrets)',
-    languageLabel: 'Language',
-    themeLabel: 'Theme',
-    modelReady: 'Active model profile configured',
-    modelUnconfigured: 'Model profile not configured',
-    openSettings: 'Open Settings',
   },
 }
 
@@ -427,8 +346,5 @@ export function getMessages(
 }
 
 export function getBrowserLocale(): string {
-  if (typeof navigator !== 'undefined' && navigator.language) {
-    return navigator.language
-  }
-  return 'zh-CN'
+  return navigator.language || 'zh-CN'
 }

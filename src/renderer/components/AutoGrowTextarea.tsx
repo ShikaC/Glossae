@@ -92,7 +92,10 @@ export const AutoGrowTextarea = forwardRef<HTMLTextAreaElement, AutoGrowTextarea
         ref={innerRef}
         rows={rows}
         value={value}
-        onChange={onChange}
+        onChange={(e) => {
+          onChange?.(e)
+          syncHeight()
+        }}
         style={{
           resize: 'none',
           overflowWrap: 'anywhere',
