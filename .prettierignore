@@ -1,12 +1,9 @@
 node_modules/
-dist/
 out/
 release/
 coverage/
 playwright-report/
 test-results/
 .local/
-.omo/
 pnpm-lock.yaml
-PROJECT-SPEC.md
 .github/ISSUE_TEMPLATE/

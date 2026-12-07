@@ -1,5 +1,4 @@
 node_modules/
-dist/
 out/
 release/
 coverage/
@@ -7,7 +6,6 @@ coverage/
 .DS_Store
 .env
 .env.*
-!.env.example
 *.local
 *.db
 *.db-journal
@@ -18,4 +16,3 @@ coverage/
 playwright-report/
 test-results/
 .local/
-.omo/
