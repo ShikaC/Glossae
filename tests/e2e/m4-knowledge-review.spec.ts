@@ -282,7 +282,8 @@ test('M4 审核入库、Obsidian 保护、修订历史、术语库检索与术�
     await expect(resultPage.getByText(/结合术语表回灌后的二次解释/)).toBeVisible()
 
     expect(capturedBodies.length).toBeGreaterThanOrEqual(3)
-    expect(capturedBodies[2]).toContain('[用户术语表]')
+    // CI 的 macOS Runner 默认为英文系统，主进程按当前回答语言输出 [User Glossary] 或 [用户术语表]
+    expect(capturedBodies[2]).toMatch(/\[用户术语表\]|\[User Glossary\]/)
     expect(capturedBodies[2]).toContain('muse 擅长多文件重构')
   } finally {
     await electronApp.close()
