@@ -12,7 +12,13 @@ import type { Rect, SelectionSnapshot } from '@contracts/types'
 import { resolveSelectionBoundsFromPoints, type Point2D } from '@core/context/placement'
 import type { SelectionPort, WindowInfo, WindowPort } from '@core/ports/index'
 import type { StructuredLogger } from '../services/logger'
-import { OSASCRIPT_BIN, POWERSHELL_BIN, withClipboardLock } from './window'
+import {
+  OSASCRIPT_BIN,
+  POWERSHELL_BIN,
+  captureClipboardSnapshot,
+  restoreClipboardSnapshot,
+  withClipboardLock,
+} from './window'
 
 const require = createRequire(import.meta.url)
 const execFileAsync = promisify(execFile)
@@ -230,9 +236,13 @@ export class ElectronSelectionAdapter implements SelectionPort {
     snapshot: SelectionSnapshot
     handle?: unknown
   } | null> {
+    const seq = ++this.selectionSeq
     // 先读取前台窗口并检查隐私黑名单，杜绝在密码管理器中执行剪贴板模拟复制；
     // 当已配置排除列表且前台窗口识别失败（如 AppleEvents 未授权或 Windows 提权进程）时保守采取 Fail-Closed
     const activeWin = await this.windowPort.getActiveWindow()
+    if (seq !== this.selectionSeq) {
+      return null
+    }
     if (!activeWin && this.excludedApps.length > 0) {
       this.logger?.warn('selection', {
         message: '已配置隐私排除列表但无法识别当前前台窗口，保守跳过快捷键模拟复制',
@@ -261,6 +271,9 @@ export class ElectronSelectionAdapter implements SelectionPort {
 
     if (!text.trim()) {
       const copied = await this.readSelectionViaClipboardFallback()
+      if (seq !== this.selectionSeq) {
+        return null
+      }
       if (copied) {
         text = copied
       }
@@ -310,66 +323,73 @@ export class ElectronSelectionAdapter implements SelectionPort {
       return null
     }
     this.clipboardFallbackInFlight = true
-    return withClipboardLock(async () => {
-      const previousItems = await clipboard.read().catch(() => [])
-      const previousText = await clipboard.readText().catch(() => '')
-      const sentinel = `__glossae_clip_sentinel_${randomUUID()}__`
+    try {
+      return await withClipboardLock(async () => {
+        const snapshot = await captureClipboardSnapshot()
+        const sentinel = `__glossae_clip_sentinel_${randomUUID()}__`
+        let capturedAfterText: string | null = null
+        let execTimedOut = false
 
-      try {
-        await clipboard.writeText(sentinel)
-
-        if (process.platform === 'darwin') {
-          await execFileAsync(
-            OSASCRIPT_BIN,
-            ['-e', 'tell application "System Events" to keystroke "c" using command down'],
-            { timeout: 1500 },
-          )
-        } else if (process.platform === 'win32') {
-          await execFileAsync(
-            POWERSHELL_BIN,
-            [
-              '-NoProfile',
-              '-NonInteractive',
-              '-WindowStyle',
-              'Hidden',
-              '-Command',
-              'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait("^c")',
-            ],
-            { timeout: 2500, windowsHide: true },
-          )
-        } else {
-          return null
-        }
-
-        await new Promise((resolve) => setTimeout(resolve, 140))
-        const afterText = await clipboard.readText()
-        if (afterText && afterText !== sentinel) {
-          return afterText
-        }
-        return null
-      } catch {
-        return null
-      } finally {
         try {
-          if (previousItems.length > 0) {
-            await clipboard.write(previousItems)
+          await clipboard.writeText(sentinel)
+
+          if (process.platform === 'darwin') {
+            await execFileAsync(
+              OSASCRIPT_BIN,
+              ['-e', 'tell application "System Events" to keystroke "c" using command down'],
+              { timeout: 1500 },
+            )
+          } else if (process.platform === 'win32') {
+            await execFileAsync(
+              POWERSHELL_BIN,
+              [
+                '-NoProfile',
+                '-NonInteractive',
+                '-WindowStyle',
+                'Hidden',
+                '-Command',
+                'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait("^c")',
+              ],
+              { timeout: 2500, windowsHide: true },
+            )
           } else {
-            await clipboard.writeText(previousText)
+            return null
           }
-        } catch {
-          try {
-            await clipboard.writeText(previousText)
-          } catch {
-            this.logger?.warn('selection', {
-              code: 'E_CLIPBOARD_RESTORE',
-              message: '剪贴板兜底后恢复原内容失败',
-            })
+
+          await new Promise((resolve) => setTimeout(resolve, 140))
+          const afterText = await clipboard.readText()
+          if (afterText && afterText !== sentinel) {
+            capturedAfterText = afterText
+            return afterText
           }
+          return null
+        } catch (err) {
+          const e = err as { killed?: boolean; signal?: string | null; code?: string | number }
+          if (e?.killed || e?.signal || e?.code === 'ETIMEDOUT') {
+            execTimedOut = true
+          }
+          return null
         } finally {
-          this.clipboardFallbackInFlight = false
+          // 仅当剪贴板内容仍为哨兵、本次模拟复制结果或模拟按键超时后的瞬时写入时执行还原，防止覆写用户主动复制的新内容
+          const currentClipText = await clipboard.readText().catch(() => null)
+          const shouldRestore =
+            currentClipText === sentinel ||
+            (capturedAfterText !== null && currentClipText === capturedAfterText) ||
+            (execTimedOut && currentClipText !== null)
+          if (shouldRestore) {
+            const restored = await restoreClipboardSnapshot(snapshot)
+            if (!restored) {
+              this.logger?.warn('selection', {
+                code: 'E_CLIPBOARD_RESTORE',
+                message: '剪贴板兜底后恢复原内容失败',
+              })
+            }
+          }
         }
-      }
-    })
+      })
+    } finally {
+      this.clipboardFallbackInFlight = false
+    }
   }
 
   private async handleNativeSelection(

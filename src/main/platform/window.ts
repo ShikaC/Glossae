@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { app, clipboard } from 'electron'
+import { app, clipboard, ClipboardItem, type ClipboardBookmark } from 'electron'
 import type { WindowInfo, WindowPort } from '@core/ports/index'
 
 const execFileAsync = promisify(execFile)
@@ -36,6 +36,97 @@ export async function withClipboardLock<T>(task: () => Promise<T>): Promise<T> {
     return await task()
   } finally {
     release()
+  }
+}
+
+export interface ClipboardPortLike {
+  read(): Promise<ReadonlyArray<Pick<ClipboardItem, 'types' | 'getType'>>>
+  readText(): Promise<string>
+  write(items: ClipboardItem[]): Promise<void>
+  writeText(text: string): Promise<void>
+}
+
+export type ClipboardEntryValue = Blob | ClipboardBookmark
+
+export interface ClipboardSnapshot {
+  items: Array<Record<string, ClipboardEntryValue>>
+  text: string
+}
+
+const MAX_CLIPBOARD_SNAPSHOT_BYTES = 32 * 1024 * 1024
+
+/**
+ * 在写入临时剪贴板内容前物化原剪贴板快照：
+ * Electron 45 禁止将 clipboard.read() 返回的只读 ClipboardItem 直接传回 clipboard.write()，
+ * 因此提前读取各 MIME 载荷并拷贝为独立 Blob / Bookmark，还原时再构造全新 ClipboardItem 实例。
+ */
+export async function captureClipboardSnapshot(
+  clip: ClipboardPortLike = clipboard,
+  maxTotalBytes = MAX_CLIPBOARD_SNAPSHOT_BYTES,
+): Promise<ClipboardSnapshot> {
+  const text = await clip.readText().catch(() => '')
+  const rawItems = await clip.read().catch(() => [])
+  const items: Array<Record<string, ClipboardEntryValue>> = []
+  let totalBytes = 0
+  let exceededBudget = false
+
+  for (const item of rawItems) {
+    const entries: Record<string, ClipboardEntryValue> = {}
+    for (const type of item.types) {
+      try {
+        const value = await item.getType(type)
+        if (value instanceof Blob) {
+          if (totalBytes + value.size > maxTotalBytes) {
+            exceededBudget = true
+            break
+          }
+          const buffer = await value.arrayBuffer()
+          totalBytes += buffer.byteLength
+          entries[type] = new Blob([buffer], { type: value.type || type })
+        } else {
+          const bookmarkBytes = Buffer.byteLength(value.title) + Buffer.byteLength(value.url)
+          if (totalBytes + bookmarkBytes > maxTotalBytes) {
+            exceededBudget = true
+            break
+          }
+          totalBytes += bookmarkBytes
+          entries[type] = { title: value.title, url: value.url }
+        }
+      } catch {
+        // 单个不可读 MIME 格式跳过，保留其余可读格式
+      }
+    }
+    if (exceededBudget) break
+    if (Object.keys(entries).length > 0) {
+      items.push(entries)
+    }
+  }
+
+  return {
+    items: exceededBudget ? [] : items,
+    text,
+  }
+}
+
+export async function restoreClipboardSnapshot(
+  snapshot: ClipboardSnapshot,
+  clip: ClipboardPortLike = clipboard,
+  ItemCtor: new (items: Record<string, ClipboardEntryValue>) => ClipboardItem = ClipboardItem,
+): Promise<boolean> {
+  if (snapshot.items.length > 0) {
+    try {
+      const freshItems = snapshot.items.map((entries) => new ItemCtor(entries))
+      await clip.write(freshItems)
+      return true
+    } catch {
+      // 平台拒写富格式时回退纯文本
+    }
+  }
+  try {
+    await clip.writeText(snapshot.text)
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -114,7 +205,7 @@ export class ElectronWindowAdapter implements WindowPort {
    */
   getOwnAppToken(): Promise<string | null> {
     if (this.ownAppTokenPromise) return this.ownAppTokenPromise
-    this.ownAppTokenPromise = (async () => {
+    const pending = (async () => {
       if (process.platform === 'darwin') {
         try {
           const { stdout } = await execFileAsync(LSAPPINFO_BIN, ['find', `pid=${process.pid}`], {
@@ -130,8 +221,15 @@ export class ElectronWindowAdapter implements WindowPort {
         return `pid:${process.pid}`
       }
       return null
-    })()
-    return this.ownAppTokenPromise
+    })().then((token) => {
+      // 瞬态超时或空串结果不永久缓存，允许后续按需重试直至获取有效自身进程标识
+      if (!token && this.ownAppTokenPromise === pending) {
+        this.ownAppTokenPromise = null
+      }
+      return token
+    })
+    this.ownAppTokenPromise = pending
+    return pending
   }
 
   /**
@@ -183,10 +281,9 @@ export class ElectronWindowAdapter implements WindowPort {
       ?.slice(0, 160)
     if (!query) return false
 
-    // 通过共享剪贴板锁保护临时查找词写入与延时恢复，确保目标应用完成粘贴消费后再还原原剪贴板
+    // 通过共享剪贴板锁保护临时查找词写入与延时恢复，确保目标应用完成粘贴消费后再按变更守卫还原原剪贴板
     return withClipboardLock(async () => {
-      const previousItems = await clipboard.read().catch(() => [])
-      const previousText = await clipboard.readText().catch(() => '')
+      const snapshot = await captureClipboardSnapshot()
       await clipboard.writeText(query)
 
       let pasted = false
@@ -232,18 +329,10 @@ export class ElectronWindowAdapter implements WindowPort {
         if (pasted) {
           await new Promise((resolve) => setTimeout(resolve, 180))
         }
-        try {
-          if (previousItems.length > 0) {
-            await clipboard.write(previousItems)
-          } else {
-            await clipboard.writeText(previousText)
-          }
-        } catch {
-          try {
-            await clipboard.writeText(previousText)
-          } catch {
-            // ignore restore error
-          }
+        // 仅当剪贴板仍保持本次临时查找词时执行还原，避免覆写用户在等待期间新复制的内容
+        const currentClipText = await clipboard.readText().catch(() => null)
+        if (currentClipText === query) {
+          await restoreClipboardSnapshot(snapshot)
         }
       }
     })

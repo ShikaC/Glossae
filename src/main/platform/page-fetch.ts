@@ -5,8 +5,13 @@ import net from 'node:net'
 import { Readable } from 'node:stream'
 import { Readability } from '@mozilla/readability'
 import { parseHTML } from 'linkedom'
-import { GlossaeError } from '@contracts/errors'
+import { getErrorMessage, GlossaeError } from '@contracts/errors'
 import type { PageFetchPort, WebPageExtractResult } from '@core/ports/index'
+import {
+  createAbortError,
+  createTimeoutAbortController,
+  readBoundedResponseText,
+} from '../providers/http'
 import type { StructuredLogger } from '../services/logger'
 
 /**
@@ -81,16 +86,50 @@ function expandIpv6ToHextets(rawIpv6: string): number[] | null {
   return nums
 }
 
-function hextetsToIpv4(hi: number, lo: number): string {
-  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+export function normalizeHostname(rawHostname: string): string {
+  return rawHostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '')
 }
 
-export function isBlockedIpAddress(rawIp: string): boolean {
-  const ip = rawIp
+function normalizeIpLiteral(rawIp: string): string {
+  return rawIp
     .trim()
     .toLowerCase()
     .replace(/^\[|\]$/g, '')
     .split('%')[0]!
+}
+
+function hextetsToIpv4(hi: number, lo: number): string {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+}
+
+/**
+ * 提取 IPv6 中常见内嵌 IPv4 形式（IPv4-compatible / IPv4-mapped / RFC 2765 / NAT64 well-known / 6to4）。
+ */
+function extractEmbeddedIpv4FromIpv6(h: readonly number[]): string | null {
+  const zero4 = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0
+  if (
+    zero4 &&
+    ((h[4] === 0 && h[5] === 0) ||
+      (h[4] === 0 && h[5] === 0xffff) ||
+      (h[4] === 0xffff && h[5] === 0))
+  ) {
+    return hextetsToIpv4(h[6]!, h[7]!)
+  }
+  if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+    return hextetsToIpv4(h[6]!, h[7]!)
+  }
+  if (h[0] === 0x2002) {
+    return hextetsToIpv4(h[1]!, h[2]!)
+  }
+  return null
+}
+
+export function isBlockedIpAddress(rawIp: string): boolean {
+  const ip = normalizeIpLiteral(rawIp)
   const ipVersion = net.isIP(ip)
   if (ipVersion === 4) {
     return isBlockedIpv4(ip)
@@ -102,33 +141,11 @@ export function isBlockedIpAddress(rawIp: string): boolean {
       h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0
     // :: 与 ::1（含 0:0:0:0:0:0:0:1 未压缩形式）
     if (allZeroPrefix6 && h[6] === 0 && (h[7] === 0 || h[7] === 1)) return true
-    // IPv4-compatible ::0.0.0.0/96（例如 ::127.0.0.1）
-    if (allZeroPrefix6) {
-      return isBlockedIpv4(hextetsToIpv4(h[6]!, h[7]!))
-    }
-    // IPv4-mapped ::ffff:0:0/96
-    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
-      return isBlockedIpv4(hextetsToIpv4(h[6]!, h[7]!))
-    }
-    // RFC 2765 IPv4-translated ::ffff:0:0:0/96（例如 ::ffff:0:127.0.0.1）
-    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) {
-      return isBlockedIpv4(hextetsToIpv4(h[6]!, h[7]!))
-    }
-    // Teredo 2001:0000::/32（内嵌 IPv4 与隧道穿透地址）
-    if (h[0] === 0x2001 && h[1] === 0x0000) {
-      return true
-    }
-    // NAT64 well-known 64:ff9b::/96 与 local-use 64:ff9b:1::/48
-    if (h[0] === 0x0064 && h[1] === 0xff9b) {
-      if (h[2] === 1) return true
-      if (h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
-        return isBlockedIpv4(hextetsToIpv4(h[6]!, h[7]!))
-      }
-    }
-    // 6to4 2002::/16（内嵌 IPv4 位于 h[1], h[2]）
-    if (h[0] === 0x2002) {
-      return isBlockedIpv4(hextetsToIpv4(h[1]!, h[2]!))
-    }
+    // Teredo 2001:0000::/32 与 NAT64 local-use 64:ff9b:1::/48
+    if (h[0] === 0x2001 && h[1] === 0x0000) return true
+    if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 1) return true
+    const embeddedV4 = extractEmbeddedIpv4FromIpv6(h)
+    if (embeddedV4) return isBlockedIpv4(embeddedV4)
     // ULA fc00::/7、链路本地 fe80::/10、已废弃站点本地 fec0::/10、多播 ff00::/8
     const first = h[0]!
     if ((first & 0xfe00) === 0xfc00) return true
@@ -137,15 +154,12 @@ export function isBlockedIpAddress(rawIp: string): boolean {
     if ((first & 0xff00) === 0xff00) return true
     return false
   }
-  return false
+  // 非有效 IP 字面量按 fail-closed 拦截
+  return true
 }
 
 export function isBlockedPrivateHost(hostname: string): boolean {
-  const host = hostname
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, '')
-    .replace(/\.+$/, '')
+  const host = normalizeHostname(hostname)
   if (!host) return true
   if (
     host === 'localhost' ||
@@ -169,23 +183,19 @@ export function isBlockedPrivateHost(hostname: string): boolean {
  * 判断 IP 是否属于云元数据端点或链路本地地址（允许本地 Ollama/局域网推理服务，但严格阻断云元数据与链路本地）。
  */
 export function isCloudMetadataOrLinkLocalIp(rawIp: string): boolean {
-  const ip = rawIp
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, '')
-    .split('%')[0]!
+  const ip = normalizeIpLiteral(rawIp)
   const version = net.isIP(ip)
   if (version === 4) {
-    // 169.254.0.0/16（AWS/Azure/GCP 链路本地元数据）与 100.100.100.200（阿里云元数据）
-    if (ip.startsWith('169.254.')) return true
-    if (ip === '100.100.100.200') return true
-    return false
+    // 169.254.0.0/16（AWS/Azure/GCP 链路本地元数据）、100.100.100.200（阿里云元数据）与 192.0.0.192（Oracle Cloud 元数据）
+    return ip.startsWith('169.254.') || ip === '100.100.100.200' || ip === '192.0.0.192'
   }
   if (version === 6) {
     const h = expandIpv6ToHextets(ip)
     if (!h) return true
-    // 链路本地 fe80::/10
+    // 链路本地 fe80::/10、Teredo 2001:0000::/32、NAT64 local-use 64:ff9b:1::/48
     if ((h[0]! & 0xffc0) === 0xfe80) return true
+    if (h[0] === 0x2001 && h[1] === 0x0000) return true
+    if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 1) return true
     // AWS IPv6 IMDS fd00:ec2::254
     if (
       h[0] === 0xfd00 &&
@@ -199,30 +209,12 @@ export function isCloudMetadataOrLinkLocalIp(rawIp: string): boolean {
     ) {
       return true
     }
-    // 展开所有内嵌 IPv4 形式并递归检查
-    if (
-      (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) ||
-      (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) ||
-      (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0)
-    ) {
-      return isCloudMetadataOrLinkLocalIp(hextetsToIpv4(h[6]!, h[7]!))
-    }
-    if (
-      h[0] === 0x0064 &&
-      h[1] === 0xff9b &&
-      h[2] === 0 &&
-      h[3] === 0 &&
-      h[4] === 0 &&
-      h[5] === 0
-    ) {
-      return isCloudMetadataOrLinkLocalIp(hextetsToIpv4(h[6]!, h[7]!))
-    }
-    if (h[0] === 0x2002) {
-      return isCloudMetadataOrLinkLocalIp(hextetsToIpv4(h[1]!, h[2]!))
-    }
+    const embeddedV4 = extractEmbeddedIpv4FromIpv6(h)
+    if (embeddedV4) return isCloudMetadataOrLinkLocalIp(embeddedV4)
     return false
   }
-  return false
+  // 非有效 IP 字面量按 fail-closed 拦截
+  return true
 }
 
 /**
@@ -265,7 +257,8 @@ export function assertSafeServiceBaseUrl(
     hostNormalized.endsWith('.metadata.google.internal') ||
     hostNormalized === 'metadata.goog' ||
     hostNormalized === 'instance-data' ||
-    isCloudMetadataOrLinkLocalIp(hostNormalized)
+    /^(?:0x[0-9a-f]+|\d+)$/i.test(hostNormalized) ||
+    (net.isIP(hostNormalized.split('%')[0]!) !== 0 && isCloudMetadataOrLinkLocalIp(hostNormalized))
   ) {
     throw new GlossaeError(errorCode, '禁止指向云元数据或链路本地地址')
   }
@@ -388,13 +381,7 @@ export class SafePageFetchAdapter implements PageFetchPort {
     let safeTarget = await this.assertSafeUrl(rawUrl)
     let currentUrl = safeTarget.url
 
-    const controller = new AbortController()
-    const onExternalAbort = () => controller.abort()
-    if (externalSignal) {
-      if (externalSignal.aborted) controller.abort()
-      else externalSignal.addEventListener('abort', onExternalAbort, { once: true })
-    }
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+    const { controller, cleanup } = createTimeoutAbortController(this.timeoutMs, externalSignal)
 
     try {
       let response: Response | null = null
@@ -457,7 +444,7 @@ export class SafePageFetchAdapter implements PageFetchPort {
         finalUrl === currentUrl.toString() ? currentUrl : (await this.assertSafeUrl(finalUrl)).url
 
       const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
-      const rawText = await readLimitedText(response, MAX_HTML_BYTES, controller.signal)
+      const rawText = await readBoundedResponseText(response, MAX_HTML_BYTES, controller.signal)
 
       if (contentType.includes('text/plain') || contentType.includes('text/markdown')) {
         const cleanPlain = rawText.replace(/\r\n/g, '\n').trim()
@@ -477,14 +464,13 @@ export class SafePageFetchAdapter implements PageFetchPort {
       if (err instanceof GlossaeError) throw err
       this.logger?.warn('pageFetch', {
         code: 'E_SEARCH_EXTRACT_FAILED',
-        message: err instanceof Error ? err.message : '网页抓取异常',
+        message: getErrorMessage(err, '网页抓取异常'),
       })
       throw new GlossaeError('E_SEARCH_EXTRACT_FAILED', '网页抓取失败或超时，可复制全文后总结', {
         retryable: true,
       })
     } finally {
-      clearTimeout(timer)
-      externalSignal?.removeEventListener('abort', onExternalAbort)
+      cleanup()
     }
   }
 
@@ -497,13 +483,60 @@ export class SafePageFetchAdapter implements PageFetchPort {
       // 保留 fallbackTitle
     }
 
-    const rawTitle = extractHtmlTitle(html) || fallbackTitle || safeUrl
-    const rawSiteName = extractMetaContent(html, 'og:site_name') || hostname || undefined
-    const metaDesc =
-      extractMetaContent(html, 'description') || extractMetaContent(html, 'og:description') || ''
+    // 单次 parseHTML 复用同一 DOM 提取标题、meta、结构节点与 Readability，彻底消除重复全量解析与二次方正则回溯（ReDoS）
+    let parsedDoc: ReturnType<typeof parseHTML>['document'] | null = null
+    try {
+      const wrappedHtml = /<html\b/i.test(html)
+        ? html
+        : `<!doctype html><html><head><meta charset="utf-8"></head><body>${html}</body></html>`
+      parsedDoc = parseHTML(wrappedHtml).document
+    } catch {
+      // 解析失败保持 null 回退纯文本清洗
+    }
 
-    // 1. 优先使用 linkedom + @mozilla/readability 按文本密度提纯正文，过滤推荐卡片/订阅框/侧栏噪点
-    const readabilityResult = extractWithReadability(html, safeUrl)
+    const rawTitle =
+      (parsedDoc ? extractHtmlTitleFromDoc(parsedDoc) : '') || fallbackTitle || safeUrl
+    const rawSiteName =
+      (parsedDoc ? extractMetaFromDoc(parsedDoc, 'og:site_name') : '') || hostname || undefined
+    const metaDesc = parsedDoc
+      ? extractMetaFromDoc(parsedDoc, 'description') ||
+        extractMetaFromDoc(parsedDoc, 'og:description') ||
+        ''
+      : ''
+
+    // 单遍轻量复杂度探测：同时限制最大深度（>64）、元素总数（>15,000）与深度×元素乘积（>200,000），
+    // 阻断深树与宽深混合树绕过深度阈值触发 pruneBoilerplateDom 与 Readability 的 O(D*N) 同步冻结
+    const domTooComplex = parsedDoc
+      ? exceedsReadabilityComplexityBudget(
+          (parsedDoc.documentElement ?? parsedDoc) as unknown as DomWalkNodeLike,
+        )
+      : false
+
+    // 在 Readability 变更 DOM 前直接通过迭代 DFS 提取结构容器回退文本，零二次解析与零正则回溯
+    let fallbackCandidateText = ''
+    let fallbackBodyText = ''
+    if (parsedDoc) {
+      if (!domTooComplex) {
+        pruneBoilerplateDom(parsedDoc as unknown as DomDocumentLike)
+      }
+      const articleEl = parsedDoc.querySelector('article')
+      const mainEl = parsedDoc.querySelector('main')
+      const candidateNode = articleEl ?? mainEl ?? parsedDoc.body
+      if (candidateNode) {
+        fallbackCandidateText = domNodeToCleanMarkdownText(
+          candidateNode as unknown as DomWalkNodeLike,
+        )
+      }
+      if (fallbackCandidateText.length < 60 && candidateNode !== parsedDoc.body && parsedDoc.body) {
+        fallbackBodyText = domNodeToCleanMarkdownText(parsedDoc.body as unknown as DomWalkNodeLike)
+      } else {
+        fallbackBodyText = fallbackCandidateText
+      }
+    }
+
+    // 1. 优先使用 linkedom + @mozilla/readability 按文本密度提纯正文；当整棵 HTML 树超出复杂度预算时直接跳过 Readability，回退线性迭代 DFS 提取
+    const readabilityResult =
+      parsedDoc && !domTooComplex ? extractWithReadabilityFromDoc(parsedDoc, safeUrl) : null
     if (readabilityResult && readabilityResult.text.length >= 60) {
       const resolvedTitle =
         (readabilityResult.title || rawTitle).replace(/\s+/g, ' ').trim() || safeUrl
@@ -516,16 +549,12 @@ export class SafePageFetchAdapter implements PageFetchPort {
       }
     }
 
-    // 2. 非文章页（如极简官网首页、搜索结果页）平滑回退至结构标签提取与 meta description
-    const articleMatch = /<article\b[^>]*>([\s\S]*?)<\/article>/i.exec(html)
-    const mainMatch = /<main\b[^>]*>([\s\S]*?)<\/main>/i.exec(html)
-    const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(html)
-    const candidateHtml = articleMatch?.[1] ?? mainMatch?.[1] ?? bodyMatch?.[1] ?? html
-
-    let text = htmlToCleanMarkdownText(candidateHtml)
-    if (text.length < 60 && candidateHtml !== (bodyMatch?.[1] ?? html)) {
-      text = htmlToCleanMarkdownText(bodyMatch?.[1] ?? html)
-    }
+    // 2. 非文章页（如极简官网首页、搜索结果页）平滑回退至 DOM 结构节点与 meta description
+    let text = parsedDoc
+      ? fallbackCandidateText.length >= 60
+        ? fallbackCandidateText
+        : fallbackBodyText || fallbackCandidateText
+      : htmlToCleanMarkdownText(html)
     if (readabilityResult && readabilityResult.text.length > text.length) {
       text = readabilityResult.text
     }
@@ -554,7 +583,7 @@ const NOISE_SECTION_HEADING_RE =
   /^(?:you\s+might\s+also\s+like|related\s+(?:posts?|articles?|reading|stories|content)|recommended\s+(?:for\s+you|reading|posts?)|more\s+from|read\s+next|popular\s+posts?|相关推荐|相关阅读|延伸阅读|猜你喜欢|热门推荐|订阅我们|加入社区)[：:!\s]*$/i
 
 interface DomElementLike {
-  parentNode: unknown
+  parentNode: DomElementLike | null
   tagName?: string
   textContent: string | null
   remove(): void
@@ -567,6 +596,8 @@ interface DomDocumentLike {
   querySelectorAll(selector: string): Iterable<DomElementLike>
 }
 
+const MAX_NOISE_HEADING_SCANS = 32
+
 function pruneBoilerplateDom(doc: DomDocumentLike): void {
   const staticNoise = doc.querySelectorAll(
     'script, style, noscript, template, svg, iframe, canvas, nav, footer, aside, form, [hidden], [aria-hidden="true"], [role="navigation"], [role="banner"], [role="contentinfo"], [role="complementary"]',
@@ -575,52 +606,89 @@ function pruneBoilerplateDom(doc: DomDocumentLike): void {
     el.remove()
   }
 
-  // 清除常见的订阅框、相关推荐卡片、分享栏、评论区容器（绝不误删包含 <article>/<main> 的祖先或大段正文容器）
+  // 自底向上预标记包含 <article>/<main> 的全部祖先节点，避免对每个外层容器重复整树 querySelector('article, main')
+  const protectedAncestors = new Set<DomElementLike>()
+  for (const landmark of Array.from(doc.querySelectorAll('article, main'))) {
+    let cur: DomElementLike | null = landmark
+    while (cur && !protectedAncestors.has(cur)) {
+      protectedAncestors.add(cur)
+      cur = cur.parentNode ?? null
+    }
+  }
+
+  const removedNodes = new Set<DomElementLike>()
+  const isDetached = (el: DomElementLike): boolean => {
+    if (!el.parentNode) return true
+    let cur: DomElementLike | null = el
+    while (cur) {
+      if (removedNodes.has(cur)) return true
+      cur = cur.parentNode ?? null
+    }
+    return false
+  }
+
+  // 清除常见的订阅框、相关推荐卡片、分享栏、评论区容器（保护包含 <article>/<main> 的祖先与大段正文容器）
   const candidates = doc.querySelectorAll('div, section, ul')
   for (const el of Array.from(candidates)) {
-    if (!el.parentNode) continue
+    if (isDetached(el) || protectedAncestors.has(el)) continue
     const tag = el.tagName?.toUpperCase()
     if (tag === 'HTML' || tag === 'BODY' || tag === 'MAIN' || tag === 'ARTICLE') continue
-    if (el.querySelector('article, main')) continue
 
     const attrSignal = `${el.getAttribute('class') ?? ''} ${el.getAttribute('id') ?? ''}`
     if (attrSignal.trim() && BOILERPLATE_ATTR_RE.test(attrSignal)) {
       const textLen = (el.textContent ?? '').replace(/\s+/g, ' ').trim().length
       if (textLen < 1800) {
         el.remove()
-        continue
+        removedNodes.add(el)
       }
     }
+  }
 
-    // 识别“You might also like / 相关推荐”标题包裹的推荐卡片区块
-    const firstHeading = el.querySelector('h2, h3, h4')
-    if (firstHeading) {
-      const headingText = (firstHeading.textContent ?? '').replace(/\s+/g, ' ').trim()
-      if (NOISE_SECTION_HEADING_RE.test(headingText)) {
-        const totalText = (el.textContent ?? '').replace(/\s+/g, ' ').trim().length
-        const linkText = Array.from(el.querySelectorAll('a')).reduce<number>(
-          (sum, a) => sum + (a.textContent ?? '').trim().length,
-          0,
-        )
-        // 仅当该区块位于非正文大容器且链接密度较高或体积较小时移除
-        if (totalText < 1500 || (totalText > 0 && linkText / totalText > 0.35)) {
-          el.remove()
-        }
+  // 仅从命中“You might also like / 相关推荐”的标题节点向上追溯候选容器，消除无噪声标题页面在每个 div 上的重复子树扫描
+  let scannedNoiseHeadings = 0
+  for (const heading of Array.from(doc.querySelectorAll('h2, h3, h4'))) {
+    if (scannedNoiseHeadings >= MAX_NOISE_HEADING_SCANS) break
+    if (isDetached(heading)) continue
+    const headingText = (heading.textContent ?? '').replace(/\s+/g, ' ').trim()
+    if (!NOISE_SECTION_HEADING_RE.test(headingText)) continue
+    scannedNoiseHeadings += 1
+
+    const ancestorContainers: DomElementLike[] = []
+    let cur = heading.parentNode ?? null
+    while (cur) {
+      const tag = cur.tagName?.toUpperCase()
+      if (!tag || tag === 'HTML' || tag === 'BODY' || tag === 'MAIN' || tag === 'ARTICLE') break
+      if (protectedAncestors.has(cur) || removedNodes.has(cur)) break
+      if (tag === 'DIV' || tag === 'SECTION' || tag === 'UL') {
+        ancestorContainers.push(cur)
+      }
+      cur = cur.parentNode ?? null
+    }
+
+    // 自外向内按文档顺序评估，仅当该标题为容器首个 h2/h3/h4 且体积受控或链接密度高时移除
+    for (let i = ancestorContainers.length - 1; i >= 0; i -= 1) {
+      const container = ancestorContainers[i]!
+      if (isDetached(container)) break
+      if (container.querySelector('h2, h3, h4') !== heading) continue
+      const totalText = (container.textContent ?? '').replace(/\s+/g, ' ').trim().length
+      const linkText = Array.from(container.querySelectorAll('a')).reduce<number>(
+        (sum, a) => sum + (a.textContent ?? '').trim().length,
+        0,
+      )
+      if (totalText < 1500 || (totalText > 0 && linkText / totalText > 0.35)) {
+        container.remove()
+        removedNodes.add(container)
+        break
       }
     }
   }
 }
 
-function extractWithReadability(
-  html: string,
+function extractWithReadabilityFromDoc(
+  doc: ReturnType<typeof parseHTML>['document'],
   url: string,
 ): { title?: string; siteName?: string; text: string } | null {
   try {
-    const wrappedHtml = /<html\b/i.test(html)
-      ? html
-      : `<!doctype html><html><head><meta charset="utf-8"></head><body>${html}</body></html>`
-    const { document: doc } = parseHTML(wrappedHtml)
-
     // 注入 <base href> 供 Readability 补全相对链接
     if (url && /^https?:\/\//i.test(url) && doc.head && !doc.head.querySelector('base')) {
       const base = doc.createElement('base')
@@ -628,11 +696,10 @@ function extractWithReadability(
       doc.head.appendChild(base)
     }
 
-    pruneBoilerplateDom(doc as unknown as DomDocumentLike)
-
     const reader = new Readability(doc as unknown as ConstructorParameters<typeof Readability>[0], {
       charThreshold: 120,
       keepClasses: false,
+      maxElemsToParse: MAX_READABILITY_ELEMENTS,
     })
     const article = reader.parse()
     if (!article) return null
@@ -667,81 +734,27 @@ function extractWithReadability(
   }
 }
 
-async function readLimitedText(
-  response: Response,
-  maxBytes: number,
-  signal?: AbortSignal,
-): Promise<string> {
-  if (signal?.aborted) {
-    await response.body?.cancel().catch(() => undefined)
-    const abortErr = new Error('Aborted')
-    abortErr.name = 'AbortError'
-    throw abortErr
-  }
-  if (!response.body) {
-    return (await response.text()).slice(0, maxBytes)
-  }
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let received = 0
-  const onAbort = () => {
-    void reader.cancel().catch(() => undefined)
-  }
-  signal?.addEventListener('abort', onAbort, { once: true })
+function extractHtmlTitleFromDoc(doc: ReturnType<typeof parseHTML>['document']): string {
   try {
-    while (true) {
-      if (signal?.aborted) {
-        const abortErr = new Error('Aborted')
-        abortErr.name = 'AbortError'
-        throw abortErr
-      }
-      const { done, value } = await reader.read()
-      if (signal?.aborted) {
-        const abortErr = new Error('Aborted')
-        abortErr.name = 'AbortError'
-        throw abortErr
-      }
-      if (done) break
-      if (value) {
-        const remaining = maxBytes - received
-        if (remaining <= 0) break
-        if (value.byteLength > remaining) {
-          chunks.push(value.subarray(0, remaining))
-          received += remaining
-          break
-        }
-        chunks.push(value)
-        received += value.byteLength
-      }
-    }
-  } finally {
-    signal?.removeEventListener('abort', onAbort)
-    await reader.cancel().catch(() => undefined)
-  }
-  const merged = Buffer.concat(chunks)
-  return merged.toString('utf8')
-}
-
-function extractHtmlTitle(html: string): string {
-  try {
-    const { document } = parseHTML(html)
-    const titleEl = document.querySelector('title')
+    const titleEl = doc.querySelector('title')
     const titleText = (titleEl?.textContent ?? '').trim()
     if (titleText) return titleText
   } catch {
-    // 解析失败时回退 og:title
+    // 回退 og:title
   }
-  return extractMetaContent(html, 'og:title')
+  return extractMetaFromDoc(doc, 'og:title')
 }
 
 /**
- * 使用 linkedom DOM 查询提取 meta 内容，消除大体积外部 HTML 下的二次方正则回溯（ReDoS）。
+ * 复用已解析的 linkedom DOM 提取 meta 内容，消除重复解析与二次方正则回溯（ReDoS）。
  */
-function extractMetaContent(html: string, nameOrProp: string): string {
+function extractMetaFromDoc(
+  doc: ReturnType<typeof parseHTML>['document'],
+  nameOrProp: string,
+): string {
   const target = nameOrProp.toLowerCase()
   try {
-    const { document } = parseHTML(html)
-    const metas = Array.from(document.querySelectorAll('meta')) as Array<{
+    const metas = Array.from(doc.querySelectorAll('meta')) as Array<{
       getAttribute(name: string): string | null
     }>
     for (const meta of metas) {
@@ -758,43 +771,192 @@ function extractMetaContent(html: string, nameOrProp: string): string {
   return ''
 }
 
-export function htmlToCleanMarkdownText(fragment: string): string {
-  // 优先使用 linkedom DOM 剔除噪音标签与注释，避免大文本下回溯正则冻结主进程事件循环
-  let s: string
-  try {
-    const wrapped = /<html\b/i.test(fragment)
-      ? fragment
-      : `<!doctype html><html><body>${fragment}</body></html>`
-    const { document } = parseHTML(wrapped)
-    const noiseEls = Array.from(
-      document.querySelectorAll(
-        'script, style, noscript, svg, template, iframe, canvas, nav, footer, aside, form, button',
-      ),
-    ) as Array<{ remove(): void }>
-    for (const el of noiseEls) {
-      el.remove()
-    }
-    s = document.body?.innerHTML ?? fragment
-  } catch {
-    s = fragment
-  }
-  // 将 h1–h6 转换为 Markdown 标题行，便于长文分片按章节切块
-  s = s.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, level: string, inner: string) => {
-    const headingText = stripTags(inner).replace(/\s+/g, ' ').trim()
-    if (!headingText) return '\n'
-    return `\n\n${'#'.repeat(Number(level))} ${headingText}\n\n`
-  })
-  // 块级标签转为换行
-  s = s.replace(/<(?:br|hr)\s*\/?>/gi, '\n')
-  s = s.replace(/<li\b[^>]*>/gi, '\n- ')
-  s = s.replace(/<\/(?:p|div|section|li|tr|blockquote|pre|dt|dd|header|article|main)>/gi, '\n\n')
-  s = stripTags(s)
-  s = decodeHtmlEntities(s)
+interface DomWalkNodeLike {
+  nodeType: number
+  nodeValue?: string | null
+  tagName?: string
+  lastChild?: DomWalkNodeLike | null
+  previousSibling?: DomWalkNodeLike | null
+}
 
-  const lines = s
+const MARKDOWN_NOISE_TAGS = new Set([
+  'SCRIPT',
+  'STYLE',
+  'NOSCRIPT',
+  'SVG',
+  'TEMPLATE',
+  'IFRAME',
+  'CANVAS',
+  'NAV',
+  'FOOTER',
+  'ASIDE',
+  'FORM',
+  'BUTTON',
+])
+
+const MARKDOWN_BLOCK_EXIT_TAGS = new Set([
+  'P',
+  'DIV',
+  'SECTION',
+  'LI',
+  'TR',
+  'BLOCKQUOTE',
+  'PRE',
+  'DT',
+  'DD',
+  'HEADER',
+  'ARTICLE',
+  'MAIN',
+])
+
+const MARKDOWN_HEADING_LEVELS: Readonly<Record<string, number>> = {
+  H1: 1,
+  H2: 2,
+  H3: 3,
+  H4: 4,
+  H5: 5,
+  H6: 6,
+}
+
+const MARKDOWN_BLOCK_ENTER_TAGS = new Set([...MARKDOWN_BLOCK_EXIT_TAGS, 'UL', 'OL', 'TABLE'])
+
+const MAX_READABILITY_DOM_DEPTH = 64
+const MAX_READABILITY_ELEMENTS = 15_000
+const MAX_READABILITY_DEPTH_ELEMENT_PRODUCT = 200_000
+
+/**
+ * 全树单遍迭代复杂度探测：同时监控最大深度、总元素数与深度×元素乘积；
+ * 任一指标越界立即短路返回 true，保护 pruneBoilerplateDom 与 Readability 免受深树或宽深混合树同步冻结。
+ */
+function exceedsReadabilityComplexityBudget(
+  root: DomWalkNodeLike,
+  limits: {
+    maxDepth?: number
+    maxElements?: number
+    maxDepthElementProduct?: number
+  } = {},
+): boolean {
+  const maxDepthLimit = limits.maxDepth ?? MAX_READABILITY_DOM_DEPTH
+  const maxElementsLimit = limits.maxElements ?? MAX_READABILITY_ELEMENTS
+  const maxProductLimit = limits.maxDepthElementProduct ?? MAX_READABILITY_DEPTH_ELEMENT_PRODUCT
+  const stack: Array<{ node: DomWalkNodeLike; depth: number }> = [{ node: root, depth: 0 }]
+  let maxDepth = 0
+  let elementCount = 0
+
+  while (stack.length > 0) {
+    const { node, depth } = stack.pop()!
+    if (depth > maxDepth) {
+      maxDepth = depth
+      if (maxDepth > maxDepthLimit) {
+        return true
+      }
+    }
+    if (node.nodeType === 1) {
+      elementCount += 1
+      if (elementCount > maxElementsLimit || maxDepth * elementCount > maxProductLimit) {
+        return true
+      }
+    }
+    const nextDepth = depth + 1
+    for (let child = node.lastChild ?? null; child; child = child.previousSibling ?? null) {
+      if (child.nodeType === 1 || child.nodeType === 9 || child.nodeType === 11) {
+        stack.push({ node: child, depth: nextDepth })
+      }
+    }
+  }
+  return false
+}
+
+type DomWalkFrame =
+  | { kind: 'node'; node: DomWalkNodeLike; depth: number }
+  | { kind: 'exitHeading'; level: number }
+  | { kind: 'exitBlock' }
+  | { kind: 'exitCell' }
+
+/**
+ * 单遍显式栈迭代 DFS 将 DOM 子树序列化为简洁 Markdown 文本：
+ * - O(N) 线性时间，无递归栈溢出，嵌套 <h1> 不产生二次方字符串放大
+ * - 直接跳过 script/style/nav/aside 等噪音子树，零 DOM 变更
+ */
+function domNodeToCleanMarkdownText(root: DomWalkNodeLike): string {
+  const out: string[] = []
+  let headingParts: string[] | null = null
+  const stack: DomWalkFrame[] = [{ kind: 'node', node: root, depth: 0 }]
+
+  while (stack.length > 0) {
+    const frame = stack.pop()!
+    if (frame.kind === 'exitHeading') {
+      const headingText = (headingParts ? headingParts.join('') : '')
+        .replace(/[\s\u00A0]+/g, ' ')
+        .trim()
+      headingParts = null
+      out.push(headingText ? `\n\n${'#'.repeat(frame.level)} ${headingText}\n\n` : '\n')
+      continue
+    }
+    if (frame.kind === 'exitBlock') {
+      if (!headingParts) out.push('\n\n')
+      continue
+    }
+    if (frame.kind === 'exitCell') {
+      if (headingParts) headingParts.push(' ')
+      else out.push(' ')
+      continue
+    }
+
+    const node = frame.node
+    if (node.nodeType === 3) {
+      const val = node.nodeValue
+      if (val) {
+        if (headingParts) headingParts.push(val)
+        else out.push(val)
+      }
+      continue
+    }
+    if (node.nodeType !== 1 && node.nodeType !== 9 && node.nodeType !== 11) {
+      continue
+    }
+
+    const tag = node.nodeType === 1 ? (node.tagName ?? '').toUpperCase() : ''
+    if (tag && MARKDOWN_NOISE_TAGS.has(tag)) {
+      continue
+    }
+    if (tag === 'BR' || tag === 'HR') {
+      if (headingParts) headingParts.push(' ')
+      else out.push('\n')
+      continue
+    }
+    if (tag === 'LI' && !headingParts) {
+      out.push('\n- ')
+    } else if (tag && MARKDOWN_BLOCK_ENTER_TAGS.has(tag)) {
+      // 进入块级元素时插入换行/空格，避免父容器内文本或内联标签与子块级元素词元粘连
+      if (headingParts) headingParts.push(' ')
+      else out.push('\n')
+    }
+
+    const headingLevel = tag ? MARKDOWN_HEADING_LEVELS[tag] : undefined
+    if (headingLevel !== undefined && !headingParts) {
+      headingParts = []
+      stack.push({ kind: 'exitHeading', level: headingLevel })
+    } else if (tag === 'TD' || tag === 'TH') {
+      stack.push({ kind: 'exitCell' })
+    } else if (tag && MARKDOWN_BLOCK_EXIT_TAGS.has(tag) && !headingParts) {
+      stack.push({ kind: 'exitBlock' })
+    }
+
+    const nextDepth = frame.depth + 1
+    for (let child = node.lastChild ?? null; child; child = child.previousSibling ?? null) {
+      stack.push({ kind: 'node', node: child, depth: nextDepth })
+    }
+  }
+
+  return normalizeMarkdownLines(out.join(''))
+}
+
+function normalizeMarkdownLines(raw: string): string {
+  const lines = raw
     .replace(/\r\n/g, '\n')
     .split('\n')
-    .map((line) => line.replace(/[ \t\f\v]+/g, ' ').trim())
+    .map((line) => line.replace(/[ \t\f\v\u00A0]+/g, ' ').trim())
 
   const compact: string[] = []
   let blankStreak = 0
@@ -810,6 +972,26 @@ export function htmlToCleanMarkdownText(fragment: string): string {
     }
   }
   return compact.join('\n').trim()
+}
+
+export function htmlToCleanMarkdownText(fragment: string): string {
+  // 通过 linkedom + 迭代 DFS 单遍完成噪音跳过与标题转换，彻底消除回溯正则与深层嵌套二次方开销
+  try {
+    const wrapped = /<html\b/i.test(fragment)
+      ? fragment
+      : `<!doctype html><html><body>${fragment}</body></html>`
+    const { document } = parseHTML(wrapped)
+    const root = (document.body ?? document) as unknown as DomWalkNodeLike
+    return domNodeToCleanMarkdownText(root)
+  } catch {
+    let s = fragment
+    s = s.replace(/<(?:br|hr)\s*\/?>/gi, '\n')
+    s = s.replace(/<li\b[^>]*>/gi, '\n- ')
+    s = s.replace(/<\/(?:p|div|section|li|tr|blockquote|pre|dt|dd|header|article|main)>/gi, '\n\n')
+    s = stripTags(s)
+    s = decodeHtmlEntities(s)
+    return normalizeMarkdownLines(s)
+  }
 }
 
 function stripTags(html: string): string {
@@ -829,9 +1011,7 @@ async function fetchWithPinnedIps(
   let lastErr: unknown
   for (let i = 0; i < pinnedIps.length; i += 1) {
     if (signal.aborted) {
-      const abortErr = new Error('Aborted')
-      abortErr.name = 'AbortError'
-      throw abortErr
+      throw createAbortError()
     }
     try {
       return await fetchWithPinnedIp(url, pinnedIps[i]!, headers, signal)
@@ -857,15 +1037,13 @@ export function fetchWithPinnedIp(
 ): Promise<Response> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
-      const abortErr = new Error('Aborted')
-      abortErr.name = 'AbortError'
-      reject(abortErr)
+      reject(createAbortError())
       return
     }
     const isHttps = url.protocol === 'https:'
     const transport = isHttps ? https : http
     // 剥离方括号与 FQDN 尾点（遵守 RFC 6066 SNI 规范）
-    const sniHost = url.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+    const sniHost = normalizeHostname(url.hostname)
     const pinnedLookup = (
       _hostname: string,
       options: unknown,
@@ -937,8 +1115,7 @@ export function fetchWithPinnedIp(
           signal.removeEventListener('abort', onAbort)
           if (!nullBodyStatus) {
             const onBodyAbort = () => {
-              const abortErr = new Error('Aborted')
-              abortErr.name = 'AbortError'
+              const abortErr = createAbortError()
               res.destroy(abortErr)
               req.destroy(abortErr)
             }
@@ -966,9 +1143,7 @@ export function fetchWithPinnedIp(
 
     const onAbort = () => {
       req.destroy()
-      const abortErr = new Error('Aborted')
-      abortErr.name = 'AbortError'
-      reject(abortErr)
+      reject(createAbortError())
     }
     signal.addEventListener('abort', onAbort, { once: true })
 
@@ -998,20 +1173,9 @@ export function decodeHtmlEntities(input: string): string {
   return input.replace(
     /&(nbsp|amp|lt|gt|quot|apos|#(\d+)|#x([0-9a-fA-F]+));/gi,
     (match, name: string, dec?: string, hex?: string) => {
-      if (dec !== undefined) {
-        const code = Number.parseInt(dec, 10)
-        if (
-          !Number.isFinite(code) ||
-          code <= 0 ||
-          code > 0x10ffff ||
-          (code >= 0xd800 && code <= 0xdfff)
-        ) {
-          return ''
-        }
-        return String.fromCodePoint(code)
-      }
-      if (hex !== undefined) {
-        const code = Number.parseInt(hex, 16)
+      const numericRaw = dec ?? hex
+      if (numericRaw !== undefined) {
+        const code = Number.parseInt(numericRaw, dec !== undefined ? 10 : 16)
         if (
           !Number.isFinite(code) ||
           code <= 0 ||

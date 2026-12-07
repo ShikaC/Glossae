@@ -58,7 +58,7 @@ function isSymlinkPathSync(targetPath: string): boolean {
 
 export function atomicWriteFileSync(
   filePath: string,
-  content: string,
+  content: string | Buffer,
   options?: { backupPath?: string },
 ): void {
   const dir = path.dirname(filePath)
@@ -68,7 +68,11 @@ export function atomicWriteFileSync(
   let fd: number | null = null
   try {
     fd = fs.openSync(tmpPath, 'w', 0o600)
-    fs.writeFileSync(fd, content, 'utf8')
+    if (typeof content === 'string') {
+      fs.writeFileSync(fd, content, 'utf8')
+    } else {
+      fs.writeFileSync(fd, content)
+    }
     fs.fsyncSync(fd)
     fs.closeSync(fd)
     fd = null
@@ -207,4 +211,24 @@ export function readJsonlLatestWinsSync<T extends { id: string }>(
   }
 
   return { items, corruptLines, ignoredTrailingHalfLine }
+}
+
+/**
+ * 将损坏的持久化 JSON 文件备份为 `<prefix>.corrupt-<timestamp>.json`（权限尽量收紧至 0o600）。
+ * 返回是否备份成功；备份失败时调用方应启用只读保护，避免覆写原文件。
+ */
+export function backupCorruptFileSync(filePath: string, prefix: string): boolean {
+  try {
+    const ts = new Date().toISOString().replace(/[:.]/g, '-')
+    const backupPath = path.join(path.dirname(filePath), `${prefix}.corrupt-${ts}.json`)
+    fs.copyFileSync(filePath, backupPath)
+    try {
+      fs.chmodSync(backupPath, 0o600)
+    } catch {
+      // Windows 不支持 POSIX chmod
+    }
+    return true
+  } catch {
+    return false
+  }
 }

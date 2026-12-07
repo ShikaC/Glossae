@@ -1,8 +1,9 @@
 import { parseHTML } from 'linkedom'
-import { GlossaeError } from '@contracts/errors'
+import { getErrorMessage, GlossaeError } from '@contracts/errors'
 import type { WebSourceRef } from '@contracts/types'
-import { sliceByCodePoints } from '@core/context/index'
+import { truncateByCodePoints } from '@core/context/index'
 import type { WebSearchOptions, WebSearchPort } from '@core/ports/index'
+import { createTimeoutAbortController, readBoundedResponseText } from '../providers/http'
 import type { StructuredLogger } from '../services/logger'
 import { assertSafeServiceBaseUrlAsync } from './page-fetch'
 
@@ -18,42 +19,6 @@ import { assertSafeServiceBaseUrlAsync } from './page-fetch'
 const DEFAULT_WEB_SEARCH_TIMEOUT_MS = 8_000
 const MAX_SNIPPET_LENGTH = 320
 const MAX_SEARCH_RESPONSE_BYTES = 2 * 1024 * 1024
-
-async function readBoundedResponseText(
-  response: Response,
-  maxBytes = MAX_SEARCH_RESPONSE_BYTES,
-): Promise<string> {
-  if (!response.body) {
-    const raw = await response.text()
-    return raw.length > maxBytes ? raw.slice(0, maxBytes) : raw
-  }
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder('utf-8')
-  let total = 0
-  let out = ''
-  try {
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      if (value) {
-        total += value.byteLength
-        if (total > maxBytes) {
-          const allowed = value.byteLength - (total - maxBytes)
-          if (allowed > 0) {
-            out += decoder.decode(value.subarray(0, allowed), { stream: false })
-          }
-          await reader.cancel().catch(() => undefined)
-          break
-        }
-        out += decoder.decode(value, { stream: true })
-      }
-    }
-    out += decoder.decode()
-    return out
-  } finally {
-    reader.releaseLock()
-  }
-}
 
 export interface HybridWebSearchAdapterOptions {
   timeoutMs?: number
@@ -77,13 +42,7 @@ export class HybridWebSearchAdapter implements WebSearchPort {
     if (!query) return []
 
     const limit = Math.max(1, Math.min(8, options.maxResults || 5))
-    const controller = new AbortController()
-    const onExternalAbort = () => controller.abort()
-    if (options.signal) {
-      if (options.signal.aborted) controller.abort()
-      else options.signal.addEventListener('abort', onExternalAbort, { once: true })
-    }
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+    const { controller, cleanup } = createTimeoutAbortController(this.timeoutMs, options.signal)
 
     try {
       let raw: WebSourceRef[]
@@ -109,13 +68,12 @@ export class HybridWebSearchAdapter implements WebSearchPort {
       return deduplicateAndSanitizeSources(raw, limit)
     } catch (err) {
       this.logger?.warn('webSearch', {
-        message: `provider=${options.provider} failed: ${err instanceof Error ? err.message : String(err)}`,
+        message: `provider=${options.provider} failed: ${getErrorMessage(err)}`,
       })
       if (err instanceof GlossaeError) throw err
       throw new GlossaeError('E_PROVIDER_TIMEOUT', '联网搜索失败或超时', { retryable: true })
     } finally {
-      clearTimeout(timer)
-      options.signal?.removeEventListener('abort', onExternalAbort)
+      cleanup()
     }
   }
 
@@ -142,7 +100,7 @@ export class HybridWebSearchAdapter implements WebSearchPort {
         retryable: true,
       })
     }
-    const html = await readBoundedResponseText(response)
+    const html = await readBoundedResponseText(response, MAX_SEARCH_RESPONSE_BYTES, signal)
     return parseDuckDuckGoHtml(html, limit)
   }
 
@@ -175,7 +133,9 @@ export class HybridWebSearchAdapter implements WebSearchPort {
         retryable: true,
       })
     }
-    const json = JSON.parse(await readBoundedResponseText(response)) as {
+    const json = JSON.parse(
+      await readBoundedResponseText(response, MAX_SEARCH_RESPONSE_BYTES, signal),
+    ) as {
       results?: Array<{ title?: string; url?: string; content?: string }>
     }
     return (json.results ?? []).slice(0, limit).map((item) => ({
@@ -219,7 +179,9 @@ export class HybridWebSearchAdapter implements WebSearchPort {
         retryable: true,
       })
     }
-    const json = JSON.parse(await readBoundedResponseText(response)) as {
+    const json = JSON.parse(
+      await readBoundedResponseText(response, MAX_SEARCH_RESPONSE_BYTES, signal),
+    ) as {
       results?: Array<{ title?: string; url?: string; content?: string }>
     }
     return (json.results ?? []).slice(0, limit).map((item) => ({
@@ -258,7 +220,9 @@ export class HybridWebSearchAdapter implements WebSearchPort {
         retryable: true,
       })
     }
-    const json = JSON.parse(await readBoundedResponseText(response)) as {
+    const json = JSON.parse(
+      await readBoundedResponseText(response, MAX_SEARCH_RESPONSE_BYTES, signal),
+    ) as {
       web?: {
         results?: Array<{ title?: string; url?: string; description?: string }>
       }
@@ -342,11 +306,7 @@ function deduplicateAndSanitizeSources(
 
     const title = item.title.replace(/\s+/g, ' ').trim() || parsed.hostname
     const rawSnippet = item.snippet.replace(/\s+/g, ' ').trim()
-    const snippetChars = Array.from(rawSnippet)
-    const snippet =
-      snippetChars.length > MAX_SNIPPET_LENGTH
-        ? `${sliceByCodePoints(rawSnippet, MAX_SNIPPET_LENGTH)}…`
-        : rawSnippet
+    const snippet = truncateByCodePoints(rawSnippet, MAX_SNIPPET_LENGTH)
     out.push({
       title,
       url: normalizedUrl,

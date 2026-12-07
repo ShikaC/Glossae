@@ -171,14 +171,26 @@ export class ObsidianSinkAdapter {
     const targetDir = path.resolve(realVaultRoot, renderedSubfolder)
     assertNoSymlinkEscape(realVaultRoot, targetDir)
 
-    // 扫描根目录：若子目录包含 {{domain}} 变量，从固定前缀目录向上扫描；变量在开头（如 {{domain}}）时扫描整个 Vault 根目录以防改域后遗漏旧文件
+    // 扫描根目录：若子目录包含 {{domain}} 变量，从固定前缀目录向上扫描；
+    // 当 {{domain}} 位于路径段中间（如 Glossae/domain-{{domain}}）时回退至其父目录，避免拼接出不存在的前缀路径导致托管文件失联
     const hasTemplateVar = settings.folder.includes('{{')
-    const folderPrefixBeforeVar = settings.folder.split('{{')[0]?.replace(/[/\\]+$/, '') ?? ''
-    const scanRoot = folderPrefixBeforeVar
-      ? path.resolve(realVaultRoot, folderPrefixBeforeVar)
-      : hasTemplateVar
-        ? realVaultRoot
-        : targetDir
+    const rawPrefixBeforeVar = settings.folder.split('{{')[0] ?? ''
+    const endsWithSeparator = /[/\\]$/.test(rawPrefixBeforeVar)
+    const trimmedPrefix = rawPrefixBeforeVar.replace(/[/\\]+$/, '')
+    let scanPrefixDir = ''
+    if (hasTemplateVar && trimmedPrefix) {
+      if (endsWithSeparator) {
+        scanPrefixDir = trimmedPrefix
+      } else {
+        const parentDir = path.posix.dirname(trimmedPrefix.replace(/\\/g, '/'))
+        scanPrefixDir = parentDir === '.' ? '' : parentDir
+      }
+    }
+    const scanRoot = hasTemplateVar
+      ? scanPrefixDir
+        ? path.resolve(realVaultRoot, scanPrefixDir)
+        : realVaultRoot
+      : targetDir
     const effectiveScanRoot = isPathInsideDirectory(realVaultRoot, scanRoot) ? scanRoot : targetDir
 
     const managedIndex = this.scanManagedIndex(effectiveScanRoot, realVaultRoot)
