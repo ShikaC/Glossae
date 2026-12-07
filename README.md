@@ -4,10 +4,14 @@
 
 简体中文 | [English](README.en.md)
 
-[![Version](https://img.shields.io/badge/Version-0.1.0-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.1.0--preview-2563eb.svg)](CHANGELOG.md)
+[![Status](https://img.shields.io/badge/Status-Early%20Development%20%26%20Testing-f59e0b.svg)](#当前状态)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20Windows%20x64-informational.svg)](#当前状态)
 [![Stack](https://img.shields.io/badge/Stack-Electron%20%2B%20React%20%2B%20TypeScript-61dafb.svg)](#架构概览)
+
+> [!WARNING]
+> **早期测试与开发阶段提示**：Glossae 当前（`v0.1.0`）仍处于活跃的测试与迭代开发阶段，属于早期预览项目，尚未达到成熟稳定产品的完备度。功能交互、界面细节、数据格式与跨平台兼容性均可能持续调整；欢迎试用并反馈问题，接入重要 Obsidian 笔记库前请先做好备份。
 
 ---
 
@@ -44,6 +48,7 @@
 
 ## 当前状态
 
+- **开发阶段**：**测试开发阶段（Early Development & Testing）** —— 当前为初步预览版本（`0.1.0`），仍处于高频打磨与问题修复期，整体成熟度、边缘场景覆盖与长期稳定性持续完善中。
 - **当前版本**：`0.1.0`（详见 [CHANGELOG.md](CHANGELOG.md)）
 - **规格基线**：[PROJECT-SPEC.md](PROJECT-SPEC.md)（产品与架构基线）
 - **验证覆盖**：核心能力覆盖单元、契约、集成及真实 Electron Playwright 端到端验收测试。

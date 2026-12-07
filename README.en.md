@@ -4,10 +4,14 @@
 
 [简体中文](README.md) | English
 
-[![Version](https://img.shields.io/badge/Version-0.1.0-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.1.0--preview-2563eb.svg)](CHANGELOG.md)
+[![Status](https://img.shields.io/badge/Status-Early%20Development%20%26%20Testing-f59e0b.svg)](#status)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20Windows%20x64-informational.svg)](#status)
 [![Stack](https://img.shields.io/badge/Stack-Electron%20%2B%20React%20%2B%20TypeScript-61dafb.svg)](#architecture)
+
+> [!WARNING]
+> **Early Development & Testing Notice**: Glossae (`v0.1.0`) is currently in active early development and testing as a preview project and has yet to reach full production maturity. Features, UI layouts, configuration schemas, and cross-platform behavior may continue to evolve. Feedback and bug reports are very welcome—please back up important Obsidian vaults before enabling sync.
 
 ---
 
@@ -44,6 +48,7 @@
 
 ## Status
 
+- **Project Maturity**: **Early Development & Testing** — `v0.1.0` is an initial preview release under active iteration; edge cases, UX polish, and long-term stability are still being refined.
 - **Current Version**: `0.1.0` (see [CHANGELOG.md](CHANGELOG.md))
 - **Specification Baseline**: [PROJECT-SPEC.md](PROJECT-SPEC.md) (product & architecture baseline)
 - **Verification Coverage**: Core workflows are verified with unit, contract, integration, and real Electron Playwright end-to-end tests.
