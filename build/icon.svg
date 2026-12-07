@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg2d" x1="120" y1="100" x2="904" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E6EDF7"/>
+    </linearGradient>
+    <linearGradient id="top2d" x1="280" y1="300" x2="814" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="bot2d" x1="210" y1="540" x2="610" y2="720" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+    <filter id="s2d" x="-12%" y="-12%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#0F172A" flood-opacity="0.18"/>
+    </filter>
+    <filter id="g2d" x="-20%" y="-20%" width="140%" height="145%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#1D4ED8" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+  <g filter="url(#s2d)">
+    <rect x="100" y="100" width="824" height="824" rx="186" ry="186" fill="url(#bg2d)"/>
+    <g filter="url(#g2d)">
+      <!-- Glossae 跨行双划（18° 微斜切，左侧沿同一条 18° 斜线笔直贯通对齐，中心严格对称于 512,512） -->
+      <path d="M 340 312 L 814 312 L 760 478 L 286 478 Z" fill="url(#top2d)"/>
+      <path d="M 264 546 L 610 546 L 556 712 L 210 712 Z" fill="url(#bot2d)"/>
+    </g>
+    <rect x="102" y="102" width="820" height="820" rx="184" ry="184" fill="none" stroke="#FFFFFF" stroke-opacity="0.95" stroke-width="4"/>
+  </g>
+</svg>
