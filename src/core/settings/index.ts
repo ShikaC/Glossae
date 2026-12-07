@@ -8,6 +8,19 @@ import type { SearchEngine } from '../search/index'
 
 export const CURRENT_CONFIG_VERSION = 1
 export const DEFAULT_TRIGGER_TOOLBAR_SHORTCUT = 'CommandOrControl+Shift+E'
+export const DEFAULT_ANSWER_LANGUAGE = 'auto'
+
+export const SUPPORTED_PROMPT_LOCALES = [
+  'zh-CN',
+  'zh-TW',
+  'en-US',
+  'ja-JP',
+  'ko-KR',
+  'fr-FR',
+  'de-DE',
+  'es-ES',
+] as const
+export type PromptLocale = (typeof SUPPORTED_PROMPT_LOCALES)[number]
 
 export type UiLanguageSetting = 'system' | 'zh-CN' | 'en-US'
 export type ResolvedUiLanguage = 'zh-CN' | 'en-US'
@@ -159,6 +172,7 @@ export const DEFAULT_ARCHIVE_SETTINGS: ArchiveSettings = {
 export interface AppSettings {
   configVersion: number
   language: UiLanguageSetting
+  answerLanguage: string
   translationTargetLanguage: string
   theme: ThemeSetting
   launchAtLogin: boolean
@@ -189,6 +203,7 @@ export interface AppSettingsView extends Omit<AppSettings, 'profiles' | 'search'
 
 export interface RuntimeConfigView {
   language: AppSettings['language']
+  answerLanguage: string
   theme: AppSettings['theme']
   translationTargetLanguage: string
   shortcuts: AppSettings['shortcuts']
@@ -243,6 +258,135 @@ export function resolveUiLanguage(
     return 'zh-CN'
   }
   return 'zh-CN'
+}
+
+/**
+ * 将语言代码或常见语言名称映射到内置 8 种原生提示词语言之一；无法匹配时返回 null。
+ */
+export function matchPromptLocale(raw?: string | null): PromptLocale | null {
+  const normalized = (raw ?? '').trim().toLowerCase().replace(/_/g, '-')
+  if (!normalized) return null
+
+  if (
+    normalized === 'zh-tw' ||
+    normalized === 'zh-hk' ||
+    normalized === 'zh-mo' ||
+    normalized.startsWith('zh-hant') ||
+    normalized === '繁體中文' ||
+    normalized === '繁体中文' ||
+    normalized === 'traditional chinese'
+  ) {
+    return 'zh-TW'
+  }
+  if (
+    normalized === 'zh' ||
+    normalized.startsWith('zh-') ||
+    normalized === '简体中文' ||
+    normalized === '中文' ||
+    normalized === 'simplified chinese' ||
+    normalized === 'chinese'
+  ) {
+    return 'zh-CN'
+  }
+  if (
+    normalized === 'en' ||
+    normalized.startsWith('en-') ||
+    normalized === 'english' ||
+    normalized === '英语' ||
+    normalized === '英文'
+  ) {
+    return 'en-US'
+  }
+  if (
+    normalized === 'ja' ||
+    normalized.startsWith('ja-') ||
+    normalized === 'jp' ||
+    normalized === '日本語' ||
+    normalized === 'japanese' ||
+    normalized === '日语' ||
+    normalized === '日文'
+  ) {
+    return 'ja-JP'
+  }
+  if (
+    normalized === 'ko' ||
+    normalized.startsWith('ko-') ||
+    normalized === 'kr' ||
+    normalized === '한국어' ||
+    normalized === 'korean' ||
+    normalized === '韩语' ||
+    normalized === '韩文'
+  ) {
+    return 'ko-KR'
+  }
+  if (
+    normalized === 'fr' ||
+    normalized.startsWith('fr-') ||
+    normalized === 'français' ||
+    normalized === 'francais' ||
+    normalized === 'french' ||
+    normalized === '法语' ||
+    normalized === '法文'
+  ) {
+    return 'fr-FR'
+  }
+  if (
+    normalized === 'de' ||
+    normalized.startsWith('de-') ||
+    normalized === 'deutsch' ||
+    normalized === 'german' ||
+    normalized === '德语' ||
+    normalized === '德文'
+  ) {
+    return 'de-DE'
+  }
+  if (
+    normalized === 'es' ||
+    normalized.startsWith('es-') ||
+    normalized === 'español' ||
+    normalized === 'espanol' ||
+    normalized === 'spanish' ||
+    normalized === '西班牙语' ||
+    normalized === '西语'
+  ) {
+    return 'es-ES'
+  }
+  return null
+}
+
+/**
+ * 解析最终用于模型回答的目标语言标识：
+ * - 显式配置（非空且非 auto）按用户配置返回
+ * - auto 时跟随显式界面语言；界面语言为 system 时按系统 locale 解析（支持任意系统语言，缺失时回退 zh-CN）
+ */
+export function resolveAnswerLanguage(
+  answerLanguage: string | null | undefined,
+  uiLanguage: UiLanguageSetting,
+  systemLocale?: string | null,
+): string {
+  const trimmed = (answerLanguage ?? '').trim()
+  if (trimmed && trimmed.toLowerCase() !== 'auto') {
+    return trimmed
+  }
+  if (uiLanguage === 'zh-CN' || uiLanguage === 'en-US') {
+    return uiLanguage
+  }
+  const sysTrimmed = (systemLocale ?? '').trim()
+  if (!sysTrimmed) {
+    return 'zh-CN'
+  }
+  return matchPromptLocale(sysTrimmed) ?? sysTrimmed
+}
+
+/**
+ * 根据目标回答语言选择提示词本地化模板语言：
+ * - 命中内置 8 种语言时使用对应原生提示词模板
+ * - 其他自定义语言回退至 en-US 英文约束底座，并配合显式目标语言指令输出
+ */
+export function resolvePromptLocale(answerLanguage?: string | null): PromptLocale {
+  const trimmed = (answerLanguage ?? '').trim()
+  if (!trimmed) return 'zh-CN'
+  return matchPromptLocale(trimmed) ?? 'en-US'
 }
 
 /**

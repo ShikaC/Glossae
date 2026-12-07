@@ -157,6 +157,7 @@ export class SettingsService {
 
     return {
       language: this.state.language,
+      answerLanguage: this.state.answerLanguage,
       theme: this.state.theme,
       translationTargetLanguage: this.state.translationTargetLanguage,
       shortcuts: { ...this.state.shortcuts },
@@ -424,6 +425,7 @@ export class SettingsService {
     const nextState: PersistedSettings = {
       configVersion: CURRENT_CONFIG_VERSION,
       language: patch.language ?? this.state.language,
+      answerLanguage: patch.answerLanguage ?? this.state.answerLanguage,
       translationTargetLanguage:
         patch.translationTargetLanguage ?? this.state.translationTargetLanguage,
       theme: patch.theme ?? this.state.theme,
@@ -751,6 +753,11 @@ export function migrateSettingsObject(raw: unknown): unknown {
   const normalizedDeepThinking =
     typeof obj.deepThinking === 'boolean' ? obj.deepThinking : defaults.deepThinking
 
+  const normalizedAnswerLanguage =
+    typeof obj.answerLanguage === 'string' && obj.answerLanguage.trim()
+      ? obj.answerLanguage.trim()
+      : defaults.answerLanguage
+
   const rawKnowledge =
     typeof obj.knowledge === 'object' && obj.knowledge !== null && !Array.isArray(obj.knowledge)
       ? (obj.knowledge as Record<string, unknown>)
@@ -768,6 +775,7 @@ export function migrateSettingsObject(raw: unknown): unknown {
     return {
       ...defaults,
       ...obj,
+      answerLanguage: normalizedAnswerLanguage,
       silentLaunch: normalizedSilentLaunch,
       selectionTriggerMode: normalizedSelectionTriggerMode,
       streamOutput: normalizedStreamOutput,
@@ -780,6 +788,7 @@ export function migrateSettingsObject(raw: unknown): unknown {
 
   return {
     ...obj,
+    answerLanguage: normalizedAnswerLanguage,
     silentLaunch: normalizedSilentLaunch,
     selectionTriggerMode: normalizedSelectionTriggerMode,
     streamOutput: normalizedStreamOutput,

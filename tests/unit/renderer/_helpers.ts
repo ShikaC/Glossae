@@ -70,6 +70,7 @@ export function makeSettingsView(overrides?: Partial<AppSettingsView>): AppSetti
     configVersion: 1,
     selectionTriggerMode: 'both',
     language: 'zh-CN',
+    answerLanguage: 'auto',
     theme: 'light',
     onboardingCompleted: true,
     launchAtLogin: false,
@@ -147,6 +148,7 @@ export function makeSettingsView(overrides?: Partial<AppSettingsView>): AppSetti
 export function makeRuntimeConfig(): RuntimeConfigView {
   return {
     language: 'zh-CN',
+    answerLanguage: 'auto',
     theme: 'light',
     translationTargetLanguage: '简体中文',
     shortcuts: {

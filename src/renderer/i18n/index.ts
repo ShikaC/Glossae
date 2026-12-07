@@ -44,6 +44,7 @@ export interface Messages {
     languageSystem: string
     languageZh: string
     languageEn: string
+    answerLanguage: string
     translationTarget: string
     launchAtLogin: string
     silentLaunch: string
@@ -141,7 +142,7 @@ const ZH_CN: Messages = {
     title: '欢迎使用 Glossae',
     description: '首次使用建议检查系统权限并配置模型。你可以先跳过，后续随时在设置页完成。',
     privacyNote:
-      '隐私边界：密钥加密保存在本机，截图默认仅驻留内存，L2 选区前后文可在此处或设置页随时关闭。',
+      '隐私保护：密钥加密保存在本机，截图默认仅驻留内存，选区前后文识别可随时在设置中关闭。',
     complete: '完成引导',
     skip: '暂时跳过',
     accessibility: '辅助功能权限',
@@ -153,11 +154,12 @@ const ZH_CN: Messages = {
     languageSystem: '跟随系统',
     languageZh: '简体中文',
     languageEn: 'English',
+    answerLanguage: '回答语言',
     translationTarget: '翻译目标语言',
     launchAtLogin: '开机自启',
     silentLaunch: '静默启动',
     singleInstance: '单实例保护',
-    singleInstanceAlwaysOn: '始终开启（只读）',
+    singleInstanceAlwaysOn: '始终开启',
     excludedApps: '排除应用列表',
     excludedAppsHint: '选中这些应用中的文字时，悬浮工具栏保持隐藏。',
   },
@@ -185,10 +187,10 @@ const ZH_CN: Messages = {
   },
   context: {
     budgetTokens: '默认语境预算 (tokens)',
-    enableWindowTitle: 'L1：收集来源应用与窗口标题',
-    enableSurrounding: 'L2：收集选区前后文（需屏幕录制权限）',
-    enableUrl: 'L3：收集页面链接',
-    enableDocument: 'L4：收集正文内容',
+    enableWindowTitle: '收集来源应用与窗口标题',
+    enableSurrounding: '收集选区前后文（需屏幕录制权限）',
+    enableUrl: '收集页面链接',
+    enableDocument: '收集正文内容',
     ocrLanguages: 'OCR 识别语言（逗号分隔）',
   },
   search: {
@@ -251,7 +253,7 @@ const EN_US: Messages = {
     description:
       'Review system permissions and add a model to get started. You can skip now and configure later.',
     privacyNote:
-      'Privacy: API keys are encrypted locally, screenshots remain in memory by default, and L2 surrounding context can be toggled anytime.',
+      'Privacy: API keys are encrypted locally, screenshots remain in memory by default, and surrounding context capture can be toggled anytime.',
     complete: 'Finish Setup',
     skip: 'Skip for Now',
     accessibility: 'Accessibility',
@@ -263,11 +265,12 @@ const EN_US: Messages = {
     languageSystem: 'Follow System',
     languageZh: '简体中文',
     languageEn: 'English',
+    answerLanguage: 'Response Language',
     translationTarget: 'Translation Target Language',
     launchAtLogin: 'Launch at Login',
     silentLaunch: 'Silent Launch',
     singleInstance: 'Single Instance',
-    singleInstanceAlwaysOn: 'Always Enabled (Read-only)',
+    singleInstanceAlwaysOn: 'Always Enabled',
     excludedApps: 'Excluded Applications',
     excludedAppsHint: 'Toolbar stays hidden when selecting text inside these apps.',
   },
@@ -296,10 +299,10 @@ const EN_US: Messages = {
   },
   context: {
     budgetTokens: 'Default Context Budget (tokens)',
-    enableWindowTitle: 'L1: Collect source app & window title',
-    enableSurrounding: 'L2: Collect surrounding text (requires Screen Recording)',
-    enableUrl: 'L3: Collect page URL',
-    enableDocument: 'L4: Collect full document text',
+    enableWindowTitle: 'Collect source app & window title',
+    enableSurrounding: 'Collect surrounding text (requires Screen Recording)',
+    enableUrl: 'Collect page URL',
+    enableDocument: 'Collect full document text',
     ocrLanguages: 'OCR Languages (comma separated)',
   },
   search: {

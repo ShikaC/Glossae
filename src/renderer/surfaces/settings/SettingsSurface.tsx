@@ -25,9 +25,10 @@ import { normalizeAcceleratorForCompare } from '@contracts/settings'
 import { getMessages } from '@renderer/i18n/index'
 import { applyDocumentTheme, getSystemPrefersDark, useDocumentTheme } from '@renderer/theme'
 import { getUiErrorMessage } from '@renderer/utils/errors'
-import { formatArchiveOriginLabel } from '@renderer/utils/formatters'
+import { formatArchiveCategoryLabel } from '@renderer/utils/formatters'
 import { ModelEditorModal } from './ModelEditorModal'
 import {
+  ANSWER_LANGUAGE_PRESETS,
   CONTEXT_BUDGET_PRESETS,
   DRAFT_RETENTION_PRESETS,
   formatAcceleratorForDisplay,
@@ -191,6 +192,7 @@ export function SettingsSurface({
   )
 
   // 低频自定义输入与本机已安装应用筛选状态
+  const [customAnswerLangMode, setCustomAnswerLangMode] = useState(false)
   const [customTargetLangMode, setCustomTargetLangMode] = useState(false)
   const [installedApps, setInstalledApps] = useState<InstalledAppInfo[]>([])
   const [loadingInstalledApps, setLoadingInstalledApps] = useState(false)
@@ -257,6 +259,9 @@ export function SettingsSurface({
         setPermissions(perm)
         setModelUsage(usageRes.byProfile)
         setArchivedConversations(archivedList)
+        setCustomAnswerLangMode(
+          !ANSWER_LANGUAGE_PRESETS.some((p) => p.value === view.answerLanguage),
+        )
         setCustomTargetLangMode(
           !TRANSLATION_LANGUAGE_PRESETS.some((p) => p.value === view.translationTargetLanguage),
         )
@@ -295,6 +300,12 @@ export function SettingsSurface({
           if (!active || savingCountRef.current > 0 || syncEpochRef.current !== reqEpoch) return
           settingsRef.current = fresh
           setSettings(fresh)
+          setCustomAnswerLangMode(
+            !ANSWER_LANGUAGE_PRESETS.some((p) => p.value === fresh.answerLanguage),
+          )
+          setCustomTargetLangMode(
+            !TRANSLATION_LANGUAGE_PRESETS.some((p) => p.value === fresh.translationTargetLanguage),
+          )
           onSettingsChangedRef.current?.(fresh)
         })
         .catch(() => undefined)
@@ -916,8 +927,8 @@ export function SettingsSurface({
                 </div>
                 <span className={styles.hint}>
                   {isZh
-                    ? 'macOS 全局划词需要辅助功能权限；截图取字（M2）与前后文 OCR（M3）需要屏幕录制权限。'
-                    : 'macOS global text selection requires Accessibility; screenshot OCR requires Screen Recording.'}
+                    ? 'macOS 全局划词需要辅助功能权限；截图识字与选区前后文识别需要屏幕录制权限。'
+                    : 'macOS global text selection requires Accessibility; screenshot and surrounding context OCR require Screen Recording.'}
                 </span>
                 <div className={styles.actions}>
                   <span className={`${styles.badge} ${accBadge.badgeClass}`}>
@@ -973,6 +984,59 @@ export function SettingsSurface({
                   />
                 </div>
 
+                <div className={styles.field}>
+                  <span className={styles.label}>{t.general.answerLanguage}</span>
+                  <DropdownSelect
+                    ariaLabel={t.general.answerLanguage}
+                    value={customAnswerLangMode ? 'custom' : settings.answerLanguage}
+                    options={[
+                      ...ANSWER_LANGUAGE_PRESETS.map((opt) => ({
+                        value: opt.value,
+                        label: isZh ? opt.labelZh : opt.labelEn,
+                      })),
+                      {
+                        value: 'custom',
+                        label: isZh ? '其他语言代码…' : 'Custom language code…',
+                      },
+                    ]}
+                    onChange={(val) => {
+                      if (val === 'custom') {
+                        setCustomAnswerLangMode(true)
+                      } else {
+                        setCustomAnswerLangMode(false)
+                        setSettings({ ...settings, answerLanguage: val })
+                        void savePatch({ answerLanguage: val })
+                      }
+                    }}
+                  />
+                  {customAnswerLangMode && (
+                    <div className={styles.inlineRow}>
+                      <input
+                        className={styles.input}
+                        placeholder="e.g. pt-BR"
+                        value={settings.answerLanguage}
+                        onChange={(e) =>
+                          setSettings({ ...settings, answerLanguage: e.target.value })
+                        }
+                      />
+                      <button
+                        type="button"
+                        className={`${styles.btn} ${styles.btnSm}`}
+                        disabled={saving}
+                        onClick={() =>
+                          void savePatch({
+                            answerLanguage: settings.answerLanguage.trim() || 'auto',
+                          })
+                        }
+                      >
+                        {t.app.save}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className={styles.fieldRow}>
                 <div className={styles.field}>
                   <span className={styles.label}>{t.general.translationTarget}</span>
                   <DropdownSelect
@@ -2826,7 +2890,7 @@ export function SettingsSurface({
                             <div className={styles.archivedTitleRow}>
                               <span className={styles.archivedTitle}>{item.title}</span>
                               <span className={styles.badge}>
-                                {formatArchiveOriginLabel(item.origin, isZh)}
+                                {formatArchiveCategoryLabel(item, isZh)}
                               </span>
                             </div>
                             <div className={styles.archivedMeta}>
@@ -3046,7 +3110,6 @@ export function SettingsSurface({
                 {t.about.version}: {window.glossae.getMeta().appVersion}
               </span>
               <span className={styles.badge}>{t.about.license}: MIT</span>
-              <span className={styles.badge}>Config v{settings.configVersion}</span>
               <span className={styles.badge}>
                 {t.general.singleInstance}: {t.general.singleInstanceAlwaysOn}
               </span>

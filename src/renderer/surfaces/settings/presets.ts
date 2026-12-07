@@ -22,6 +22,15 @@ export const TRANSLATION_LANGUAGE_PRESETS: readonly SelectPresetOption<string>[]
   { value: 'es-ES', labelZh: 'Español (es-ES)', labelEn: 'Spanish (es-ES)' },
 ]
 
+export const ANSWER_LANGUAGE_PRESETS: readonly SelectPresetOption<string>[] = [
+  {
+    value: 'auto',
+    labelZh: '跟随界面 / 系统语言（自动）',
+    labelEn: 'Follow UI / System Language (Auto)',
+  },
+  ...TRANSLATION_LANGUAGE_PRESETS,
+]
+
 export interface ProviderPreset {
   id: string
   labelZh: string

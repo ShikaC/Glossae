@@ -100,6 +100,7 @@ export type {
   PermissionState,
   PermissionStatus,
   PersistedSettings,
+  PromptLocale,
   ResolvedUiLanguage,
   RuntimeConfigView,
   SearchRuntimeView,

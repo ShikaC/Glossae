@@ -250,10 +250,17 @@ describe('M0 集成测试：SettingsService、密钥末四位隔离与 IpcRouter
     const view = service.getSettingsView()
     expect(view.theme).toBe('dark')
     expect(view.onboardingCompleted).toBe(true)
+    expect(view.answerLanguage).toBe('auto')
     expect(view.selectionTriggerMode).toBe('both')
     expect(view.shortcuts.triggerToolbar).toBe('CommandOrControl+Shift+E')
     const files = fs.readdirSync(userDataDir)
     expect(files.some((name) => name.startsWith('settings.corrupt-'))).toBe(false)
+
+    // 更新回答语言并验证同步至 RuntimeConfigView；拒绝空白字符串
+    const updated = service.updateSettings({ answerLanguage: 'ja-JP' })
+    expect(updated.answerLanguage).toBe('ja-JP')
+    expect(service.getRuntimeConfigView().answerLanguage).toBe('ja-JP')
+    expect(() => service.updateSettings({ answerLanguage: '   ' })).toThrow()
   })
 
   it('拒绝非法模型窗口差值与 Obsidian 路径穿越', () => {

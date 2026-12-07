@@ -17,6 +17,7 @@ import {
 } from '../core/search/index'
 import {
   CURRENT_CONFIG_VERSION,
+  DEFAULT_ANSWER_LANGUAGE,
   DEFAULT_ARCHIVE_SETTINGS,
   DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
   DEFAULT_WEB_SEARCH_SETTINGS,
@@ -488,6 +489,7 @@ export const permissionStatusSchema: z.ZodType<PermissionStatus> = z.object({
 const commonSettingsBaseFields = {
   configVersion: z.number().int().positive(),
   language: uiLanguageSchema,
+  answerLanguage: z.string().trim().min(1).max(64).default(DEFAULT_ANSWER_LANGUAGE),
   translationTargetLanguage: z.string().trim().min(1),
   theme: themeSchema,
   launchAtLogin: z.boolean(),
@@ -526,6 +528,7 @@ export const appSettingsViewSchema: z.ZodType<AppSettingsView> = z.object({
 
 export const runtimeConfigViewSchema: z.ZodType<RuntimeConfigView> = z.object({
   language: uiLanguageSchema,
+  answerLanguage: z.string().trim().min(1).max(64),
   theme: themeSchema,
   translationTargetLanguage: z.string().trim().min(1),
   shortcuts: shortcutSettingsSchema,
@@ -553,6 +556,7 @@ export const apiKeyWriteSchema = z.object({
 export const settingsPatchSchema: z.ZodType<SettingsPatch> = z
   .object({
     language: uiLanguageSchema.optional(),
+    answerLanguage: z.string().trim().min(1).max(64).optional(),
     translationTargetLanguage: z.string().trim().min(1).optional(),
     theme: themeSchema.optional(),
     launchAtLogin: z.boolean().optional(),
@@ -581,6 +585,7 @@ export function createDefaultPersistedSettings(): PersistedSettings {
   return {
     configVersion: CURRENT_CONFIG_VERSION,
     language: 'system',
+    answerLanguage: DEFAULT_ANSWER_LANGUAGE,
     translationTargetLanguage: 'zh-CN',
     theme: 'system',
     launchAtLogin: false,

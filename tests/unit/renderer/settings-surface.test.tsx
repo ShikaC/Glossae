@@ -270,4 +270,87 @@ describe('SettingsSurface 状态同步与持久化回归', () => {
     })
     expect(streamToggle!.checked).toBe(false)
   })
+
+  it('通用设置支持切换预设回答语言及自定义回答语言代码保存', async () => {
+    let serverSettings = makeSettingsView({ answerLanguage: 'auto' })
+    const receivedPatches: Array<Record<string, unknown>> = []
+
+    createMockGlossaeBridge(async (channel, payload) => {
+      if (channel === 'settings:get') return serverSettings
+      if (channel === 'permission:status') return { accessibility: 'granted', screen: 'granted' }
+      if (channel === 'model:getUsage') return { byProfile: {} }
+      if (channel === 'conversations:list') return []
+      if (channel === 'system:listInstalledApps') return []
+      if (channel === 'settings:update') {
+        const patch = payload as Record<string, unknown>
+        receivedPatches.push(patch)
+        serverSettings = { ...serverSettings, ...patch }
+        return serverSettings
+      }
+      return undefined
+    })
+
+    await act(async () => {
+      harness.root.render(<SettingsSurface requestedSection="general" />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const answerLangTrigger = harness.container.querySelector(
+      'button[aria-label="回答语言"]',
+    ) as HTMLButtonElement | null
+    expect(answerLangTrigger).not.toBeNull()
+    expect(harness.container.textContent).not.toContain('自动同步对应语言的提示词约束')
+    expect(harness.container.textContent).not.toMatch(/\bM[0-5]\b|（M[0-5]）|\bL[1-4]\b/)
+
+    // 1. 切换为预设 English (en-US)
+    await act(async () => {
+      answerLangTrigger!.click()
+      await Promise.resolve()
+    })
+    const enOption = Array.from(document.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes('en-US'),
+    ) as HTMLElement | undefined
+    expect(enOption).toBeDefined()
+    await act(async () => {
+      enOption!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(receivedPatches[0]).toEqual({ answerLanguage: 'en-US' })
+
+    // 2. 切换为自定义语言代码并保存 pt-BR
+    await act(async () => {
+      answerLangTrigger!.click()
+      await Promise.resolve()
+    })
+    const customOption = Array.from(document.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes('其他语言代码'),
+    ) as HTMLElement | undefined
+    expect(customOption).toBeDefined()
+    await act(async () => {
+      customOption!.click()
+      await Promise.resolve()
+    })
+
+    const customInput = harness.container.querySelector(
+      'input[placeholder="e.g. pt-BR"]',
+    ) as HTMLInputElement | null
+    expect(customInput).not.toBeNull()
+    const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+    await act(async () => {
+      valueSetter?.call(customInput, 'pt-BR')
+      customInput!.dispatchEvent(new Event('input', { bubbles: true }))
+      customInput!.dispatchEvent(new Event('change', { bubbles: true }))
+      await Promise.resolve()
+    })
+    const saveBtn = customInput!.parentElement?.querySelector('button') as HTMLButtonElement | null
+    expect(saveBtn).not.toBeNull()
+    await act(async () => {
+      saveBtn!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(receivedPatches[receivedPatches.length - 1]).toEqual({ answerLanguage: 'pt-BR' })
+  })
 })

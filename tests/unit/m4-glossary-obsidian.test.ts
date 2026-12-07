@@ -408,6 +408,13 @@ describe('M4 草稿净化、合并修订与术语回灌纯逻辑', () => {
     expect(block).toContain('music')
     expect(block).not.toContain('低置信度不应注入')
     expect(block).not.toContain('SHOULD_NOT_LEAK_WINDOW_TITLE')
+
+    const enBlock = formatGlossaryFeedbackBlock(entries, 'en-US')
+    expect(enBlock).toContain('[User Glossary]')
+    expect(enBlock).toContain('Core Meaning:')
+    const jaBlock = formatGlossaryFeedbackBlock(entries, 'ja-JP')
+    expect(jaBlock).toContain('[ユーザー用語集]')
+    expect(jaBlock).toContain('核心定義：')
   })
 
   it('领域与站点标签归一化、编程符号术语保留、NFKC 去重及“当前语境”清理', () => {
@@ -442,6 +449,16 @@ describe('M4 草稿净化、合并修订与术语回灌纯逻辑', () => {
     const cleaned2 = sanitizeTermTextForGlossary('当前语境下，muse 指代某款编程模型。', 'linux.do')
     expect(cleaned2).not.toContain('当前语境')
     expect(cleaned2).toContain('linux.do')
+
+    expect(
+      sanitizeTermTextForGlossary('In the current context, Muse refers to an AI agent.', 'AI'),
+    ).toBe('Muse refers to an AI agent.')
+    expect(
+      sanitizeTermTextForGlossary('現在の文脈では、Muse は AI エージェントを指す。', 'AI'),
+    ).toBe('Muse は AI エージェントを指す。')
+    expect(sanitizeTermTextForGlossary('현재 맥락에서 Muse는 AI 에이전트를 가리킨다.', 'AI')).toBe(
+      'Muse는 AI 에이전트를 가리킨다.',
+    )
 
     // 去重键大小写、空白与 NFKC 归一化一致；normalizeSite 保留路径；文件名拦截 Windows 保留设备名与前导点
     expect(buildDedupeKey('LLM', 'AI, 编程')).toBe(buildDedupeKey('llm', '编程, ai'))
