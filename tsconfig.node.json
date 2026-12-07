@@ -32,5 +32,5 @@
     "tests/**/*",
     "scripts/**/*"
   ],
-  "exclude": ["tests/**/*.test.tsx"]
+  "exclude": ["tests/**/*.test.tsx", "tests/unit/renderer/**/*"]
 }

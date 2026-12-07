@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createAppIpcRouter } from '@main/ipc/handlers'
 import type {
   ArchivedConversationRecord,
   ArchivedConversationTurn,
@@ -15,7 +16,6 @@ import type {
   WebSearchPort,
   WindowPort,
 } from '@core/ports/index'
-import { extractSearchQueryFromContext } from '@core/routing/index'
 import { ConversationArchiveService } from '@main/services/conversations'
 import { RequestPipelineService } from '@main/services/requests'
 import { SelectionContextService } from '@main/services/selection'
@@ -80,6 +80,7 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 4000): Promise<vo
 }
 
 afterEach(() => {
+  vi.restoreAllMocks()
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()
     if (dir && fs.existsSync(dir)) {
@@ -89,17 +90,6 @@ afterEach(() => {
 })
 
 describe('会话留档、本地截图资产清理与主窗工作台续聊集成测试', () => {
-  it('纯“联网查证”指令不会稀释原选区检索关键词', () => {
-    const res = extractSearchQueryFromContext({
-      selection: 'WTRENDSHIFT RuSt pebrel.com',
-      instruction: '请联网搜索并核验上述内容，补充准确背景与参考来源。',
-      windowTitle: 'Chrome',
-    })
-    expect(res.query).toContain('pebrel.com')
-    expect(res.query).not.toContain('请联网搜索并核验')
-    expect(res.directUrls).toContain('https://pebrel.com')
-  })
-
   it('悬浮窗截图解释与追问自动留档、图片独立落盘、重载恢复且删除会话同步清理图片', async () => {
     const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'glossae-archive-'))
     tempDirs.push(userDataDir)
@@ -328,5 +318,159 @@ describe('会话留档、本地截图资产清理与主窗工作台续聊集成�
 
     archive.clearAll('all')
     expect(archive.listSummaries()).toHaveLength(0)
+  })
+
+  it('500 条旧归档满额时新建会话不被误裁，且存储层彻底剥离 answer.ocrText 与顶层 ocrText', () => {
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'glossae-archive-edge-'))
+    tempDirs.push(userDataDir)
+    const settingsService = new SettingsService({
+      userDataDir,
+      secretPort: new FakeSecretPort(),
+    })
+
+    const oldRecords = Array.from({ length: 500 }, (_, i) => {
+      const ts = new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString()
+      return {
+        id: `old-${i}`,
+        title: `旧归档 ${i}`,
+        origin: 'chat',
+        turnCount: 0,
+        hasCaptureImage: false,
+        createdAt: ts,
+        updatedAt: ts,
+        archivedAt: '2026-12-01T00:00:00.000Z',
+        turns: [],
+      }
+    })
+    fs.writeFileSync(
+      path.join(userDataDir, 'conversations.json'),
+      JSON.stringify({ version: 1, conversations: oldRecords }),
+      'utf8',
+    )
+
+    const archive = new ConversationArchiveService({ userDataDir, settingsService })
+    const created = archive.createChat('全新会话')
+    expect(archive.getById(created.id)?.title).toBe('全新会话')
+    expect(archive.listSummaries({ archived: false }).map((s) => s.id)).toContain(created.id)
+
+    settingsService.updateSettings({ archive: { enabled: true, saveCaptureImages: false } })
+    const saved = archive.upsertTurn({
+      conversationId: 'conv-zero-disk',
+      origin: 'capture',
+      ocrText: '顶层敏感 OCR 文本',
+      turn: {
+        requestId: 'req-z1',
+        requestKind: 'first',
+        actionId: 'explain',
+        promptText: '截图解释',
+        answer: {
+          title: '截图',
+          kind: 'term',
+          coreMeaning: '释义',
+          keyPoints: [],
+          evidenceSpan: '片段',
+          confidence: 'high',
+          alternatives: [],
+          domain: '通用',
+          ocrText: 'answer 内嵌敏感 OCR 文本',
+        },
+        durationMs: 10,
+        createdAt: new Date().toISOString(),
+      },
+    })
+    expect(saved).not.toBeNull()
+    expect(saved!.ocrText).toBeUndefined()
+    expect(saved!.turns[0]?.answer?.ocrText).toBeUndefined()
+    const rawDisk = fs.readFileSync(path.join(userDataDir, 'conversations.json'), 'utf8')
+    expect(rawDisk).not.toContain('敏感 OCR 文本')
+  })
+
+  it('写盘失败时 archive/restore/delete/clear 显式抛出 E_STORE_CORRUPT、回滚内存且不提前中止在途工作台流', async () => {
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'glossae-archive-persist-fail-'))
+    tempDirs.push(userDataDir)
+    const settingsService = new SettingsService({
+      userDataDir,
+      secretPort: new FakeSecretPort(),
+    })
+    const archive = new ConversationArchiveService({ userDataDir, settingsService })
+    const c1 = archive.createChat('活跃会话 1')
+    const c2 = archive.createChat('归档会话 2')
+    expect(archive.archiveConversation(c2.id)).toBe(true)
+
+    let cancelCalls = 0
+    const router = createAppIpcRouter({
+      userDataDir,
+      settingsService,
+      permissionPort: {
+        getStatus: () => ({ accessibility: 'granted', screen: 'granted' }),
+        request: async () => ({ accessibility: 'granted', screen: 'granted' }),
+      },
+      conversationArchive: archive,
+      requestPipeline: {
+        cancelWorkspaceChat: () => {
+          cancelCalls += 1
+        },
+      } as unknown as RequestPipelineService,
+      openSettingsWindow: () => undefined,
+      writeClipboardText: () => undefined,
+      openExternal: async () => undefined,
+      openPath: async () => '',
+      pickDirectory: async () => null,
+    })
+
+    // 模拟磁盘满导致原子写落盘失败
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementation(() => {
+      throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' })
+    })
+    try {
+      const archiveRes = await router.dispatch(
+        'conversations:archive',
+        { conversationId: c1.id },
+        { senderId: 1, surface: 'settings' },
+      )
+      expect(archiveRes.ok).toBe(false)
+      if (!archiveRes.ok) expect(archiveRes.error.code).toBe('E_STORE_CORRUPT')
+      expect(cancelCalls).toBe(0)
+      expect(archive.listSummaries({ archived: false }).map((s) => s.id)).toContain(c1.id)
+
+      const restoreRes = await router.dispatch(
+        'conversations:restore',
+        { conversationId: c2.id },
+        { senderId: 1, surface: 'settings' },
+      )
+      expect(restoreRes.ok).toBe(false)
+      if (!restoreRes.ok) expect(restoreRes.error.code).toBe('E_STORE_CORRUPT')
+      expect(archive.listSummaries({ archived: true }).map((s) => s.id)).toContain(c2.id)
+
+      const deleteRes = await router.dispatch(
+        'conversations:delete',
+        { conversationId: c2.id },
+        { senderId: 1, surface: 'settings' },
+      )
+      expect(deleteRes.ok).toBe(false)
+      if (!deleteRes.ok) expect(deleteRes.error.code).toBe('E_STORE_CORRUPT')
+      expect(cancelCalls).toBe(0)
+
+      const clearRes = await router.dispatch(
+        'conversations:clear',
+        { scope: 'active' },
+        { senderId: 1, surface: 'settings' },
+      )
+      expect(clearRes.ok).toBe(false)
+      if (!clearRes.ok) expect(clearRes.error.code).toBe('E_STORE_CORRUPT')
+      expect(cancelCalls).toBe(0)
+      expect(archive.listSummaries({ archived: false }).map((s) => s.id)).toContain(c1.id)
+    } finally {
+      spy.mockRestore()
+    }
+
+    // 恢复写盘后归档成功并正常触发 cancelWorkspaceChat
+    const okRes = await router.dispatch(
+      'conversations:archive',
+      { conversationId: c1.id },
+      { senderId: 1, surface: 'settings' },
+    )
+    expect(okRes.ok).toBe(true)
+    expect(cancelCalls).toBe(1)
   })
 })

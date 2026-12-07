@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { PermissionPort, SecretPort } from '@core/ports/index'
 import type { RuntimeConfigView } from '@contracts/types'
-import { createM0IpcRouter } from '@main/ipc/handlers'
+import { createAppIpcRouter } from '@main/ipc/handlers'
 import { SettingsService } from '@main/services/settings'
 
 class FakeSecretPort implements SecretPort {
@@ -61,7 +61,7 @@ describe('M0 集成测试：SettingsService、密钥末四位隔离与 IpcRouter
       onRuntimeConfigChanged: (cfg) => broadcasts.push(cfg),
     })
 
-    const router = createM0IpcRouter({
+    const router = createAppIpcRouter({
       userDataDir,
       settingsService,
       permissionPort: new FakePermissionPort(),
@@ -296,5 +296,95 @@ describe('M0 集成测试：SettingsService、密钥末四位隔离与 IpcRouter
         },
       }),
     ).toThrow()
+  })
+
+  it('局部更新 archive 与 search.webSearch 保留既有开关与密钥；未来版本只读保护；单字段损坏挽救 profiles 与密钥', () => {
+    // 1. 局部更新不覆盖既有开关与 webSearch 密钥
+    const partialDir = createTempUserDataDir()
+    const svc = new SettingsService({ userDataDir: partialDir, secretPort: new FakeSecretPort() })
+    svc.updateSettings({
+      archive: { enabled: true, saveCaptureImages: true },
+      search: {
+        engines: svc.getSettingsView().search.engines,
+        activeEngineId: svc.getSettingsView().search.activeEngineId,
+        webSearch: {
+          mode: 'builtin',
+          trigger: 'auto',
+          provider: 'tavily',
+          searxngBaseUrl: '',
+          fallbackToBuiltin: true,
+          maxResults: 5,
+        },
+      },
+      webSearchApiKeyWrite: { apiKey: 'tvly-secret-1234' },
+    })
+
+    const afterArchivePatch = svc.updateSettings({ archive: { enabled: false } })
+    expect(afterArchivePatch.archive.enabled).toBe(false)
+    expect(afterArchivePatch.archive.saveCaptureImages).toBe(true)
+
+    const afterWebSearchPatch = svc.updateSettings({
+      search: {
+        engines: afterArchivePatch.search.engines,
+        activeEngineId: afterArchivePatch.search.activeEngineId,
+        webSearch: { mode: 'off' },
+      },
+    })
+    expect(afterWebSearchPatch.search.webSearch.mode).toBe('off')
+    expect(afterWebSearchPatch.search.webSearch.provider).toBe('tavily')
+    expect(afterWebSearchPatch.search.webSearch.apiKeyLastFour).toBe('1234')
+    expect(svc.getDecryptedWebSearchApiKey()).toBe('tvly-secret-1234')
+
+    // 2. 未来 configVersion 拒绝覆写原文件、生成备份且运行期只读锁拒写
+    const futureDir = createTempUserDataDir()
+    const futurePath = path.join(futureDir, 'settings.json')
+    const futureRaw = JSON.stringify({ configVersion: 999, language: 'en-US' }, null, 2)
+    fs.writeFileSync(futurePath, futureRaw, 'utf8')
+    const futureSvc = new SettingsService({
+      userDataDir: futureDir,
+      secretPort: new FakeSecretPort(),
+    })
+    expect(futureSvc.getSettingsView().configVersion).toBe(1)
+    expect(fs.readFileSync(futurePath, 'utf8')).toBe(futureRaw)
+    expect(fs.readdirSync(futureDir).some((n) => n.startsWith('settings.future-v999-'))).toBe(true)
+    expect(() => futureSvc.updateSettings({ language: 'zh-CN' })).toThrow()
+    expect(fs.readFileSync(futurePath, 'utf8')).toBe(futureRaw)
+
+    // 3. 单个顶层字段损坏时挽救有效 profiles 与 secrets
+    const corruptDir = createTempUserDataDir()
+    const initSvc = new SettingsService({
+      userDataDir: corruptDir,
+      secretPort: new FakeSecretPort(),
+    })
+    initSvc.updateSettings({
+      profiles: [
+        {
+          id: 'prof-salvage',
+          name: 'Saved Model',
+          protocol: 'openai',
+          baseUrl: 'https://api.openai.com/v1',
+          model: 'gpt-4o-mini',
+          contextWindow: 128_000,
+          maxOutputTokens: 4096,
+          vision: true,
+          temperature: 0.7,
+          jsonMode: true,
+        },
+      ],
+      activeProfileId: 'prof-salvage',
+      apiKeyWrites: [{ profileId: 'prof-salvage', apiKey: 'sk-salvage-9999' }],
+    })
+    const rawSaved = JSON.parse(
+      fs.readFileSync(path.join(corruptDir, 'settings.json'), 'utf8'),
+    ) as Record<string, unknown>
+    rawSaved.language = 'invalid-locale-999'
+    fs.writeFileSync(path.join(corruptDir, 'settings.json'), JSON.stringify(rawSaved), 'utf8')
+
+    const salvagedSvc = new SettingsService({
+      userDataDir: corruptDir,
+      secretPort: new FakeSecretPort(),
+    })
+    expect(salvagedSvc.getSettingsView().profiles.some((p) => p.id === 'prof-salvage')).toBe(true)
+    expect(salvagedSvc.getDecryptedApiKey('prof-salvage')).toBe('sk-salvage-9999')
   })
 })

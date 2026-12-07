@@ -1,15 +1,18 @@
 import { describe, expect, it } from 'vitest'
 import type { AnswerPayload, DraftEntry, GlossaryEntry } from '@contracts/types'
-import { formatReadableAnswerText } from '@core/answer/index'
 import {
   buildDedupeKey,
   extractSiteTagFromUrl,
   normalizeDomain,
   normalizeSite,
+  normalizeTerm,
   parseDomainTags,
+  parseSiteTags,
   sanitizeFileNameSegment,
 } from '@core/glossary/index'
 import {
+  GLOSSAE_BLOCK_BEGIN,
+  GLOSSAE_BLOCK_END,
   buildObsidianCandidateFileNames,
   mergeObsidianManagedNote,
   parseObsidianNote,
@@ -145,6 +148,114 @@ describe('M4 Obsidian Markdown 渲染与托管块保护', () => {
 
     expect(renderObsidianSubfolder('Glossae/{{domain}}', null)).toBe('Glossae/general')
     expect(renderObsidianSubfolder('Glossae/{{domain}}', 'linux.do')).toBe('Glossae/linux.do')
+
+    // $ 模板符号不注入额外目录或替换模式；UTF-8 字节截断与 Windows 保留名 CON.test 拦截
+    expect(renderObsidianSubfolder('Glossae/{{domain}}/notes', "foo $' bar")).toBe(
+      "Glossae/foo $' bar/notes",
+    )
+    expect(
+      buildObsidianCandidateFileNames({
+        template: '{{term}}.md',
+        term: 'jQuery $$ selector',
+        domain: null,
+      })[0],
+    ).toBe('jquery $$ selector.md')
+    expect(Buffer.byteLength(sanitizeFileNameSegment('中'.repeat(80)), 'utf8')).toBeLessThanOrEqual(
+      96,
+    )
+    expect(sanitizeFileNameSegment('CON.test')).toBe('_CON.test')
+  })
+
+  it('兼容标记注入防护、BOM/空 Frontmatter、危险标量、4 反引号围栏与嵌套 YAML 数组无损回写', () => {
+    // 1. 字段中含注释标记被转义，用户代码块内提及托管标记不破坏真实托管块
+    const injected = makeSampleEntry({
+      id: 'entry-inject',
+      term: 'foo <!-- glossae:end -->',
+      domain: '<!-- glossae:end -->',
+      coreMeaning: '含义 <!-- glossae:begin --> 测试',
+      sourceApp: 'App <!-- glossae:end -->',
+    })
+    const renderedInjected = renderNewObsidianNote(injected)
+    const withUserFence = renderedInjected.replace(
+      '# foo',
+      '```md\n<!-- glossae:begin -->\n```\n\n# foo',
+    )
+    const mergedFence = mergeObsidianManagedNote(withUserFence, {
+      ...injected,
+      coreMeaning: '代码块共存更新',
+    })
+    expect(mergedFence.ok).toBe(true)
+    if (mergedFence.ok) {
+      expect(mergedFence.content).toContain('```md\n<!-- glossae:begin -->\n```')
+      expect(mergedFence.content).toContain('代码块共存更新')
+    }
+
+    // 2. 危险标量（-123 / ~）加引号保原值；UTF-8 BOM + 空 Frontmatter 正常解析
+    const scalarEntry = makeSampleEntry({ id: 'obs-scalar', term: '-123', domain: '~' })
+    const parsedScalar = parseObsidianNote(renderNewObsidianNote(scalarEntry))
+    expect(parsedScalar.frontmatterValid).toBe(true)
+    expect(parsedScalar.frontmatter.term).toBe('-123')
+    expect(parsedScalar.frontmatter.domain).toBe('~')
+
+    const parsedBom = parseObsidianNote(
+      `\uFEFF---\n---\n${GLOSSAE_BLOCK_BEGIN}\n旧内容\n${GLOSSAE_BLOCK_END}\n`,
+    )
+    expect(parsedBom.hasFrontmatter).toBe(true)
+    expect(parsedBom.frontmatterValid).toBe(true)
+    expect(parsedBom.hasManagedMarkers).toBe(true)
+
+    // 3. 4 反引号代码块嵌套 3 反引号及伪造标记不提前闭合
+    const fourBacktickNote = [
+      '---',
+      'glossae_id: obs-4bt',
+      '---',
+      '````markdown',
+      '```ts',
+      GLOSSAE_BLOCK_BEGIN,
+      '示例代码块里的伪标记',
+      GLOSSAE_BLOCK_END,
+      '```',
+      '````',
+      '',
+      GLOSSAE_BLOCK_BEGIN,
+      '旧托管块',
+      GLOSSAE_BLOCK_END,
+      '',
+      '用户末尾笔记',
+    ].join('\n')
+    const merged4bt = mergeObsidianManagedNote(
+      fourBacktickNote,
+      makeSampleEntry({ id: 'obs-4bt', coreMeaning: '新托管释义' }),
+    )
+    expect(merged4bt.ok).toBe(true)
+    if (merged4bt.ok) {
+      expect(merged4bt.content).toContain('示例代码块里的伪标记')
+      expect(merged4bt.content).toContain('用户末尾笔记')
+      expect(merged4bt.content).toContain('新托管释义')
+    }
+
+    // 4. 嵌套 YAML 行内数组无损回写
+    const nestedNote = [
+      '---',
+      'glossae_id: obs-nested',
+      'matrix: [[1, 2], [3, 4]]',
+      'items: [[{a: 1}]]',
+      '---',
+      GLOSSAE_BLOCK_BEGIN,
+      '旧内容',
+      GLOSSAE_BLOCK_END,
+    ].join('\n')
+    const mergedNested = mergeObsidianManagedNote(
+      nestedNote,
+      makeSampleEntry({ id: 'obs-nested', coreMeaning: '新释义' }),
+    )
+    expect(mergedNested.ok).toBe(true)
+    if (mergedNested.ok) {
+      expect(mergedNested.content).toContain('- [1, 2]')
+      expect(mergedNested.content).toContain('- [3, 4]')
+      expect(mergedNested.content).toContain('- [{a: 1}]')
+      expect(mergedNested.content).not.toContain('[object Object]')
+    }
   })
 })
 
@@ -299,23 +410,21 @@ describe('M4 草稿净化、合并修订与术语回灌纯逻辑', () => {
     expect(block).not.toContain('SHOULD_NOT_LEAK_WINDOW_TITLE')
   })
 
-  it('回答分点自动换行：拆解 ①②③、1. 2. 3. 与（1）（2）且绝不误拆版本号与小数', () => {
-    const circled =
-      '按用途可分为：①编辑器规范（.editorconfig）；②Git 与依赖（package.json）；③构建与测试（vitest.config.ts）。'
-    expect(formatReadableAnswerText(circled)).toBe(
-      '按用途可分为：\n①编辑器规范（.editorconfig）；\n②Git 与依赖（package.json）；\n③构建与测试（vitest.config.ts）。',
-    )
+  it('领域与站点标签归一化、编程符号术语保留、NFKC 去重及“当前语境”清理', () => {
+    expect(normalizeTerm('「C++」!')).toBe('c++')
+    expect(normalizeTerm('  C#  ')).toBe('c#')
+    expect(normalizeTerm('F#.')).toBe('f#')
+    expect(normalizeTerm('ＡＰＩ')).toBe('api')
+    expect(normalizeTerm('hello + ')).toBe('hello')
+    expect(normalizeTerm('Résumé')).toBe(normalizeTerm('résumé'))
 
-    const numbered = '主要特点：1. 轻量级 2. 零依赖 3. 易于扩展。'
-    expect(formatReadableAnswerText(numbered)).toBe(
-      '主要特点：\n1. 轻量级\n2. 零依赖\n3. 易于扩展。',
-    )
+    expect(parseSiteTags('LINUX DO, www.linux.do, 知乎, Medium.com')).toEqual([
+      'linux.do',
+      'zhihu.com',
+      'medium.com',
+    ])
+    expect(normalizeSite('https://www.github.com/org/repo, GitHub')).toBe('github.com')
 
-    const versionAndDecimal = 'Electron v1.2.3 的圆周率近似值为 3.14，性能提升 2.5 倍。'
-    expect(formatReadableAnswerText(versionAndDecimal)).toBe(versionAndDecimal)
-  })
-
-  it('领域多分隔符自动拆分为独立标签、站点 URL 精准提取并清理“当前语境”等现场模糊指代词', () => {
     expect(parseDomainTags('AI 编程 / 社区论坛')).toEqual(['AI 编程', '社区论坛'])
     expect(parseDomainTags('LLM、Agent | linux.do, ai')).toEqual(['LLM', 'Agent', 'linux.do', 'ai'])
     expect(normalizeDomain('AI / 编程')).toBe('AI, 编程')
@@ -334,8 +443,10 @@ describe('M4 草稿净化、合并修订与术语回灌纯逻辑', () => {
     expect(cleaned2).not.toContain('当前语境')
     expect(cleaned2).toContain('linux.do')
 
-    // 去重键大小写与标签顺序无关；normalizeSite 保留路径；文件名拦截 Windows 保留设备名与前导点
+    // 去重键大小写、空白与 NFKC 归一化一致；normalizeSite 保留路径；文件名拦截 Windows 保留设备名与前导点
     expect(buildDedupeKey('LLM', 'AI, 编程')).toBe(buildDedupeKey('llm', '编程, ai'))
+    expect(buildDedupeKey('RAG', 'AI  编程')).toBe(buildDedupeKey('RAG', 'AI\u3000编程'))
+    expect(buildDedupeKey('RAG', 'caf\u00e9')).toBe(buildDedupeKey('RAG', 'cafe\u0301'))
     expect(normalizeSite('https://www.linux.do/t/1, github.com/org')).toBe(
       'linux.do, github.com/org',
     )

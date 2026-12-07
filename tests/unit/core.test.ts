@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest'
-import { ACTION_IDS, ACTION_REGISTRY, isModelActionId } from '@core/actions/index'
 import { buildInterruptedAnswerPlaceholder, extractStreamingCoreMeaning } from '@core/answer/index'
 import {
   allocateContextBudget,
@@ -15,23 +14,21 @@ import {
 } from '@core/glossary/index'
 import { canPurgeDraft, evaluateDraftRejectability, validateDraftReview } from '@core/review/index'
 import {
+  applyUsageFailure,
   computeDocumentThresholdD,
   computeSegmentTargetTokens,
   decideTextRoute,
   MODEL_PROFILE_DEFAULTS,
   validateModelProfileInput,
 } from '@core/routing/index'
-import {
-  createDefaultSearchEngines,
-  pickEffectiveSearchEngine,
-  validateSearchTemplate,
-} from '@core/search/index'
+import { validateSearchTemplate } from '@core/search/index'
 import {
   extractApiKeyLastFour,
   isValidObsidianFileNameTemplate,
   isValidObsidianRelativeFolder,
   resolveUiLanguage,
 } from '@core/settings/index'
+import { sanitizeLogMessage } from '@main/services/logger'
 
 describe('AC-35: 语言跟随系统与回退规则', () => {
   it('显式语言设置原样返回', () => {
@@ -50,52 +47,64 @@ describe('AC-35: 语言跟随系统与回退规则', () => {
   })
 })
 
-describe('动作注册表', () => {
-  it('包含全部 6 个唯一动作并区分模型动作', () => {
-    expect(ACTION_IDS).toHaveLength(6)
-    expect(isModelActionId('explain')).toBe(true)
-    expect(isModelActionId('translate')).toBe(true)
-    expect(isModelActionId('summarize')).toBe(true)
-    expect(isModelActionId('polish')).toBe(true)
-    expect(isModelActionId('search')).toBe(false)
-    expect(isModelActionId('copy')).toBe(false)
-    expect(ACTION_REGISTRY.explain.promptVersion).toBe('explain-v1')
-  })
-})
-
-describe('模型档案与文本路由纯规则', () => {
-  it('拒绝上下文窗口不足 1536 可用空间的档案', () => {
-    const err = validateModelProfileInput({
+describe('模型档案、用量与文本路由纯规则', () => {
+  it('拒绝非法上下文窗口、非正 maxOutputTokens、小数窗口与带 query 的 baseUrl', () => {
+    const baseProfile = {
       id: 'p1',
-      name: 'Small',
-      protocol: 'openai',
+      name: 'Test',
+      protocol: 'openai' as const,
       baseUrl: 'https://api.example.com/v1',
       model: 'mini',
-      contextWindow: 3000,
-      maxOutputTokens: 2048,
+      contextWindow: 16000,
+      maxOutputTokens: 1024,
       vision: false,
       temperature: 0.7,
       jsonMode: false,
-    })
-    expect(err?.code).toBe('E_MODEL_PROFILE_INVALID')
+    }
+    expect(
+      validateModelProfileInput({ ...baseProfile, contextWindow: 3000, maxOutputTokens: 2048 })
+        ?.code,
+    ).toBe('E_MODEL_PROFILE_INVALID')
+    expect(validateModelProfileInput({ ...baseProfile, maxOutputTokens: 0 })?.code).toBe(
+      'E_MODEL_PROFILE_INVALID',
+    )
+    expect(validateModelProfileInput({ ...baseProfile, contextWindow: 16000.5 })?.code).toBe(
+      'E_MODEL_PROFILE_INVALID',
+    )
+    expect(
+      validateModelProfileInput({ ...baseProfile, baseUrl: 'https://api.openai.com/v1?foo=1' })
+        ?.code,
+    ).toBe('E_MODEL_PROFILE_INVALID')
   })
 
-  it('默认参数满足 target <= D 且分档阈值符合公式', () => {
+  it('默认参数满足 target <= D 且分档阈值符合预期', () => {
     const { contextWindow, maxOutputTokens } = MODEL_PROFILE_DEFAULTS
     const d = computeDocumentThresholdD(contextWindow, maxOutputTokens)
     const target = computeSegmentTargetTokens(contextWindow, maxOutputTokens)
-    expect(d).toBe(Math.floor(Math.min(8000, 0.4 * 8192, 8192 - 2048)))
+    expect(d).toBe(3276)
     expect(target).toBeLessThanOrEqual(d)
     expect(decideTextRoute(1000, contextWindow, maxOutputTokens).strategy).toBe('direct')
     expect(decideTextRoute(4000, contextWindow, maxOutputTokens).strategy).toBe('segmented')
     expect(decideTextRoute(7000, contextWindow, maxOutputTokens).strategy).toBe('forcedSegmented')
   })
+
+  it('applyUsageFailure 记录失败前已消耗 Token 且不增加 successRequests', () => {
+    const failedStats = applyUsageFailure(undefined, 'prof-1', {
+      promptTokens: 320,
+      completionTokens: 80,
+      estimated: false,
+    })
+    expect(failedStats.totalRequests).toBe(1)
+    expect(failedStats.successRequests).toBe(0)
+    expect(failedStats.failedRequests).toBe(1)
+    expect(failedStats.totalTokens).toBe(400)
+  })
 })
 
 describe('语境估算与贪心预算分配', () => {
-  it('按 Unicode 码点计算长度并按公式估算 token', () => {
+  it('按 Unicode 码点计算长度并合理估算中英文混合 token', () => {
     expect(codePointLength('😀a中文')).toBe(4)
-    expect(estimateTokens('中文测试 hello world')).toBe(Math.ceil(4 * 0.9 + 2 * 1.3))
+    expect(estimateTokens('中文测试 hello world')).toBe(7)
   })
 
   it('L0 不截断，剩余预算按 L1 -> L3 -> L2 -> L4 贪心分配并在超预算时 70/30 截断', () => {
@@ -153,27 +162,27 @@ describe('术语归一化、搜索引擎与审核规则', () => {
     expect(sanitizeFileNameSegment('foo/bar:baz*?')).toBe('foobarbaz')
   })
 
-  it('校验搜索模板与回退引擎逻辑', () => {
+  it('校验搜索模板与日志敏感凭证脱敏', () => {
     expect(validateSearchTemplate('https://example.com/q={query}').ok).toBe(true)
     expect(validateSearchTemplate('https://example.com/no-placeholder').ok).toBe(false)
     expect(validateSearchTemplate('javascript:alert({query})').ok).toBe(false)
 
-    const engines = createDefaultSearchEngines()
-    const allDisabled = engines.map((e) => ({ ...e, enabled: false }))
-    const noneRes = pickEffectiveSearchEngine({ engines: allDisabled, activeEngineId: null })
-    expect(noneRes.ok).toBe(false)
-    if (!noneRes.ok) expect(noneRes.error.code).toBe('E_SEARCH_ENGINE_NONE')
-
-    const googleDisabled = engines.map((e) => (e.id === 'google' ? { ...e, enabled: false } : e))
-    const fallbackRes = pickEffectiveSearchEngine({
-      engines: googleDisabled,
-      activeEngineId: 'google',
-    })
-    expect(fallbackRes.ok).toBe(true)
-    if (fallbackRes.ok) {
-      expect(fallbackRes.engine.id).toBe('bing')
-      expect(fallbackRes.shouldPersistAsDefault).toBe(false)
+    const sanitized = sanitizeLogMessage(
+      'x-api-key: my-secret-header-12345 AIzaSyD1234567890abcdef data:image/png;base64,AAAA1111 Authorization: Basic dXNlcjpwYXNz Authorization: ApiKey myApiKeySecret99 Token tok_abc123456 https://a.com/cb#pureHashSecret123 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.signature123456 password=mySecret99',
+    )
+    for (const secret of [
+      'my-secret-header-12345',
+      'AIzaSyD1234567890abcdef',
+      'dXNlcjpwYXNz',
+      'myApiKeySecret99',
+      'tok_abc123456',
+      'pureHashSecret123',
+      'signature123456',
+      'mySecret99',
+    ]) {
+      expect(sanitized).not.toContain(secret)
     }
+    expect(sanitized).toContain('data:image/[REDACTED]')
   })
 
   it('校验审核字段与 Obsidian 路径安全边界', () => {

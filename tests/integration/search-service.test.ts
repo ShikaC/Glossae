@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SearchState, SettingsSection } from '@contracts/types'
 import type { SecretPort } from '@core/ports/index'
+import { SafePageFetchAdapter } from '../../src/main/platform/page-fetch'
 import { SearchService, type SearchWindowBridge } from '../../src/main/services/search'
 import { SelectionContextService } from '../../src/main/services/selection'
 import { SettingsService } from '../../src/main/services/settings'
@@ -197,5 +198,58 @@ describe('SearchService 集成测试（M1b）', () => {
     expect(searchService.getState().loading).toBe(true)
     expect(navigatedActions).toEqual(['stop', 'reload'])
     expect(states.length).toBeGreaterThan(0)
+  })
+
+  it('并发导航旧请求失败不覆盖新搜索成功态，closePreview 阻断迟到页面提取回写', async () => {
+    let rejectFirstLoad!: (err: Error) => void
+    let loadCalls = 0
+    let resolveExtract!: (val: { html: string; url: string; title: string }) => void
+    const extractedEvents: unknown[] = []
+
+    const raceSearch = new SearchService({
+      settingsService,
+      selectionService,
+      pageFetchPort: new SafePageFetchAdapter(),
+      windowBridge: {
+        openAndLoadUrl: async () => {
+          loadCalls += 1
+          if (loadCalls === 1) {
+            return new Promise<void>((_res, rej) => {
+              rejectFirstLoad = rej
+            })
+          }
+        },
+        showBlankOrUrl: async () => undefined,
+        navigate: () => undefined,
+        hideAndReleaseView: () => undefined,
+        clearSessionData: async () => undefined,
+        setPinned: (p) => p,
+        broadcastState: () => undefined,
+        extractCurrentHtml: () =>
+          new Promise((res) => {
+            resolveExtract = res
+          }),
+        sendExtracted: (p) => extractedEvents.push(p),
+      },
+      openSettingsWindow: () => undefined,
+      openExternalUrl: async () => undefined,
+    })
+
+    const p1 = raceSearch.openSearch({ query: 'first', engineId: 'bing' }).catch(() => undefined)
+    await raceSearch.openSearch({ query: 'second', engineId: 'bing' })
+    rejectFirstLoad(new Error('ERR_ABORTED'))
+    await p1
+    expect(raceSearch.getState().failed).toBe(false)
+    expect(raceSearch.getState().query).toBe('second')
+
+    const extractTask = raceSearch.extractCurrentPage('extract')
+    await raceSearch.extractCurrentPage('closePreview')
+    resolveExtract({
+      html: '<html><body><p>Late extracted content should be ignored.</p></body></html>',
+      url: raceSearch.getState().url,
+      title: 'Late',
+    })
+    await extractTask
+    expect(extractedEvents).toHaveLength(0)
   })
 })

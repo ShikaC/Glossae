@@ -1,9 +1,10 @@
 import http from 'node:http'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ModelProfile } from '@core/routing/index'
 import { AnthropicMessagesProvider } from '@main/providers/anthropic'
-import { buildClientRoutingHeaders } from '@main/providers/http'
+import { buildClientRoutingHeaders, fetchWithRetryAndTimeout } from '@main/providers/http'
 import { OpenAiCompatibleProvider } from '@main/providers/openai'
+import { parseSseStream } from '@main/providers/sse'
 
 /**
  * OpenAI 兼容与 Anthropic Messages 协议 SSE 固定样本契约测试（使用本地 HTTP 服务器，无外部联网）。
@@ -516,5 +517,315 @@ describe('Anthropic Messages 协议契约测试', () => {
     }
     expect(receivedBodies).toHaveLength(4)
     expect(receivedBodies[3]?.thinking).toBeUndefined()
+  })
+
+  it('SSE 解析兼容纯 \\r、EOF 尾事件保留与取消时丢弃残缺尾缓冲；HTTP 拦截重定向并尊重 429 总预算', async () => {
+    const encoder = new TextEncoder()
+    const crStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"a":1}\r\rdata: [DONE]\r\r'))
+        controller.close()
+      },
+    })
+    const crEvents: string[] = []
+    for await (const evt of parseSseStream(crStream)) {
+      crEvents.push(evt.data)
+    }
+    expect(crEvents).toEqual(['{"a":1}', '[DONE]'])
+
+    const eofStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('event: error\rdata: {"message":"rate_limit"}'))
+        controller.close()
+      },
+    })
+    const eofEvents: Array<{ event?: string; data: string }> = []
+    for await (const evt of parseSseStream(eofStream)) {
+      eofEvents.push(evt)
+    }
+    expect(eofEvents).toEqual([{ event: 'error', data: '{"message":"rate_limit"}' }])
+
+    const abortCtrl = new AbortController()
+    let pullStep = 0
+    const partialStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pullStep += 1
+        if (pullStep === 1) {
+          controller.enqueue(encoder.encode('data: {"partial":true'))
+          return
+        }
+        abortCtrl.abort()
+        controller.close()
+      },
+    })
+    const abortedEvents: string[] = []
+    for await (const evt of parseSseStream(partialStream, { signal: abortCtrl.signal })) {
+      abortedEvents.push(evt.data)
+    }
+    expect(pullStep).toBeGreaterThanOrEqual(2)
+    expect(abortedEvents).toEqual([])
+
+    let redirectCalls = 0
+    const redirectFetch = vi.fn(async () => {
+      redirectCalls += 1
+      const err = new TypeError('fetch failed') as TypeError & { cause?: unknown }
+      err.cause = new Error('unexpected redirect')
+      throw err
+    }) as unknown as typeof fetch
+    await expect(
+      fetchWithRetryAndTimeout({
+        url: 'https://api.example.com/v1/chat/completions',
+        init: { method: 'POST' },
+        options: { fetchImpl: redirectFetch, maxNetworkRetries: 3, totalTimeoutMs: 5000 },
+      }),
+    ).rejects.toMatchObject({ appError: { code: 'E_PROVIDER_BAD_REQUEST' } })
+    expect(redirectCalls).toBe(1)
+
+    let rateLimitCalls = 0
+    const rateLimitFetch = vi.fn(async () => {
+      rateLimitCalls += 1
+      return new Response('rate limited', {
+        status: 429,
+        headers: { 'retry-after': '10' },
+      })
+    }) as unknown as typeof fetch
+    const rlRes = await fetchWithRetryAndTimeout({
+      url: 'https://api.example.com/v1/chat/completions',
+      init: { method: 'POST' },
+      options: { fetchImpl: rateLimitFetch, maxNetworkRetries: 2, totalTimeoutMs: 120 },
+    })
+    rlRes.clearTotalTimeout()
+    expect(rlRes.response.status).toBe(429)
+    expect(rateLimitCalls).toBe(1)
+  })
+
+  it('OpenAI/Anthropic 空正文或仅思考内容（流式与非流式）抛出可重试错误，422 拒绝 response_format 自动降级', async () => {
+    const encoder = new TextEncoder()
+    const makeSse = (chunks: string[]) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(encoder.encode(chunk))
+          controller.close()
+        },
+      })
+    const oaProfile: ModelProfile = {
+      id: 'p-oa',
+      name: 'OpenAI',
+      protocol: 'openai',
+      baseUrl: 'https://api.example.com/v1',
+      model: 'gpt-4o-mini',
+      apiKeyRef: 'ref-oa',
+      contextWindow: 16000,
+      maxOutputTokens: 1024,
+      vision: false,
+      temperature: 0.2,
+      jsonMode: true,
+    }
+    const anthProfile: ModelProfile = {
+      ...oaProfile,
+      id: 'p-anth',
+      protocol: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+    }
+
+    const drain = async (iter: AsyncIterable<unknown>) => {
+      for await (const _d of iter) void _d
+    }
+
+    // 1. OpenAI 非流式空 choices & 纯 reasoning 均抛可重试错
+    const oaEmpty = new OpenAiCompatibleProvider({
+      getApiKey: () => 'sk-test',
+      httpOptions: {
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ choices: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })) as typeof fetch,
+      },
+    })
+    await expect(
+      drain(
+        oaEmpty.stream(
+          {
+            profile: oaProfile,
+            system: 'sys',
+            messages: [{ role: 'user', content: 'hi' }],
+            maxOutputTokens: 128,
+            temperature: 0.2,
+            jsonMode: true,
+            stream: false,
+          },
+          new AbortController().signal,
+        ),
+      ),
+    ).rejects.toMatchObject({ appError: { code: 'E_PROVIDER_TIMEOUT', retryable: true } })
+
+    const oaStreamReasoningOnly = new OpenAiCompatibleProvider({
+      getApiKey: () => 'sk-test',
+      httpOptions: {
+        fetchImpl: (async () =>
+          new Response(
+            makeSse([
+              'data: {"choices":[{"delta":{"reasoning_content":"思考过程"},"finish_reason":null}]}\n\n',
+              'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n',
+              'data: [DONE]\n\n',
+            ]),
+            { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          )) as typeof fetch,
+      },
+    })
+    await expect(
+      drain(
+        oaStreamReasoningOnly.stream(
+          {
+            profile: oaProfile,
+            system: 'sys',
+            messages: [{ role: 'user', content: 'hi' }],
+            maxOutputTokens: 128,
+            temperature: 0.2,
+            jsonMode: true,
+            stream: true,
+          },
+          new AbortController().signal,
+        ),
+      ),
+    ).rejects.toMatchObject({ appError: { code: 'E_PROVIDER_TIMEOUT', retryable: true } })
+
+    const oaNonStreamReasoningOnly = new OpenAiCompatibleProvider({
+      getApiKey: () => 'sk-test',
+      httpOptions: {
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: { role: 'assistant', reasoning_content: '只思考不给正文', content: '' },
+                  finish_reason: 'length',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )) as typeof fetch,
+      },
+    })
+    await expect(
+      drain(
+        oaNonStreamReasoningOnly.stream(
+          {
+            profile: oaProfile,
+            system: 'sys',
+            messages: [{ role: 'user', content: 'hi' }],
+            maxOutputTokens: 128,
+            temperature: 0.2,
+            jsonMode: true,
+            stream: false,
+          },
+          new AbortController().signal,
+        ),
+      ),
+    ).rejects.toMatchObject({ appError: { code: 'E_PROVIDER_TIMEOUT', retryable: true } })
+
+    // 2. OpenAI 422 拒绝 response_format 自动降级重试
+    let calls422 = 0
+    const oa422 = new OpenAiCompatibleProvider({
+      getApiKey: () => 'sk-test',
+      httpOptions: {
+        fetchImpl: (async (_url, init) => {
+          calls422 += 1
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+          if (calls422 === 1) {
+            expect(body.response_format).toBeDefined()
+            return new Response(
+              JSON.stringify({ error: { message: 'response_format json_object not supported' } }),
+              { status: 422, headers: { 'Content-Type': 'application/json' } },
+            )
+          }
+          expect(body.response_format).toBeUndefined()
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: '{"coreMeaning":"ok"}' } }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }) as typeof fetch,
+      },
+    })
+    let out422 = ''
+    for await (const d of oa422.stream(
+      {
+        profile: oaProfile,
+        system: 'sys',
+        messages: [{ role: 'user', content: 'hi' }],
+        maxOutputTokens: 128,
+        temperature: 0.2,
+        jsonMode: true,
+        stream: false,
+      },
+      new AbortController().signal,
+    )) {
+      if (d.type === 'text') out422 += d.text
+    }
+    expect(calls422).toBe(2)
+    expect(out422).toContain('ok')
+
+    // 3. Anthropic 非流式空 content / 纯 thinking 与流式纯 thinking 均抛可重试错
+    const anthEmpty = new AnthropicMessagesProvider({
+      getApiKey: () => 'sk-ant',
+      httpOptions: {
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              content: [{ type: 'thinking', thinking: 'only thinking' }],
+              stop_reason: 'max_tokens',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )) as typeof fetch,
+      },
+    })
+    await expect(
+      drain(
+        anthEmpty.stream(
+          {
+            profile: anthProfile,
+            system: 'sys',
+            messages: [{ role: 'user', content: 'hi' }],
+            maxOutputTokens: 128,
+            temperature: 0.2,
+            jsonMode: false,
+            stream: false,
+          },
+          new AbortController().signal,
+        ),
+      ),
+    ).rejects.toMatchObject({ appError: { code: 'E_PROVIDER_TIMEOUT', retryable: true } })
+
+    const anthStreamThinkingOnly = new AnthropicMessagesProvider({
+      getApiKey: () => 'sk-ant',
+      httpOptions: {
+        fetchImpl: (async () =>
+          new Response(
+            makeSse([
+              'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"thinking..."}}\n\n',
+              'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":50}}\n\n',
+              'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            ]),
+            { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          )) as typeof fetch,
+      },
+    })
+    await expect(
+      drain(
+        anthStreamThinkingOnly.stream(
+          {
+            profile: anthProfile,
+            system: 'sys',
+            messages: [{ role: 'user', content: 'hi' }],
+            maxOutputTokens: 128,
+            temperature: 0.2,
+            jsonMode: false,
+            stream: true,
+          },
+          new AbortController().signal,
+        ),
+      ),
+    ).rejects.toMatchObject({ appError: { code: 'E_PROVIDER_TIMEOUT', retryable: true } })
   })
 })

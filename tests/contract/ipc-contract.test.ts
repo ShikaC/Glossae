@@ -14,7 +14,11 @@ import {
   IPC_INVOKE_REQUEST_SCHEMAS,
   IPC_SEND_PAYLOAD_SCHEMAS,
 } from '@contracts/ipc'
-import { settingsPatchSchema } from '@contracts/settings'
+import {
+  normalizeAcceleratorForCompare,
+  settingsPatchSchema,
+  shortcutSettingsSchema,
+} from '@contracts/settings'
 import { IpcRouter } from '@main/ipc/router'
 
 describe('IPC 通道注册表与发送方白名单契约', () => {
@@ -76,6 +80,27 @@ describe('IPC 通道注册表与发送方白名单契约', () => {
       { senderId: 2, surface: 'capture', isActiveCaptureOwner: false },
     )
     expect(cancelResult.ok).toBe(true)
+
+    // 省略 isActiveCaptureOwner 时按 fail-closed 拒绝，显式 true 放行
+    router.register('capture:ocr', () => null)
+    expect(
+      (
+        await router.dispatch(
+          'capture:ocr',
+          { sessionId: 's1' },
+          { senderId: 9, surface: 'capture' },
+        )
+      ).ok,
+    ).toBe(false)
+    expect(
+      (
+        await router.dispatch(
+          'capture:ocr',
+          { sessionId: 's1' },
+          { senderId: 9, surface: 'capture', isActiveCaptureOwner: true },
+        )
+      ).ok,
+    ).toBe(true)
   })
 })
 
@@ -139,10 +164,52 @@ describe('关键载荷 Zod 组合契约校验', () => {
     ).toBe(false)
   })
 
-  it('draft:purge 限制最多 500 条', () => {
+  it('draft:purge 限制最多 500 条，shortcutSettingsSchema 拒绝冲突与非法快捷键并放行单键功能键', () => {
     const tooMany = Array.from({ length: 501 }, (_, i) => `d-${i}`)
     expect(IPC_INVOKE_REQUEST_SCHEMAS['draft:purge'].safeParse({ draftIds: tooMany }).success).toBe(
       false,
+    )
+
+    expect(
+      shortcutSettingsSchema.safeParse({
+        triggerToolbar: 'CommandOrControl+Shift+E',
+        capture: 'CommandOrControl+Shift+S',
+        closePanel: 'Esc',
+      }).success,
+    ).toBe(true)
+    expect(
+      shortcutSettingsSchema.safeParse({
+        triggerToolbar: 'F12',
+        capture: 'PrintScreen',
+        closePanel: 'Esc',
+      }).success,
+    ).toBe(true)
+    expect(
+      shortcutSettingsSchema.safeParse({
+        triggerToolbar: 'CommandOrControl+Shift+E',
+        capture: 'CmdOrCtrl+Shift+E',
+        closePanel: 'Esc',
+      }).success,
+    ).toBe(false)
+    expect(
+      shortcutSettingsSchema.safeParse({
+        triggerToolbar: 'Shift++',
+        capture: 'CommandOrControl+Shift+S',
+        closePanel: 'Esc',
+      }).success,
+    ).toBe(false)
+    expect(
+      shortcutSettingsSchema.safeParse({
+        triggerToolbar: 'Alt+Dead',
+        capture: 'CommandOrControl+Shift+S',
+        closePanel: 'Esc',
+      }).success,
+    ).toBe(false)
+    expect(normalizeAcceleratorForCompare('CommandOrControl+Shift+G', 'darwin')).toBe(
+      normalizeAcceleratorForCompare('Command+Shift+G', 'darwin'),
+    )
+    expect(normalizeAcceleratorForCompare('CommandOrControl+Shift+G', 'win32')).toBe(
+      normalizeAcceleratorForCompare('Control+Shift+G', 'win32'),
     )
   })
 })

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { computeSearchAndResultPlacement } from '@core/context/placement'
+import { computeRightMiddlePlacement } from '@core/context/placement'
 import {
   BUILTIN_SEARCH_ENGINES,
   pickEffectiveSearchEngine,
@@ -105,79 +105,49 @@ describe('M1b 搜索引擎选择规则（AC-15 / AC-18 / AC-19 / AC-20 / AC-64�
   })
 })
 
-describe('M1b 搜索窗口与结果面板协同定位规则（AC-28）', () => {
+describe('M1b 搜索窗口与结果面板右侧居中协同定位规则', () => {
   const workArea = { x: 0, y: 0, width: 1920, height: 1080 }
   const searchSize = { width: 720, height: 560 }
 
-  it('单独打开搜索窗口时位于工作区完整可见范围内', () => {
-    const placement = computeSearchAndResultPlacement({
-      anchorBounds: { x: 300, y: 200, width: 120, height: 22 },
-      searchSize,
+  it('单独打开搜索窗口时停靠右侧垂直居中且位于工作区完整可见范围内', () => {
+    const pos = computeRightMiddlePlacement({
+      windowSize: searchSize,
       workArea,
-      resultRect: null,
+      siblingRect: null,
     })
 
-    expect(placement.resultPos).toBeUndefined()
-    expect(placement.searchPos.x).toBeGreaterThanOrEqual(workArea.x)
-    expect(placement.searchPos.y).toBeGreaterThanOrEqual(workArea.y)
-    expect(placement.searchPos.x + searchSize.width).toBeLessThanOrEqual(workArea.width)
-    expect(placement.searchPos.y + searchSize.height).toBeLessThanOrEqual(workArea.height)
+    expect(pos.x).toBe(workArea.width - searchSize.width - 20)
+    expect(pos.y).toBe(Math.round((workArea.height - searchSize.height) / 2))
+    expect(pos.x + searchSize.width).toBeLessThanOrEqual(workArea.width)
+    expect(pos.y + searchSize.height).toBeLessThanOrEqual(workArea.height)
   })
 
-  it('结果面板与搜索窗口同显且右侧空间充足时，搜索窗口放在结果面板外侧且不重叠', () => {
-    const resultRect = { x: 400, y: 180, width: 560, height: 440 }
-    const placement = computeSearchAndResultPlacement({
-      anchorBounds: { x: 240, y: 180, width: 100, height: 22 },
-      searchSize,
+  it('结果面板同显且左侧空间充足时，搜索窗口并排置于结果面板左侧且不重叠', () => {
+    const resultRect = { x: 1340, y: 260, width: 560, height: 560 }
+    const pos = computeRightMiddlePlacement({
+      windowSize: searchSize,
       workArea,
-      resultRect,
+      siblingRect: resultRect,
     })
 
-    expect(placement.resultPos).toEqual({ x: 400, y: 180 })
-    const finalSearchRect = { ...placement.searchPos, ...searchSize }
-    const finalResultRect = {
-      ...placement.resultPos!,
-      width: resultRect.width,
-      height: resultRect.height,
-    }
-    expect(rectsOverlap(finalSearchRect, finalResultRect)).toBe(false)
-    expect(finalSearchRect.x).toBeGreaterThan(finalResultRect.x + finalResultRect.width)
-    expect(finalSearchRect.x + finalSearchRect.width).toBeLessThanOrEqual(workArea.width)
-  })
-
-  it('结果面板外侧空间不足时先翻转结果面板再放搜索窗口，仍保持零重叠且完整可见', () => {
-    const resultRect = { x: 1320, y: 180, width: 560, height: 440 }
-    const placement = computeSearchAndResultPlacement({
-      anchorBounds: { x: 1360, y: 180, width: 100, height: 22 },
-      searchSize,
-      workArea,
-      resultRect,
-    })
-
-    const finalSearchRect = { ...placement.searchPos, ...searchSize }
-    const finalResultRect = {
-      ...(placement.resultPos ?? { x: resultRect.x, y: resultRect.y }),
-      width: resultRect.width,
-      height: resultRect.height,
-    }
-    expect(rectsOverlap(finalSearchRect, finalResultRect)).toBe(false)
+    const finalSearchRect = { ...pos, ...searchSize }
+    expect(rectsOverlap(finalSearchRect, resultRect)).toBe(false)
+    expect(finalSearchRect.x + finalSearchRect.width).toBeLessThanOrEqual(resultRect.x)
     expect(finalSearchRect.x).toBeGreaterThanOrEqual(workArea.x)
-    expect(finalSearchRect.x + finalSearchRect.width).toBeLessThanOrEqual(workArea.width)
   })
 
-  it('窄屏极端场景下优先保证搜索窗口完整可见', () => {
+  it('窄屏极端场景下仍将窗口完整夹紧在工作区内', () => {
     const narrowWorkArea = { x: 0, y: 0, width: 1024, height: 768 }
     const resultRect = { x: 400, y: 100, width: 560, height: 440 }
-    const placement = computeSearchAndResultPlacement({
-      anchorBounds: { x: 320, y: 100, width: 80, height: 20 },
-      searchSize,
+    const pos = computeRightMiddlePlacement({
+      windowSize: searchSize,
       workArea: narrowWorkArea,
-      resultRect,
+      siblingRect: resultRect,
     })
 
-    expect(placement.searchPos.x).toBeGreaterThanOrEqual(narrowWorkArea.x)
-    expect(placement.searchPos.x + searchSize.width).toBeLessThanOrEqual(narrowWorkArea.width)
-    expect(placement.searchPos.y).toBeGreaterThanOrEqual(narrowWorkArea.y)
-    expect(placement.searchPos.y + searchSize.height).toBeLessThanOrEqual(narrowWorkArea.height)
+    expect(pos.x).toBeGreaterThanOrEqual(narrowWorkArea.x)
+    expect(pos.x + searchSize.width).toBeLessThanOrEqual(narrowWorkArea.width)
+    expect(pos.y).toBeGreaterThanOrEqual(narrowWorkArea.y)
+    expect(pos.y + searchSize.height).toBeLessThanOrEqual(narrowWorkArea.height)
   })
 })

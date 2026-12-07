@@ -82,6 +82,31 @@ describe('M2 core/capture 多显示器物理坐标与画布拼接布局', () => 
     expect(
       buildSingleDisplayRectFromDip({ x: 10, y: 10, width: 0, height: 20 }, displays[0]!),
     ).toBeNull()
+
+    // 负左/上边界拖拽裁剪后宽高同步缩减，不向右/下多截
+    const display1x: DisplayGeometry = {
+      displayId: 3,
+      bounds: { x: 0, y: 0, width: 1000, height: 800 },
+      workArea: { x: 0, y: 0, width: 1000, height: 800 },
+      dipBounds: { x: 0, y: 0, width: 1000, height: 800 },
+      scaleFactor: 1,
+      isPrimary: true,
+    }
+    expect(
+      buildSingleDisplayRectFromDip({ x: -50, y: -30, width: 150, height: 130 }, display1x)?.rect,
+    ).toEqual({ x: 0, y: 0, width: 100, height: 100 })
+
+    // 重复 displayId 与超大 rect 去重并裁剪至显示器分辨率，避免 OOM 画布
+    const clampedLayout = computeCompositeCanvasLayout(
+      [
+        { displayId: 3, scaleFactor: 1, rect: { x: 0, y: 0, width: 50000, height: 50000 } },
+        { displayId: 3, scaleFactor: 1, rect: { x: 0, y: 0, width: 50000, height: 50000 } },
+      ],
+      [display1x],
+    )
+    expect(clampedLayout?.width).toBe(1000)
+    expect(clampedLayout?.height).toBe(800)
+    expect(clampedLayout?.placements).toHaveLength(1)
   })
 
   it('computeCompositeCanvasLayout 正确计算跨双屏（含负坐标）的拼接总画布与贴图偏移', () => {

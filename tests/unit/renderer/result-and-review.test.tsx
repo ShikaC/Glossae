@@ -1,0 +1,308 @@
+// @vitest-environment jsdom
+import React, { act } from 'react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { SinkReport } from '@contracts/types'
+import { ResultSurface } from '@renderer/surfaces/result/ResultSurface'
+import { ReviewSurface } from '@renderer/surfaces/review/ReviewSurface'
+import {
+  createMockGlossaeBridge,
+  makeDraftView,
+  makeRuntimeConfig,
+  setupRendererDom,
+  type RendererTestHarness,
+} from './_helpers'
+
+let harness: RendererTestHarness
+
+beforeEach(() => {
+  harness = setupRendererDom()
+})
+
+afterEach(async () => {
+  await harness.cleanup()
+})
+
+describe('ResultSurface 与 ReviewSurface 状态隔离回归', () => {
+  it('ResultSurface 在追问开启前立即追平前轮 rAF 逐字推进内容', async () => {
+    const rafQueue: FrameRequestCallback[] = []
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafQueue.push(cb)
+      return rafQueue.length
+    })
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined)
+
+    const { emit } = createMockGlossaeBridge(async (channel) => {
+      if (channel === 'app:getRuntimeConfig') return makeRuntimeConfig()
+      return null
+    })
+
+    await act(async () => {
+      harness.root.render(<ResultSurface />)
+      await Promise.resolve()
+    })
+
+    const longMeaning = '第一轮完整释义内容，包含结尾标记_END_MARKER_1234567890。'
+    await act(async () => {
+      emit('result:open', {
+        requestId: 'req-1',
+        baseRequestId: 'req-1',
+        requestKind: 'first',
+        actionId: 'explain',
+        view: {
+          mode: 'selection',
+          origin: 'selection',
+          selectionPreview: 'Term',
+          hasDocumentText: false,
+          hasImage: false,
+          preparation: 'ready',
+          layers: { l1: false, l2: false, l3: false, l4: false },
+        },
+      })
+      emit('ai:delta', { requestId: 'req-1', type: 'text', text: '{"coreMeaning":"第一轮' })
+      emit('ai:done', {
+        requestId: 'req-1',
+        answer: {
+          title: 'Term',
+          kind: 'term',
+          coreMeaning: longMeaning,
+          keyPoints: [],
+          evidenceSpan: 'Term',
+          confidence: 'high',
+          alternatives: [],
+          domain: null,
+        },
+      })
+      emit('result:open', {
+        requestId: 'req-2',
+        baseRequestId: 'req-1',
+        requestKind: 'followUp',
+        actionId: 'explain',
+        view: {
+          mode: 'selection',
+          origin: 'selection',
+          selectionPreview: 'Term',
+          hasDocumentText: false,
+          hasImage: false,
+          preparation: 'ready',
+          layers: { l1: false, l2: false, l3: false, l4: false },
+        },
+      })
+    })
+    expect(harness.container.textContent).toContain('_END_MARKER_1234567890')
+  })
+
+  it('ResultSurface 追问轮次隔离首轮草稿 sinkStatus 与迟到 draft:create，主动修订入库后展示徽章', async () => {
+    const openedDraftIds: string[] = []
+    const revisionRequestIds: string[] = []
+
+    const { emit } = createMockGlossaeBridge(async (channel, payload) => {
+      if (channel === 'app:getRuntimeConfig') return makeRuntimeConfig()
+      if (channel === 'draft:createRevision') {
+        revisionRequestIds.push((payload as { requestId: string }).requestId)
+        return { draftId: 'draft-rev-2' }
+      }
+      if (channel === 'draft:open') {
+        openedDraftIds.push((payload as { draftId: string }).draftId)
+        return null
+      }
+      return null
+    })
+
+    await act(async () => {
+      harness.root.render(<ResultSurface />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    await act(async () => {
+      emit('result:open', {
+        requestId: 'req-1',
+        requestKind: 'first',
+        actionId: 'explain',
+        view: {
+          origin: 'selection',
+          selectionPreview: 'MCP',
+          contextBadges: [],
+          canLocateSource: false,
+        },
+      })
+      emit('ai:done', {
+        requestId: 'req-1',
+        answer: {
+          title: 'MCP',
+          kind: 'term',
+          coreMeaning: '首轮释义',
+          keyPoints: ['首轮要点'],
+          evidenceSpan: 'MCP',
+          confidence: 'high',
+          alternatives: [],
+          domain: 'AI',
+        },
+      })
+      emit('draft:create', {
+        requestId: 'req-1',
+        draft: makeDraftView('draft-1', 'MCP', 'req-1'),
+      })
+    })
+
+    await act(async () => {
+      emit('result:open', {
+        requestId: 'req-2',
+        baseRequestId: 'req-1',
+        requestKind: 'followUp',
+        actionId: 'explain',
+        view: {
+          origin: 'selection',
+          selectionPreview: 'MCP',
+          contextBadges: [],
+          canLocateSource: false,
+        },
+      })
+      emit('ai:done', {
+        requestId: 'req-2',
+        answer: {
+          title: 'MCP',
+          kind: 'term',
+          coreMeaning: '追问补充后的完整释义',
+          keyPoints: ['追问要点'],
+          evidenceSpan: 'MCP',
+          confidence: 'high',
+          alternatives: [],
+          domain: 'AI',
+        },
+      })
+    })
+
+    const draft1PartialReport: SinkReport = {
+      entryId: 'entry-1',
+      draftId: 'draft-1',
+      updatedAt: '2026-12-06T00:00:50.000Z',
+      results: [
+        {
+          sink: 'jsonl',
+          status: 'ok',
+          attempts: 1,
+          updatedAt: '2026-12-06T00:00:50.000Z',
+          retryQueued: false,
+        },
+        {
+          sink: 'obsidian',
+          status: 'failed',
+          code: 'E_SINK_WRITE_FAILED',
+          attempts: 1,
+          updatedAt: '2026-12-06T00:00:50.000Z',
+          retryQueued: true,
+        },
+      ],
+    }
+    await act(async () => {
+      emit('knowledge:sinkStatus', draft1PartialReport)
+    })
+    expect(harness.container.textContent).not.toContain('重试写入')
+
+    await act(async () => {
+      emit('knowledge:sinkStatus', {
+        entryId: 'entry-1',
+        draftId: 'draft-1',
+        updatedAt: '2026-12-06T00:01:00.000Z',
+        results: [
+          {
+            sink: 'jsonl',
+            status: 'ok',
+            attempts: 1,
+            updatedAt: '2026-12-06T00:01:00.000Z',
+            retryQueued: false,
+          },
+        ],
+      } satisfies SinkReport)
+      emit('draft:create', {
+        requestId: 'req-1',
+        draft: makeDraftView('draft-1', 'MCP', 'req-1'),
+      })
+    })
+
+    expect(harness.container.textContent).not.toContain('已写入知识库')
+    expect(harness.container.textContent).not.toContain('已自动收录至知识库')
+    const updateTermBtn = Array.from(harness.container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('更新术语'),
+    ) as HTMLButtonElement | undefined
+    expect(updateTermBtn).toBeDefined()
+
+    await act(async () => {
+      updateTermBtn!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(revisionRequestIds).toEqual(['req-2'])
+    expect(openedDraftIds).toEqual(['draft-rev-2'])
+
+    await act(async () => {
+      emit('knowledge:sinkStatus', {
+        entryId: 'entry-1',
+        draftId: 'draft-rev-2',
+        updatedAt: '2026-12-06T00:02:00.000Z',
+        results: [
+          {
+            sink: 'jsonl',
+            status: 'ok',
+            attempts: 1,
+            updatedAt: '2026-12-06T00:02:00.000Z',
+            retryQueued: false,
+          },
+        ],
+      } satisfies SinkReport)
+    })
+    expect(harness.container.textContent).toContain('已写入知识库')
+  })
+
+  it('ReviewSurface 切换新草稿失败时清空旧草稿状态防误批', async () => {
+    const draftA = makeDraftView('draft-a', 'OldTermA')
+    const emptyReport: SinkReport = {
+      entryId: 'e-a',
+      draftId: 'draft-a',
+      updatedAt: '2026-12-06T00:00:00.000Z',
+      results: [
+        {
+          sink: 'jsonl',
+          status: 'pending',
+          attempts: 0,
+          updatedAt: '2026-12-06T00:00:00.000Z',
+          retryQueued: false,
+        },
+      ],
+    }
+
+    const { emit } = createMockGlossaeBridge(async (channel, payload) => {
+      if (channel === 'app:getRuntimeConfig') return makeRuntimeConfig()
+      if (channel === 'knowledge:list') return []
+      if (channel === 'draft:get') {
+        const id = (payload as { draftId: string }).draftId
+        if (id === 'draft-a') return draftA
+        throw { code: 'E_DRAFT_NOT_FOUND', message: '草稿 B 已不存在', retryable: false }
+      }
+      if (channel === 'knowledge:getSinkStatus') return emptyReport
+      return null
+    })
+
+    await act(async () => {
+      harness.root.render(<ReviewSurface />)
+      await Promise.resolve()
+    })
+    await act(async () => {
+      emit('draft:init', { draftId: 'draft-a' })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(
+      (harness.container.querySelector('input[aria-label="术语"]') as HTMLInputElement).value,
+    ).toBe('OldTermA')
+
+    await act(async () => {
+      emit('draft:init', { draftId: 'draft-b' })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(harness.container.textContent).toContain('草稿 B 已不存在')
+    expect(harness.container.querySelector('input[aria-label="术语"]')).toBeNull()
+  })
+})

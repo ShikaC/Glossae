@@ -1,11 +1,24 @@
+import http from 'node:http'
 import { describe, expect, it } from 'vitest'
+import { GlossaeError } from '@contracts/errors'
 import { estimateTokens, extractSurroundingFromOcr } from '@core/context/index'
 import {
+  decideTextRoute,
   extractSearchQueryFromContext,
   extractUrlFromSelection,
   splitDocumentIntoSegments,
 } from '@core/routing/index'
-import { SafePageFetchAdapter, isBlockedPrivateHost } from '@main/platform/page-fetch'
+import {
+  SafePageFetchAdapter,
+  assertSafeServiceBaseUrl,
+  assertSafeServiceBaseUrlAsync,
+  decodeHtmlEntities,
+  fetchWithPinnedIp,
+  htmlToCleanMarkdownText,
+  isBlockedIpAddress,
+  isBlockedPrivateHost,
+  isCloudMetadataOrLinkLocalIp,
+} from '@main/platform/page-fetch'
 import { parseDuckDuckGoHtml } from '@main/platform/web-search'
 
 describe('M3 纯核心：长文分段、URL 识别、联网检索关键词与 L2 OCR 定位', () => {
@@ -39,6 +52,21 @@ describe('M3 纯核心：长文分段、URL 识别、联网检索关键词与 L2
       expect(estimateTokens(seg.text)).toBeLessThanOrEqual(220)
       expect(seg.text.trim().length).toBeGreaterThan(0)
     }
+
+    // 无空白超长压缩文本按字符密度下界估算并触发分段路由；硬切保留尾部载荷
+    const minifiedTokens = estimateTokens('a'.repeat(40_000))
+    expect(minifiedTokens).toBeGreaterThanOrEqual(10_000)
+    expect(decideTextRoute(minifiedTokens, 8192, 1024).strategy).not.toBe('direct')
+
+    const tailMarker = 'TAIL_PAYLOAD_MUST_SURVIVE'
+    const hardSplit = splitDocumentIntoSegments(
+      `${' '.repeat(4000)}${'x'.repeat(2500)}${tailMarker}`,
+      400,
+      1200,
+    )
+    expect(hardSplit.length).toBeGreaterThan(1)
+    expect(hardSplit.every((seg) => seg.text.trim().length > 0)).toBe(true)
+    expect(hardSplit.map((seg) => seg.text).join('\n')).toContain(tailMarker)
   })
 
   it('准确识别单条 http/https 链接并拒绝非安全协议与普通长句', () => {
@@ -64,15 +92,48 @@ describe('M3 纯核心：长文分段、URL 识别、联网检索关键词与 L2
     expect(res.directUrls).toContain('https://linux.do')
     expect(res.query).toContain('pebrel.com')
     expect(res.query.length).toBeLessThanOrEqual(180)
+
+    // 纯“联网查证”指令不稀释原选区检索词
+    const verifyRes = extractSearchQueryFromContext({
+      selection: 'WTRENDSHIFT RuSt pebrel.com',
+      instruction: '请联网搜索并核验上述内容，补充准确背景与参考来源。',
+      windowTitle: 'Chrome',
+    })
+    expect(verifyRes.query).toContain('pebrel.com')
+    expect(verifyRes.query).not.toContain('请联网搜索并核验')
+
+    // 裸域名提取排除源码文件后缀、邮箱与代码命名空间
+    const codeCtx = extractSearchQueryFromContext({
+      selection:
+        '请查看 ./deploy.sh、src/main.rs、libssl.so、dev@corp.com、System.io 和 pebrel.com / example.org',
+    })
+    expect(codeCtx.directUrls).toContain('https://pebrel.com')
+    expect(codeCtx.directUrls).toContain('https://example.org')
+    for (const excluded of [
+      'https://deploy.sh',
+      'https://main.rs',
+      'https://libssl.so',
+      'https://corp.com',
+      'https://system.io',
+    ]) {
+      expect(codeCtx.directUrls).not.toContain(excluded)
+    }
   })
 
-  it('从 L2 局部 OCR 文本中按选区锚点提取前后上下文片段', () => {
+  it('从 L2 局部 OCR 文本中按选区锚点提取前后上下文，并正确处理 Emoji 代理对与土耳其语 İ', () => {
     const ocrText =
       '前文背景介绍：在分布式系统中，共识算法用于确保多个副本就状态机日志达成一致。Raft 通过领导者选举与日志复制来简化理解。后文结论：这使得工程实现更容易验证。'
     const surrounding = extractSurroundingFromOcr(ocrText, '共识算法', 40)
     expect(surrounding).toContain('共识算法')
     expect(surrounding).toContain('前文背景介绍')
     expect(surrounding).toContain('Raft')
+
+    expect(
+      extractSurroundingFromOcr('İSTANBUL prefix 🚀🔥target term', 'TARGET TERM', 20),
+    ).toContain('target term')
+    expect(
+      extractSurroundingFromOcr('🚀🔥🚀🔥🚀🔥Target Term trailing text', 'target term', 6),
+    ).toContain('Target Term')
   })
 })
 
@@ -231,5 +292,149 @@ describe('M3 适配器：SafePageFetchAdapter SSRF 守卫、HTML 正文提取与
         })) as unknown as typeof fetch,
     })
     await expect(adapter.fetchUrl('https://example.com/jump')).rejects.toThrow(/内网|本机/)
+
+    // 完整 128 位 IPv6、内嵌 IPv4、NAT64、6to4、Teredo、云元数据与无效 IP 全部 fail-closed 拦截
+    for (const ip of [
+      '::',
+      '::1',
+      '0:0:0:0:0:0:0:1',
+      '::127.0.0.1',
+      '::ffff:169.254.169.254',
+      '::ffff:7f00:0001',
+      '::ffff:0:127.0.0.1',
+      '64:ff9b::10.0.0.1',
+      '64:ff9b:1::127.0.0.1',
+      '2002:7f00:0001::1',
+      '2002:c0a8:0101::1',
+      '2001:0000:4136:e378::1',
+      'fc00::1',
+      'fd12:3456::1',
+      'fe80::1',
+      'fec0::1',
+      'ff02::1',
+      'not-an-ip',
+    ]) {
+      expect(isBlockedIpAddress(ip), `expected ${ip} to be blocked`).toBe(true)
+    }
+    expect(isBlockedIpAddress('2606:4700:4700::1111')).toBe(false)
+    expect(isBlockedIpAddress('1.1.1.1')).toBe(false)
+
+    expect(isCloudMetadataOrLinkLocalIp('8.8.8.8')).toBe(false)
+    for (const metaIp of ['192.0.0.192', '2001:0000::1', '64:ff9b:1::1', 'not-an-ip']) {
+      expect(isCloudMetadataOrLinkLocalIp(metaIp)).toBe(true)
+    }
+
+    for (const badUrl of [
+      'http://[::ffff:169.254.169.254]/latest/meta-data/',
+      'http://metadata.google.internal./computeMetadata/v1/',
+      'http://[fd00:ec2::254]/latest/meta-data/',
+      'http://100.100.100.200/latest/meta-data/',
+      'http://192.0.0.192/opc/v1',
+      'https://api.openai.com/v1#evil',
+      'https://api.openai.com/v1?foo=bar',
+      'https://user:pass@api.openai.com/v1',
+    ]) {
+      expect(() => assertSafeServiceBaseUrl(badUrl)).toThrow(GlossaeError)
+    }
+    expect(() => assertSafeServiceBaseUrl('http://127.0.0.1:11434/v1')).not.toThrow()
+
+    await expect(
+      assertSafeServiceBaseUrlAsync('https://unresolvable.example/v1', 'E_MODEL_PROFILE_INVALID', {
+        dnsLookup: async () => {
+          throw new Error('SERVFAIL')
+        },
+      }),
+    ).rejects.toMatchObject({ appError: { code: 'E_PROVIDER_TIMEOUT' } })
+    await expect(
+      assertSafeServiceBaseUrlAsync('https://empty.example/v1', 'E_MODEL_PROFILE_INVALID', {
+        dnsLookup: async () => [],
+      }),
+    ).rejects.toMatchObject({ appError: { code: 'E_MODEL_PROFILE_INVALID' } })
+  })
+
+  it('HTML 实体解码保护越界码点，块级标签不粘连词元，深嵌套节点安全降级提取', () => {
+    expect(() => decodeHtmlEntities('bad &#99999999; &#x110000; &#xD800; ok')).not.toThrow()
+    expect(decodeHtmlEntities('bad &#99999999; &#x110000; ok')).toBe('bad   ok')
+    expect(decodeHtmlEntities('&amp;#99999999; &amp;lt;')).toBe('&#99999999; &lt;')
+
+    const cleaned = htmlToCleanMarkdownText(
+      '<script>alert(1)</script><!--comment--><p>正文段落内容</p>',
+    )
+    expect(cleaned).toContain('正文段落内容')
+    expect(cleaned).not.toContain('alert(1)')
+
+    const adapter = new SafePageFetchAdapter()
+    const glueRes = adapter.extractFromHtml(
+      '<html><body><div>Intro<p>World</p></div><span>Label</span><div>Value</div></body></html>',
+      'https://example.com/glue',
+    )
+    expect(glueRes.text).not.toContain('IntroWorld')
+    expect(glueRes.text).not.toContain('LabelValue')
+    expect(glueRes.text).toContain('Intro')
+    expect(glueRes.text).toContain('World')
+
+    const deepSiblingHtml = `<html><body><article><p>This article paragraph has more than sixty characters of valid readable content for extraction.</p></article>${'<div>'.repeat(400)}<span>deep</span>${'</div>'.repeat(400)}</body></html>`
+    expect(adapter.extractFromHtml(deepSiblingHtml, 'https://example.com/deep').text).toContain(
+      'more than sixty characters',
+    )
+  })
+
+  it('fetchWithPinnedIp 支持慢速流 Abort 中止、双栈多 IP 顺序回退与 204 无体响应', async () => {
+    const server = http.createServer((req, res) => {
+      if (req.url === '/slow') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.write('<html><body><p>partial streaming body</p>')
+        return
+      }
+      if (req.url === '/no-content') {
+        res.writeHead(204)
+        res.end()
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(
+        '<html><head><title>DualStack</title></head><body><p>双栈回退成功正文</p></body></html>',
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address()
+    const port = typeof addr === 'object' && addr ? addr.port : 0
+
+    try {
+      const slowAdapter = new SafePageFetchAdapter({
+        allowLoopbackForTest: true,
+        timeoutMs: 5000,
+        dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+      })
+      const ac = new AbortController()
+      const timer = setTimeout(() => ac.abort(), 60)
+      await expect(
+        slowAdapter.fetchUrl(`http://pinned-slow.test:${port}/slow`, ac.signal),
+      ).rejects.toThrow()
+      clearTimeout(timer)
+
+      const dualAdapter = new SafePageFetchAdapter({
+        allowLoopbackForTest: true,
+        timeoutMs: 3000,
+        dnsLookup: async () => [
+          { address: '::1', family: 6 },
+          { address: '127.0.0.1', family: 4 },
+        ],
+      })
+      const extracted = await dualAdapter.fetchUrl(`http://dual-stack.test:${port}/ok`)
+      expect(extracted.text).toContain('双栈回退成功正文')
+
+      const resp204 = await fetchWithPinnedIp(
+        new URL(`http://dual-stack.test:${port}/no-content`),
+        { address: '127.0.0.1', family: 4 },
+        {},
+        new AbortController().signal,
+      )
+      expect(resp204.status).toBe(204)
+      expect(resp204.body).toBeNull()
+    } finally {
+      server.closeAllConnections?.()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
   })
 })

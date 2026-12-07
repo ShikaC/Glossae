@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { GlossaeError } from '@contracts/errors'
 import type { ProviderDelta, ProviderPort, SecretPort, WindowPort } from '@core/ports/index'
 import { aggregateModelUsage } from '@core/routing/index'
@@ -31,6 +31,7 @@ describe('模型使用量统计集成测试（持久化、真实 Token 与 IPC�
   const tmpDirs: string[] = []
 
   afterEach(() => {
+    vi.restoreAllMocks()
     while (tmpDirs.length > 0) {
       const dir = tmpDirs.pop()
       if (dir) fs.rmSync(dir, { recursive: true, force: true })
@@ -437,5 +438,33 @@ describe('模型使用量统计集成测试（持久化、真实 Token 与 IPC�
 
     // 3. 联网搜索密文损坏时降级返回 null，不中断主问答流程
     expect(settingsService.getDecryptedWebSearchApiKey()).toBeNull()
+  })
+
+  it('resetProfile 与 resetAll 在写盘失败时回滚内存并抛出 E_STORE_CORRUPT，恢复后正常清零', () => {
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'glossae-usage-fail-'))
+    tmpDirs.push(userDataDir)
+    const usage = new ModelUsageService({ userDataDir })
+    usage.recordSuccess({
+      profileId: 'p-1',
+      promptTokens: 100,
+      completionTokens: 50,
+      estimated: false,
+    })
+    expect(usage.getForProfile('p-1').totalTokens).toBe(150)
+
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementation(() => {
+      throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })
+    })
+    try {
+      expect(() => usage.resetProfile('p-1')).toThrow(GlossaeError)
+      expect(usage.getForProfile('p-1').totalTokens).toBe(150)
+      expect(() => usage.resetAll()).toThrow(GlossaeError)
+      expect(usage.getForProfile('p-1').totalTokens).toBe(150)
+    } finally {
+      spy.mockRestore()
+    }
+
+    usage.resetAll()
+    expect(usage.getForProfile('p-1').totalTokens).toBe(0)
   })
 })
