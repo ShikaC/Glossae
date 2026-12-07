@@ -304,7 +304,7 @@ export class SelectionContextService {
         break
       case 'l4':
         if (prev.mode === 'document' && payload.enabled === false) {
-          throw new GlossaeError('E_CONTEXT_LAYER_LOCKED', '文档模式下 L4 固定启用，无法关闭')
+          throw new GlossaeError('E_CONTEXT_LAYER_LOCKED', '文档模式下正文内容固定启用，无法关闭')
         }
         if (payload.enabled !== undefined) nextLayers.l4 = payload.enabled
         if (payload.documentText !== undefined) nextContext.documentText = payload.documentText
