@@ -21,6 +21,7 @@ asarUnpack:
   - node_modules/@img/**/*
 
 npmRebuild: true
+afterSign: scripts/after-sign.mjs
 
 mac:
   icon: build/icon.icns

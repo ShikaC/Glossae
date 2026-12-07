@@ -939,7 +939,7 @@ export function SettingsSurface({
                     permissions.accessibility !== 'notRequired' && (
                       <button
                         type="button"
-                        className={`${styles.btn} ${styles.btnSm} ${styles.btnPrimary}`}
+                        className={`${styles.btn} ${styles.btnSm}`}
                         onClick={() => void handleRequestPermission('accessibility')}
                       >
                         {t.onboarding.requestPermission}
