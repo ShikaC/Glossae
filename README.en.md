@@ -1,9 +1,10 @@
 # Glossae
 
-**A local-first desktop reading assistant for macOS and Windows** — select text or capture a region in any app to get context-grounded streaming explanations, offline local OCR, hybrid web verification, and curated glossary sync to SQLite & Obsidian.
+**A local-first desktop reading assistant for macOS and Windows** — select text or press Select All in any app for context-grounded explanations, translations, structured summaries, and substantive text polishing, paired with offline local OCR, multilingual prompts, hybrid web verification, and curated glossary sync to SQLite & Obsidian.
 
 [简体中文](README.md) | English
 
+[![Version](https://img.shields.io/badge/Version-0.1.0-2563eb.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20Windows%20x64-informational.svg)](#status)
 [![Stack](https://img.shields.io/badge/Stack-Electron%20%2B%20React%20%2B%20TypeScript-61dafb.svg)](#architecture)
@@ -12,11 +13,13 @@
 
 ## Highlights
 
-- **System-Wide Selection & Context Pipeline (L0–L4)**: Select text in any browser, PDF reader, or editor to trigger **Explain, Translate, Summarize, Summarize Full Document, or Summarize Link** from a floating toolbar. Context layers (selection, source app/window metadata, surrounding local OCR, readable page extraction, and overlapping long-document chunks) are budget-packed automatically, with one-click **Return to Source**.
+- **System-Wide Selection, Select-All Trigger & Multi-Layer Context**: Drag-select text in any browser, PDF reader, or editor—or press `Command+A` (`Ctrl+A` on Windows/Linux) with edit-safe debouncing—to trigger **Explain, Translate, Summarize, Summarize Full Document, Summarize Link, or Polish** from a floating toolbar. Context layers (selection, source app/window metadata, surrounding local OCR, readable page extraction, and overlapping long-document chunks) are budget-packed automatically, browser multi-paragraph selections recover original line breaks cleanly, and answers support one-click **Return to Source**.
+- **Substantive Polishing & Conversational Follow-Ups**: Polish mode returns clean, naturally paragraphed drop-in text (preserving Markdown syntax and fenced code blocks when present), with an inline copy button beneath every reply and automatic `Polish-[Topic]` / `润色-[主要内容]` conversation titles. Follow-up questions and revision requests present brief reasoning and analysis first, then provide the updated version when requested.
+- **Multilingual Answers & 8-Locale Prompt Localization**: Configure an independent **Answer Language** in Settings (`auto` following UI/system locale, 8 built-in locales—`zh-CN`, `zh-TW`, `en-US`, `ja-JP`, `ko-KR`, `fr-FR`, `de-DE`, `es-ES`—plus custom language codes), syncing full prompt constraints across all supported locales.
 - **Multi-Display Screenshot & Offline Local OCR**: Capture across displays with `CommandOrControl+Shift+G` and run in-memory offline OCR via `@gutenye/ocr-node` (PaddleOCR + ONNX Runtime). Supports both direct vision models and editable OCR text channels with automatic fallback and zero capture image disk writes by default.
 - **Isolated Floating Search Window**: Runs in a dedicated `persist:search` partition with customizable search engines, SSRF-guarded Mozilla Readability content extraction, and one-click "Explain Current Page".
 - **BYOK Multi-Protocol AI & Hybrid Web Verification**: Streams from OpenAI-compatible and Anthropic Messages endpoints with `safeStorage`-encrypted API keys. Supports DuckDuckGo (keyless), SearXNG, Tavily, and Brave hybrid web search with collapsible reference sources.
-- **Workspace Archive & Local Glossary / Obsidian Sync**: Review terms in a dedicated review window before persisting strictly in `JSONL → Obsidian → SQLite FTS5` order. Preserves existing Obsidian user frontmatter and content outside managed blocks, and feeds approved personal terms back into future explanations.
+- **Categorized Workspace & Local Glossary / Obsidian Sync**: Filter archived conversations in the workspace sidebar by **All / Explain / Summarize / Translate / Polish / Capture / Chat**. Glossary curation focuses exclusively on **Explain** terms, reviewing entries in a dedicated window before persisting strictly in `JSONL → Obsidian → SQLite FTS5` order, preserving existing Obsidian user frontmatter and content outside managed blocks while feeding approved personal terms back into future explanations.
 
 ## Screenshots
 
@@ -34,18 +37,19 @@
   <tr>
     <td colspan="2" align="center">
       <img src="docs/assets/workspace-knowledge.png" alt="Glossae Workspace & Local Glossary" />
-      <p align="center"><sub>Main Workspace & SQLite FTS5 Glossary Browser with #domain / @site filters and manual entry</sub></p>
+      <p align="center"><sub>Categorized Main Workspace & SQLite FTS5 Glossary Browser with #domain / @site filters and manual entry</sub></p>
     </td>
   </tr>
 </table>
 
 ## Status
 
+- **Current Version**: `0.1.0` (see [CHANGELOG.md](CHANGELOG.md))
 - **Specification Baseline**: [PROJECT-SPEC.md](PROJECT-SPEC.md) (product & architecture baseline)
 - **Verification Coverage**: Core workflows are verified with unit, contract, integration, and real Electron Playwright end-to-end tests.
 - **Platform Verification**:
   - **macOS 14+ (Apple Silicon)**: Local production build, `arm64` packaging, and packaged native module + ONNX OCR smoke verification (`pnpm verify:packaged`) passed.
-  - **Windows 10 22H2+ / Windows 11 (x64)**: Cross-platform implementation and GitHub Actions `build-win` packaging workflow ready; real-device M1-W and M5 sign-off pending.
+  - **Windows 10 22H2+ / Windows 11 (x64)**: Cross-platform implementation and GitHub Actions `build-win` packaging workflow ready; full real-device smoke sign-off pending.
 - **License**: [MIT](LICENSE)
 
 ## Quick Start
@@ -64,7 +68,7 @@ pnpm install
 pnpm dev
 ```
 
-After launch, open Settings to add an OpenAI-compatible or Anthropic model profile and API key.
+After launch, open Settings to add an OpenAI-compatible or Anthropic model profile, API key, and your preferred UI & answer languages.
 
 ## Engineering Commands
 
@@ -74,7 +78,7 @@ pnpm format:check    # Prettier format verification
 pnpm typecheck       # Strict TypeScript checks for node & web targets
 pnpm test            # Vitest unit, contract, and integration test suites
 pnpm build           # Production build via electron-vite (sourcemaps disabled)
-pnpm test:e2e        # Real Electron Playwright end-to-end tests (M0–M4)
+pnpm test:e2e        # Real Electron Playwright end-to-end tests
 pnpm package:mac     # Build macOS arm64 dmg and zip packages
 pnpm package:win     # Build Windows x64 NSIS installer and portable binary
 pnpm verify:packaged # Verify native modules and ONNX OCR inside the packaged app
@@ -87,9 +91,9 @@ Glossae follows a **modular monolith with main-process single authority**, enfor
 
 ```text
 src/
-├── core/        Pure TypeScript domain logic (context budget, segmentation, answer parser, Obsidian merge, review transitions)
+├── core/        Pure TypeScript domain logic (context budget, multilingual prompts, segmentation, answer parser, Obsidian merge, review transitions)
 ├── contracts/   IPC channels, Zod schemas, error taxonomy, and Facade contracts
-├── main/        Electron main-process services, window manager, native adapters (selection/capture/OCR/secrets/SQLite) & AI providers
+├── main/        Electron main-process services, window manager, native adapters (selection/select-all/capture/OCR/secrets/SQLite) & AI providers
 ├── preload/     Minimal sandboxed contextBridge preload layer
 └── renderer/    React 19 multi-surface UI (workspace/settings, toolbar, result panel, search window, capture overlay, review, glossary)
 ```
@@ -97,12 +101,13 @@ src/
 ## Permissions, Privacy & Known Constraints
 
 - **macOS Permissions**:
-  - **Accessibility**: Required for global selection listening.
-  - **Screen Recording**: Required for L2 surrounding-context OCR and region screenshot capture.
+  - **Accessibility**: Required for global selection listening, Select-All trigger, and multi-paragraph structure recovery.
+  - **Screen Recording**: Required for surrounding-context OCR and region screenshot capture.
   - **Automation (AppleEvents)**: Required for reading source app window metadata and returning to the source window.
 - **Privacy Defaults**:
   - Screenshot images and full OCR text are processed in memory and discarded on session close; local conversation archiving stores text only by default (`saveCaptureImages: false`) with `0o600` file permissions and can be disabled or cleared in Settings.
   - Model and search API keys are encrypted via OS `safeStorage` and redacted from logs and non-settings renderer views.
+  - Privacy-excluded apps are enforced at the native selection hook layer with fail-closed protection against simulated copy.
 - **Windows Known Constraint**: Windows code-signing certificates are currently unconfigured, so Microsoft Defender SmartScreen warnings may appear on installation or first launch prior to a signed public release.
 
 ## Development & Acceptance

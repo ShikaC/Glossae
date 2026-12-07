@@ -1,9 +1,10 @@
 # Glossae
 
-**面向 macOS 与 Windows 的本地优先桌面阅读助手** — 划词即解释、多屏截图离线 OCR、混合联网查证，并将审核确认的术语沉淀至本地知识库与 Obsidian。
+**面向 macOS 与 Windows 的本地优先桌面阅读助手** — 划词或全选即刻发起解释、翻译、总结与润色，内置多屏截图离线 OCR、混合联网查证与多语言回答，并将审核确认的术语沉淀至本地知识库与 Obsidian。
 
 简体中文 | [English](README.en.md)
 
+[![Version](https://img.shields.io/badge/Version-0.1.0-2563eb.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20Windows%20x64-informational.svg)](#当前状态)
 [![Stack](https://img.shields.io/badge/Stack-Electron%20%2B%20React%20%2B%20TypeScript-61dafb.svg)](#架构概览)
@@ -12,11 +13,13 @@
 
 ## 核心特性
 
-- **全系统划词与语境绑定（L0–L4）**：在任意浏览器、PDF 阅读器或编辑器中选中文字，通过悬浮工具栏发起**解释、翻译、总结、总结全文或总结链接**；自动按预算组装选区文本、来源应用/窗口标题、周围局部 OCR 语境、网页正文与长文档分段，回答可一键**定位原文**。
+- **全系统划词、全选触发与多层级语境**：在任意浏览器、PDF 阅读器或编辑器中拖选文字，或使用 `Command+A`（Windows/Linux 为 `Ctrl+A`）防抖全选，即可唤起悬浮工具栏发起**解释、翻译、总结、总结全文、总结链接或润色**；自动按预算组装选区文本、来源应用与窗口信息、周边局部 OCR、网页正文与长文档分段，针对浏览器多段选区自动恢复原始段落换行，回答支持一键**定位原文**。
+- **实质性润色与多轮追问**：润色模式直接输出自然分段的完整可复制正文（兼容保留 Markdown 语法与代码块），结果下方提供一键复制图标并自动按 `润色-[主要内容]` 命名归档；追问或提出修改要求时，先展示针对问题的思考与分析过程，再按需给出更新后的完整内容。
+- **多语言回答与 8 语种提示词同步**：在设置中支持单独配置「回答语言」（默认跟随界面/系统语言），内置简体中文、繁體中文、English、日本語、한국어、Français、Deutsch、Español 8 套同步约束提示词，同时支持输入自定义语言代码。
 - **多屏截图与离线本地 OCR**：支持全局快捷键（`CommandOrControl+Shift+G`）跨显示器框选截图，内置纯内存 `@gutenye/ocr-node`（PaddleOCR + ONNX Runtime）离线识别，支持视觉模型直传与可编辑 OCR 文字双通道，非视觉模型自动降级且截图默认零落盘。
-- **悬浮搜索窗与只读正文抓取**：独立 `persist:search` 分区隔离搜索会话，支持多搜索引擎切换、基于 Mozilla Readability 的安全正文抓取（SSRF 内网/回环守卫）与一键“解释当前页面”。
-- **BYOK 多模型与混合联网查证**：原生适配 OpenAI 兼容与 Anthropic Messages 双协议流式输出，API Key 经系统 `safeStorage` 加密存储；支持 DuckDuckGo（免 Key）、SearXNG、Tavily、Brave 混合联网查证，参考来源支持小三角折叠查看。
-- **主窗口工作台与本地知识库 / Obsidian 同步**：左侧统一管理会话留档与待审核词条队列；所有词条经独立审核窗口确认后按 `JSONL → Obsidian → SQLite FTS5` 顺序落盘，完整保留 Obsidian 用户自定义 frontmatter 与托管块外正文，并在后续划词解释时自动回灌个人术语表。
+- **悬浮搜索窗与只读正文抓取**：独立 `persist:search` 分区隔离搜索会话，支持多搜索引擎切换、基于 Mozilla Readability 的安全正文抓取（SSRF 内网/回环守卫）与一键「解释当前页面」。
+- **BYOK 多模型与混合联网查证**：原生适配 OpenAI 兼容与 Anthropic Messages 双协议流式输出，API Key 经系统 `safeStorage` 加密存储；支持 DuckDuckGo（免 Key）、SearXNG、Tavily、Brave 混合联网查证，参考来源支持折叠查看。
+- **主窗口分类工作台与本地知识库 / Obsidian 同步**：左侧会话栏支持按**全部 / 解释 / 总结 / 翻译 / 润色 / 截图 / 对话**分类筛选；术语知识库聚焦收录「解释」动作产生的词条，经独立审核窗口确认后按 `JSONL → Obsidian → SQLite FTS5` 顺序落盘，完整保留 Obsidian 用户自定义 frontmatter 与托管块外正文，并在后续划词解释时自动回灌个人术语表。
 
 ## 界面预览
 
@@ -34,18 +37,19 @@
   <tr>
     <td colspan="2" align="center">
       <img src="docs/assets/workspace-knowledge.png" alt="Glossae 主工作台与本地知识库" />
-      <p align="center"><sub>主窗口会话工作台与 SQLite FTS5 本地术语库（支持 #领域 / @站点 标签筛选与手动录入）</sub></p>
+      <p align="center"><sub>主窗口分类会话工作台与 SQLite FTS5 本地术语库（支持 #领域 / @站点 标签筛选与手动录入）</sub></p>
     </td>
   </tr>
 </table>
 
 ## 当前状态
 
+- **当前版本**：`0.1.0`（详见 [CHANGELOG.md](CHANGELOG.md)）
 - **规格基线**：[PROJECT-SPEC.md](PROJECT-SPEC.md)（产品与架构基线）
 - **验证覆盖**：核心能力覆盖单元、契约、集成及真实 Electron Playwright 端到端验收测试。
 - **双端验证状态**：
   - **macOS 14+（Apple Silicon）**：已完成本地构建、真实 `arm64` 打包及打包态原生模块与 ONNX OCR 推理冒烟（`pnpm verify:packaged`）。
-  - **Windows 10 22H2+ / Windows 11（x64）**：已完成跨平台实现与 GitHub Actions `build-win` 自动打包验证，真机 M1-W 与 M5 完整冒烟待签字归档。
+  - **Windows 10 22H2+ / Windows 11（x64）**：已完成跨平台实现与 GitHub Actions `build-win` 自动打包验证，真机完整冒烟待签字归档。
 - **许可证**：[MIT](LICENSE)
 
 ## 快速开始
@@ -64,7 +68,7 @@ pnpm install
 pnpm dev
 ```
 
-首次启动后，在设置页中添加任意 OpenAI 兼容或 Anthropic 模型配置与 API Key 即可开始使用。
+首次启动后，在设置页中添加任意 OpenAI 兼容或 Anthropic 模型配置与 API Key，并按需选择界面语言与回答语言即可开始使用。
 
 ## 常用工程命令
 
@@ -74,7 +78,7 @@ pnpm format:check    # Prettier 格式检查
 pnpm typecheck       # 主进程与渲染进程双 tsconfig 严格类型检查
 pnpm test            # Vitest 单元测试、契约测试与集成测试
 pnpm build           # electron-vite 生产构建（关闭源映射）
-pnpm test:e2e        # Playwright 真实 Electron 端到端验收测试（M0–M4）
+pnpm test:e2e        # Playwright 真实 Electron 端到端验收测试
 pnpm package:mac     # 构建 macOS arm64 dmg 与 zip 安装产物
 pnpm package:win     # 构建 Windows x64 NSIS 安装包与便携版
 pnpm verify:packaged # 对 release/ 中已打包应用执行原生模块与 OCR ONNX 真实冒烟
@@ -87,9 +91,9 @@ Glossae 采用**模块化单体 + 主进程单一权威**架构，通过 ESLint 
 
 ```text
 src/
-├── core/        纯 TypeScript 领域规则（语境预算、长文分片、回答解析、Obsidian 合并、审核状态机）
+├── core/        纯 TypeScript 领域规则（语境预算、多语种提示词、长文分片、回答解析、Obsidian 合并、审核状态机）
 ├── contracts/   IPC 通道与设置 Zod Schema、错误码、Facade 契约
-├── main/        Electron 主进程服务、窗口管理、原生平台适配（划词/截图/OCR/密钥/SQLite）与模型协议
+├── main/        Electron 主进程服务、窗口管理、原生平台适配（划词/全选/截图/OCR/密钥/SQLite）与模型协议
 ├── preload/     最小受限 contextBridge 预加载桥接
 └── renderer/    React 19 多窗口 UI（主工作台/设置、悬浮工具栏、结果面板、搜索窗、截图层、审核窗、术语库）
 ```
@@ -97,12 +101,13 @@ src/
 ## 平台权限、隐私与已知约束
 
 - **macOS 系统权限**：
-  - **辅助功能（Accessibility）**：用于全局划词监听。
-  - **屏幕录制（Screen Recording）**：用于 L2 选区周围语境 OCR 与截图解释。
-  - **自动化（AppleEvents）**：用于读取来源应用标题并在点击“定位原文”时切回原窗口。
+  - **辅助功能（Accessibility）**：用于全局划词、全选监听与多段结构补读。
+  - **屏幕录制（Screen Recording）**：用于周边局部语境 OCR 与截图解释。
+  - **自动化（AppleEvents）**：用于读取来源应用标题并在点击「定位原文」时切回原窗口。
 - **隐私默认边界**：
   - 截图图像与 OCR 全文默认仅在内存中处理，关闭会话即释放；会话留档默认仅保留纯文本（`saveCaptureImages: false`），落盘文件权限为 `0o600`，可在设置中随时关闭或一键清空。
   - 模型 API Key 与搜索密钥仅保存在本机 `safeStorage` 加密存储中，日志与设置视图严格脱敏。
+  - 隐私排除应用列表实时同步至底层原生钩子，对密码管理器等受保护应用严格跳过划词读取与模拟复制。
 - **Windows 已知约束**：当前尚未配置 Windows 代码签名证书，安装与首次运行可能触发 Microsoft Defender SmartScreen 提示；将在正式公开发布前完成签名接入。
 
 ## 开发与验收流程
