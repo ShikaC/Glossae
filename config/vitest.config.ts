@@ -1,13 +1,16 @@
 import { resolve } from 'node:path'
 import { defineConfig } from 'vitest/config'
 
+const repoRoot = resolve(import.meta.dirname, '..')
+
 export default defineConfig({
+  root: repoRoot,
   resolve: {
     alias: {
-      '@core': resolve('src/core'),
-      '@contracts': resolve('src/contracts'),
-      '@main': resolve('src/main'),
-      '@renderer': resolve('src/renderer'),
+      '@core': resolve(repoRoot, 'src/core'),
+      '@contracts': resolve(repoRoot, 'src/contracts'),
+      '@main': resolve(repoRoot, 'src/main'),
+      '@renderer': resolve(repoRoot, 'src/renderer'),
     },
   },
   test: {

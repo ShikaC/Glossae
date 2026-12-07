@@ -14,7 +14,7 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "baseUrl": ".",
+    "baseUrl": "..",
     "paths": {
       "@core/*": ["src/core/*"],
       "@contracts/*": ["src/contracts/*"],
@@ -22,15 +22,15 @@
     }
   },
   "include": [
-    "electron.vite.config.ts",
-    "vitest.config.ts",
-    "playwright.config.ts",
-    "src/core/**/*",
-    "src/contracts/**/*",
-    "src/main/**/*",
-    "src/preload/**/*",
-    "tests/**/*",
-    "scripts/**/*"
+    "../electron.vite.config.ts",
+    "./vitest.config.ts",
+    "./playwright.config.ts",
+    "../src/core/**/*",
+    "../src/contracts/**/*",
+    "../src/main/**/*",
+    "../src/preload/**/*",
+    "../tests/**/*",
+    "../scripts/**/*"
   ],
-  "exclude": ["tests/**/*.test.tsx", "tests/unit/renderer/**/*"]
+  "exclude": ["../tests/**/*.test.tsx", "../tests/unit/renderer/**/*"]
 }

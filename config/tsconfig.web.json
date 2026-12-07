@@ -13,16 +13,16 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "baseUrl": ".",
+    "baseUrl": "..",
     "paths": {
       "@contracts/*": ["src/contracts/*"],
       "@renderer/*": ["src/renderer/*"]
     }
   },
   "include": [
-    "src/contracts/**/*",
-    "src/renderer/**/*",
-    "tests/**/*.test.tsx",
-    "tests/unit/renderer/**/*"
+    "../src/contracts/**/*",
+    "../src/renderer/**/*",
+    "../tests/**/*.test.tsx",
+    "../tests/unit/renderer/**/*"
   ]
 }
