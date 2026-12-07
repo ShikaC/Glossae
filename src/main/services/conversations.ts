@@ -9,11 +9,12 @@ import type {
 } from '@core/conversations/index'
 import { deriveConversationTitle } from '@core/conversations/index'
 import { stripOcrTextFromAnswer } from '@core/review/transitions'
-import { GlossaeError } from '@contracts/errors'
+import { getErrorMessage, GlossaeError } from '@contracts/errors'
 import type { ConversationTurn } from '@contracts/types'
+import { parseBase64DataUrl } from '../providers/http'
 import type { StructuredLogger } from './logger'
 import type { SettingsService } from './settings'
-import { atomicWriteFileSync, renameWithWinRetrySync } from '../storage/jsonl-store'
+import { atomicWriteFileSync, backupCorruptFileSync } from '../storage/jsonl-store'
 
 /**
  * 本地会话留档持久化服务（单一权威）：
@@ -38,15 +39,14 @@ export interface ConversationArchiveServiceOptions {
   onChanged?: (summaries: ArchivedConversationSummary[]) => void
 }
 
-function parseDataUrl(dataUrl: string): { mime: string; ext: string; buffer: Buffer } | null {
-  const match = /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/i.exec(
-    dataUrl.trim(),
-  )
-  if (!match) return null
-  const mime = match[1]!.toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1]!.toLowerCase()
+function parseImageDataUrl(dataUrl: string): { mime: string; ext: string; buffer: Buffer } | null {
+  const parsed = parseBase64DataUrl(dataUrl)
+  if (!parsed) return null
+  const mime = parsed.mediaType === 'image/jpg' ? 'image/jpeg' : parsed.mediaType
+  if (mime !== 'image/jpeg' && mime !== 'image/png' && mime !== 'image/webp') return null
   const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg'
   try {
-    const buffer = Buffer.from(match[2]!, 'base64')
+    const buffer = Buffer.from(parsed.data, 'base64')
     if (buffer.length === 0) return null
     return { mime, ext, buffer }
   } catch {
@@ -77,6 +77,7 @@ export class ConversationArchiveService {
   private readonly logger?: StructuredLogger
   private readonly onChanged?: (summaries: ArchivedConversationSummary[]) => void
   private records: ArchivedConversationRecord[] = []
+  private loadReadOnly = false
 
   constructor(options: ConversationArchiveServiceOptions) {
     this.filePath = path.join(options.userDataDir, CONVERSATIONS_FILE_NAME)
@@ -162,7 +163,9 @@ export class ConversationArchiveService {
     turn: ArchivedConversationTurn
   }): ArchivedConversationRecord | null {
     const archiveCfg = this.settingsService.getSettingsView().archive
-    if (!archiveCfg.enabled && params.origin !== 'chat') {
+    let existing = this.records.find((r) => r.id === params.conversationId)
+    // 关闭自动留档仅拦截自动新建的非 chat 留档；已在留档中的既有会话允许用户在工作台主动续聊落盘
+    if (!archiveCfg.enabled && params.origin !== 'chat' && !existing) {
       return null
     }
 
@@ -178,8 +181,6 @@ export class ConversationArchiveService {
       turns: rec.turns.map((t) => ({ ...t })),
     }))
     let newlyWrittenAsset: string | undefined
-
-    let existing = this.records.find((r) => r.id === params.conversationId)
 
     if (!existing) {
       const assetName =
@@ -284,7 +285,7 @@ export class ConversationArchiveService {
     target.archivedAt = new Date().toISOString()
     if (!this.persistAtomic()) {
       delete target.archivedAt
-      return false
+      throw new GlossaeError('E_STORE_CORRUPT', '保存会话归档状态失败，请检查本地存储空间与权限')
     }
     this.emitChanged()
     return true
@@ -300,7 +301,7 @@ export class ConversationArchiveService {
     delete target.archivedAt
     if (!this.persistAtomic()) {
       target.archivedAt = prevArchivedAt
-      return false
+      throw new GlossaeError('E_STORE_CORRUPT', '恢复已归档会话失败，请检查本地存储空间与权限')
     }
     this.emitChanged()
     return true
@@ -314,7 +315,7 @@ export class ConversationArchiveService {
     // 先原子落盘索引，确认落盘成功后再物理删除截图资产，避免写盘失败留下失联资产引用
     if (!this.persistAtomic()) {
       this.records = previousRecords
-      return false
+      throw new GlossaeError('E_STORE_CORRUPT', '删除会话失败，请检查本地存储空间与权限')
     }
     if (removed?.captureImageAsset) {
       this.removeAsset(removed.captureImageAsset)
@@ -354,7 +355,7 @@ export class ConversationArchiveService {
     const persisted = this.persistAtomic()
     if (!persisted) {
       this.records = previousRecords
-      return
+      throw new GlossaeError('E_STORE_CORRUPT', '清空历史会话失败，请检查本地存储空间与权限')
     }
 
     for (const asset of assetsToRemove) {
@@ -426,34 +427,16 @@ export class ConversationArchiveService {
   }
 
   private writeAssetFromDataUrl(conversationId: string, dataUrl: string): string | undefined {
-    const parsed = parseDataUrl(dataUrl)
+    const parsed = parseImageDataUrl(dataUrl)
     if (!parsed) return undefined
-    let tmp = ''
     try {
-      fs.mkdirSync(this.assetsDir, { recursive: true, mode: 0o700 })
       const safeId = conversationId.replace(/[^a-zA-Z0-9_-]/g, '')
       const fileName = `${safeId}.${parsed.ext}`
-      const target = path.join(this.assetsDir, fileName)
-      tmp = `${target}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
-      const fd = fs.openSync(tmp, 'w', 0o600)
-      try {
-        fs.writeFileSync(fd, parsed.buffer)
-        fs.fsyncSync(fd)
-      } finally {
-        fs.closeSync(fd)
-      }
-      renameWithWinRetrySync(tmp, target)
+      atomicWriteFileSync(path.join(this.assetsDir, fileName), parsed.buffer)
       return fileName
     } catch (err) {
-      if (tmp && fs.existsSync(tmp)) {
-        try {
-          fs.unlinkSync(tmp)
-        } catch {
-          // ignore cleanup error
-        }
-      }
       this.logger?.warn('conversations', {
-        message: `保存会话截图资产失败: ${err instanceof Error ? err.message : String(err)}`,
+        message: `保存会话截图资产失败: ${getErrorMessage(err)}`,
       })
       return undefined
     }
@@ -487,8 +470,17 @@ export class ConversationArchiveService {
 
   private loadFromDisk(): ArchivedConversationRecord[] {
     if (!fs.existsSync(this.filePath)) return []
+    let raw: string
     try {
-      const raw = fs.readFileSync(this.filePath, 'utf8')
+      raw = fs.readFileSync(this.filePath, 'utf8')
+    } catch (err) {
+      this.loadReadOnly = true
+      this.logger?.warn('conversations', {
+        message: `读取 conversations.json 遭遇文件系统异常，已启用只读保护防止覆写历史会话: ${getErrorMessage(err)}`,
+      })
+      return []
+    }
+    try {
       const parsed = JSON.parse(raw) as Partial<PersistedConversationsPayload>
       if (!parsed || !Array.isArray(parsed.conversations)) return []
       return parsed.conversations
@@ -506,25 +498,24 @@ export class ConversationArchiveService {
           }
         })
     } catch (err) {
-      // 损坏时先备份原文件再初始化为空列表，防止后续写入直接覆盖用户的历史会话
-      try {
-        const ts = new Date().toISOString().replace(/[:.]/g, '-')
-        const backupPath = path.join(
-          path.dirname(this.filePath),
-          `conversations.corrupt-${ts}.json`,
-        )
-        fs.copyFileSync(this.filePath, backupPath)
-      } catch {
-        // 忽略备份失败
+      // 损坏时先备份原文件再初始化为空列表；若备份失败则启用只读保护防止后续写入无备份覆盖历史会话
+      const backedUp = backupCorruptFileSync(this.filePath, 'conversations')
+      if (!backedUp) {
+        this.loadReadOnly = true
       }
       this.logger?.warn('conversations', {
-        message: `读取 conversations.json 失败，已备份原文件并初始化为空列表: ${err instanceof Error ? err.message : String(err)}`,
+        message: backedUp
+          ? `解析 conversations.json 失败，已备份原文件并初始化为空列表: ${getErrorMessage(err)}`
+          : `解析 conversations.json 失败且备份受阻，已启用只读保护并保留原文件: ${getErrorMessage(err)}`,
       })
       return []
     }
   }
 
   private persistAtomic(): boolean {
+    if (this.loadReadOnly) {
+      return false
+    }
     try {
       const sanitized: PersistedConversationsPayload = {
         version: 1,
@@ -542,7 +533,7 @@ export class ConversationArchiveService {
       return true
     } catch (err) {
       this.logger?.warn('conversations', {
-        message: `写入 conversations.json 失败: ${err instanceof Error ? err.message : String(err)}`,
+        message: `写入 conversations.json 失败: ${getErrorMessage(err)}`,
       })
       return false
     }

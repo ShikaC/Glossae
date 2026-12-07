@@ -298,6 +298,7 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
     if (!deps.requestPipeline) {
       throw new GlossaeError('E_REQUEST_STATE', '请求管线尚未初始化')
     }
+    deps.captureService?.cancelPendingExplainLaunch()
     deps.requestPipeline.runToolbarAction(payload)
     return null
   })
@@ -516,8 +517,9 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
   })
 
   router.register('conversations:archive', ({ conversationId }) => {
-    deps.requestPipeline?.cancelWorkspaceChat(conversationId)
+    // 先完成持久化提交再中止对应在途工作台流，避免写盘失败时提前杀死流造成前端单槽死锁
     deps.conversationArchive?.archiveConversation(conversationId)
+    deps.requestPipeline?.cancelWorkspaceChat(conversationId)
     return null
   })
 
@@ -527,24 +529,25 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
   })
 
   router.register('conversations:delete', ({ conversationId }) => {
-    deps.requestPipeline?.cancelWorkspaceChat(conversationId)
     deps.conversationArchive?.deleteConversation(conversationId)
+    deps.requestPipeline?.cancelWorkspaceChat(conversationId)
     return null
   })
 
   router.register('conversations:clear', (payload) => {
     const scope = payload?.scope ?? 'active'
+    const archivedIds =
+      scope === 'archived'
+        ? (deps.conversationArchive?.listSummaries({ archived: true }) ?? []).map((item) => item.id)
+        : []
+    deps.conversationArchive?.clearAll(scope)
     if (scope === 'archived') {
-      const archivedIds = (deps.conversationArchive?.listSummaries({ archived: true }) ?? []).map(
-        (item) => item.id,
-      )
       for (const convId of archivedIds) {
         deps.requestPipeline?.cancelWorkspaceChat(convId)
       }
     } else {
       deps.requestPipeline?.cancelWorkspaceChat()
     }
-    deps.conversationArchive?.clearAll(scope)
     return null
   })
 
@@ -681,6 +684,3 @@ export function createAppIpcRouter(deps: MainIpcDependencies): IpcRouter {
 
   return router
 }
-
-/** 兼容 M0 测试别名导出 */
-export const createM0IpcRouter = createAppIpcRouter

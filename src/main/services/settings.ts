@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { GlossaeError } from '@contracts/errors'
+import { getErrorMessage, GlossaeError } from '@contracts/errors'
 import {
   createDefaultPersistedSettings,
   persistedSettingsSchema,
@@ -19,18 +19,17 @@ import type {
   SettingsPatch,
 } from '@contracts/types'
 import type { SecretPort } from '@core/ports/index'
-import { validateModelProfileInput } from '@core/routing/index'
+import { buildOrderedModelFailoverChain, validateModelProfileInput } from '@core/routing/index'
 import {
   CURRENT_CONFIG_VERSION,
   DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
-  DEFAULT_WEB_SEARCH_SETTINGS,
   extractApiKeyLastFour,
   isValidObsidianFileNameTemplate,
   isValidObsidianRelativeFolder,
 } from '@core/settings/index'
 import type { StructuredLogger } from './logger'
 import { assertSafeServiceBaseUrl } from '../platform/page-fetch'
-import { atomicWriteFileSync } from '../storage/jsonl-store'
+import { atomicWriteFileSync, backupCorruptFileSync } from '../storage/jsonl-store'
 
 /**
  * 设置服务（单一权威）：负责 {userData}/settings.json 的加载、迁移、校验、原子持久化、
@@ -68,6 +67,7 @@ export class SettingsService {
   }) => void
   private readonly onExcludedAppsChanged?: (excludedApps: readonly string[]) => void
   private futureVersionReadOnly = false
+  private loadReadOnly = false
   private state: PersistedSettings
 
   constructor(options: SettingsServiceOptions) {
@@ -126,7 +126,7 @@ export class SettingsService {
     void _secrets
     void _rawProfiles
 
-    const webSearch = rawSearch.webSearch ?? DEFAULT_WEB_SEARCH_SETTINGS
+    const webSearch = rawSearch.webSearch
     const webSearchSecret = webSearch.apiKeyRef ? this.state.secrets[webSearch.apiKeyRef] : null
     const { apiKeyRef: _wsRef, ...webSearchPublic } = webSearch
     void _wsRef
@@ -153,7 +153,7 @@ export class SettingsService {
     const activeProfile = this.state.activeProfileId
       ? this.state.profiles.find((p) => p.id === this.state.activeProfileId)
       : undefined
-    const webSearch = this.state.search.webSearch ?? DEFAULT_WEB_SEARCH_SETTINGS
+    const webSearch = this.state.search.webSearch
 
     return {
       language: this.state.language,
@@ -198,7 +198,7 @@ export class SettingsService {
     } catch (err) {
       this.logger?.warn('settings', {
         code: 'E_PROVIDER_AUTH',
-        message: `模型 ${profile.name} (${profile.id}) 密钥解密失败: ${err instanceof Error ? err.message : String(err)}`,
+        message: `模型 ${profile.name} (${profile.id}) 密钥解密失败: ${getErrorMessage(err)}`,
       })
       throw new GlossaeError(
         'E_PROVIDER_AUTH',
@@ -216,7 +216,7 @@ export class SettingsService {
    * 密文失效时降级返回 null 并记录告警，避免阻塞主 AI 问答流程。
    */
   getDecryptedWebSearchApiKey(): string | null {
-    const ref = this.state.search.webSearch?.apiKeyRef
+    const ref = this.state.search.webSearch.apiKeyRef
     if (!ref) return null
     const record = this.state.secrets[ref]
     if (!record) return null
@@ -225,7 +225,7 @@ export class SettingsService {
     } catch (err) {
       this.logger?.warn('settings', {
         code: 'E_PROVIDER_AUTH',
-        message: `联网搜索 API 密钥解密失败，已降级为空密钥: ${err instanceof Error ? err.message : String(err)}`,
+        message: `联网搜索 API 密钥解密失败，已降级为空密钥: ${getErrorMessage(err)}`,
       })
       return null
     }
@@ -244,11 +244,8 @@ export class SettingsService {
    */
   getFailoverProfiles(): ModelProfile[] {
     const activeId = this.state.activeProfileId
-    if (!activeId) return []
-    const primary = this.state.profiles.find((p) => p.id === activeId)
-    if (!primary) return []
-    const rest = this.state.profiles.filter((p) => p.id !== activeId)
-    return [primary, ...rest]
+    if (!activeId || !this.state.profiles.some((p) => p.id === activeId)) return []
+    return buildOrderedModelFailoverChain(this.state.profiles, activeId)
   }
 
   getProfileById(profileId: string): ModelProfile | null {
@@ -270,7 +267,7 @@ export class SettingsService {
         activeEngineId: engineId,
       },
     }
-    if (!this.futureVersionReadOnly) {
+    if (!this.futureVersionReadOnly && !this.loadReadOnly) {
       this.persistAtomic(nextState)
     }
     this.state = nextState
@@ -334,22 +331,16 @@ export class SettingsService {
         if (!trimmedKey) {
           delete nextSecrets[target.apiKeyRef]
         } else {
-          const lastFour = extractApiKeyLastFour(trimmedKey)
-          if (!lastFour) {
-            delete nextSecrets[target.apiKeyRef]
-          } else {
-            const ciphertext = this.secretPort.encrypt(trimmedKey)
-            nextSecrets[target.apiKeyRef] = {
-              ciphertext,
-              lastFour,
-            }
+          nextSecrets[target.apiKeyRef] = {
+            ciphertext: this.secretPort.encrypt(trimmedKey),
+            lastFour: extractApiKeyLastFour(trimmedKey)!,
           }
         }
       }
     }
 
     // 2.5 合并 search.webSearch 与 webSearchApiKeyWrite（切换供应商未提供新密钥时自动解绑旧密文，防跨商泄露）
-    const existingWebSearch = this.state.search.webSearch ?? DEFAULT_WEB_SEARCH_SETTINGS
+    const existingWebSearch = this.state.search.webSearch
     const nextWebSearch = {
       ...existingWebSearch,
       ...(patch.search?.webSearch ?? {}),
@@ -375,19 +366,11 @@ export class SettingsService {
           nextWebSearch.apiKeyRef = null
         }
       } else {
-        const lastFour = extractApiKeyLastFour(trimmedKey)
-        if (!lastFour) {
-          if (nextWebSearch.apiKeyRef) {
-            delete nextSecrets[nextWebSearch.apiKeyRef]
-            nextWebSearch.apiKeyRef = null
-          }
-        } else {
-          const ref = nextWebSearch.apiKeyRef ?? `websearch_${randomUUID()}`
-          nextWebSearch.apiKeyRef = ref
-          nextSecrets[ref] = {
-            ciphertext: this.secretPort.encrypt(trimmedKey),
-            lastFour,
-          }
+        const ref = nextWebSearch.apiKeyRef ?? `websearch_${randomUUID()}`
+        nextWebSearch.apiKeyRef = ref
+        nextSecrets[ref] = {
+          ciphertext: this.secretPort.encrypt(trimmedKey),
+          lastFour: extractApiKeyLastFour(trimmedKey)!,
         }
       }
     }
@@ -565,8 +548,21 @@ export class SettingsService {
       return defaults
     }
 
+    let rawText: string
     try {
-      const rawText = fs.readFileSync(this.settingsPath, 'utf8')
+      rawText = fs.readFileSync(this.settingsPath, 'utf8')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      // 瞬时文件锁、权限受限或句柄耗尽属于读取 I/O 异常，启用只读保护锁严禁以空白默认值覆写原文件与密钥
+      this.loadReadOnly = true
+      this.logger?.warn('settings', {
+        code: 'E_STORE_CORRUPT',
+        message: `读取 settings.json 遭遇文件系统异常（${code ?? 'IO_ERROR'}），已启用只读保护并在内存回退默认配置`,
+      })
+      return createDefaultPersistedSettings()
+    }
+
+    try {
       const rawJson: unknown = JSON.parse(rawText)
       const rawVersion =
         typeof rawJson === 'object' &&
@@ -611,13 +607,20 @@ export class SettingsService {
           !parsed.data.profiles.some((p) => p.id === parsed.data.activeProfileId)
             ? { ...parsed.data, activeProfileId: parsed.data.profiles[0]?.id ?? null }
             : parsed.data
-        // 如果发生了版本迁移，写回迁移后的最新版
+        // 如果发生了版本迁移，独立捕获回写异常，避免瞬时文件锁或磁盘满导致合法配置与加密密钥被重置
         if (
           typeof rawJson === 'object' &&
           rawJson !== null &&
           (rawJson as Record<string, unknown>).configVersion !== cleanData.configVersion
         ) {
-          this.persistAtomic(cleanData)
+          try {
+            this.persistAtomic(cleanData)
+          } catch (writeErr) {
+            this.logger?.warn('settings', {
+              code: 'E_STORE_CORRUPT',
+              message: `迁移后的 settings.json 写回磁盘失败，已保留内存中已迁移配置与密钥：${writeErr instanceof Error ? writeErr.message : String(writeErr)}`,
+            })
+          }
         }
         return cleanData
       }
@@ -631,6 +634,9 @@ export class SettingsService {
           } catch {
             // 目录只读等写入受阻时保留内存中挽救出的有效配置与密钥
           }
+        } else {
+          // 损坏原文件备份受阻时启用只读保护，防止运行期首次写入无备份覆写原配置与加密密钥
+          this.loadReadOnly = true
         }
         return salvaged
       }
@@ -641,33 +647,30 @@ export class SettingsService {
     const backedUp = this.backupCorruptSettings()
     const defaults = createDefaultPersistedSettings()
     if (backedUp) {
-      this.persistAtomic(defaults)
+      try {
+        this.persistAtomic(defaults)
+      } catch (writeErr) {
+        this.logger?.warn('settings', {
+          code: 'E_STORE_CORRUPT',
+          message: `写入默认 settings.json 失败，已在内存回退默认配置：${writeErr instanceof Error ? writeErr.message : String(writeErr)}`,
+        })
+      }
+    } else {
+      // 损坏原文件备份受阻时启用只读保护，确保后续 settings:update / setActiveSearchEngineIfUnset 遵守保留原文件承诺
+      this.loadReadOnly = true
     }
     return defaults
   }
 
   private backupCorruptSettings(): boolean {
-    try {
-      const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
-      const backupPath = path.join(this.userDataDir, `settings.corrupt-${timestamp}.json`)
-      fs.copyFileSync(this.settingsPath, backupPath)
-      try {
-        fs.chmodSync(backupPath, 0o600)
-      } catch {
-        // ignore chmod error on Windows
-      }
-      this.logger?.warn('settings', {
-        code: 'E_STORE_CORRUPT',
-        message: 'settings.json 校验失败，已备份并重置为默认值',
-      })
-      return true
-    } catch {
-      this.logger?.warn('settings', {
-        code: 'E_STORE_CORRUPT',
-        message: 'settings.json 校验失败且备份受阻，已保留原文件仅在内存回退默认配置',
-      })
-      return false
-    }
+    const backedUp = backupCorruptFileSync(this.settingsPath, 'settings')
+    this.logger?.warn('settings', {
+      code: 'E_STORE_CORRUPT',
+      message: backedUp
+        ? 'settings.json 校验失败，已备份并重置为默认值'
+        : 'settings.json 校验失败且备份受阻，已保留原文件仅在内存回退默认配置',
+    })
+    return backedUp
   }
 
   private persistAtomic(settings: PersistedSettings): void {
@@ -675,6 +678,12 @@ export class SettingsService {
       throw new GlossaeError(
         'E_STORE_CORRUPT',
         '检测到更高版本的 settings.json，为防止降级覆盖已拒绝写入，请升级 Glossae 后再修改设置',
+      )
+    }
+    if (this.loadReadOnly) {
+      throw new GlossaeError(
+        'E_STORE_CORRUPT',
+        '启动读取 settings.json 时发生文件系统异常，为防止覆写原配置与密钥已暂停写入，请检查文件权限后重启',
       )
     }
     const content = `${JSON.stringify(settings, null, 2)}\n`
@@ -687,7 +696,7 @@ export class SettingsService {
       jsonlOk: true,
       draftStoreOk: true,
       sinkRetryOk: true,
-      sqliteEnabled: this.state?.knowledge.sqlite.enabled ?? true,
+      sqliteEnabled: this.state.knowledge.sqlite.enabled,
       sqlitePath: path.join(this.userDataDir, 'glossary.db'),
       indexVersion: 0,
       entryCount: 0,

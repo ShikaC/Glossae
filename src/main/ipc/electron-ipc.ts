@@ -2,6 +2,7 @@ import path from 'node:path'
 import { app, clipboard, dialog, ipcMain, shell } from 'electron'
 import { INVOKE_CHANNELS } from '@contracts/channels'
 import { saveImageDataUrlToFile } from '../platform/capture'
+import { withClipboardLock } from '../platform/window'
 import type { StructuredLogger } from '../services/logger'
 import { isSafeExternalUrl, type WindowManager } from '../windows/manager'
 import type { IpcRouter } from './router'
@@ -53,11 +54,9 @@ export function createElectronIpcPlatformHelpers(windowManager: Pick<WindowManag
       return shell.openExternal(url)
     },
     writeClipboardText: (text: string) => {
-      try {
-        void Promise.resolve(clipboard.writeText(text)).catch(() => undefined)
-      } catch {
-        // ignore clipboard write failures
-      }
+      void withClipboardLock(async () => {
+        await clipboard.writeText(text)
+      }).catch(() => undefined)
     },
     pickDirectory: async (): Promise<string | null> => {
       const parent = windowManager.getWindow('settings')

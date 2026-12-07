@@ -68,6 +68,8 @@ export class SearchService {
   private readonly openExternalUrl: (url: string) => Promise<void>
   private readonly logger?: StructuredLogger
   private state: SearchState = createInitialSearchState()
+  private navSeq = 0
+  private extractSeq = 0
 
   constructor(options: SearchServiceOptions) {
     this.settingsService = options.settingsService
@@ -136,6 +138,8 @@ export class SearchService {
       this.selectionService.dismiss(params.selectionId)
     }
 
+    const seq = ++this.navSeq
+    this.extractSeq += 1
     this.updateState({
       query,
       engineId: picked.engine.id,
@@ -150,7 +154,9 @@ export class SearchService {
     try {
       await this.windowBridge.openAndLoadUrl(targetUrl, anchorBounds)
     } catch (err) {
-      this.updateState({ loading: false, failed: true, reason: 'load' })
+      if (seq === this.navSeq) {
+        this.updateState({ loading: false, failed: true, reason: 'load' })
+      }
       throw err
     }
     this.logger?.info('search', {
@@ -163,6 +169,8 @@ export class SearchService {
    * 恢复或显示搜索窗口（AC-48）：加载会话内 lastUrl，无历史时显示空白起始页，不改变默认引擎。
    */
   async showSearch(): Promise<void> {
+    const seq = ++this.navSeq
+    this.extractSeq += 1
     const currentSelection = this.selectionService.getCurrent()
     const urlToRestore = this.state.lastUrl
 
@@ -190,7 +198,7 @@ export class SearchService {
     try {
       await this.windowBridge.showBlankOrUrl(urlToRestore, currentSelection?.selection.bounds)
     } catch (err) {
-      if (urlToRestore) {
+      if (urlToRestore && seq === this.navSeq) {
         this.updateState({ loading: false, failed: true, reason: 'load' })
       }
       throw err
@@ -249,6 +257,8 @@ export class SearchService {
       })
     }
 
+    const seq = ++this.navSeq
+    this.extractSeq += 1
     const targetUrl = resolveSearchUrl(picked.engine.template, nextQuery)
     this.updateState({
       query: nextQuery,
@@ -264,7 +274,9 @@ export class SearchService {
     try {
       await this.windowBridge.openAndLoadUrl(targetUrl)
     } catch (err) {
-      this.updateState({ loading: false, failed: true, reason: 'load' })
+      if (seq === this.navSeq) {
+        this.updateState({ loading: false, failed: true, reason: 'load' })
+      }
       throw err
     }
   }
@@ -273,6 +285,8 @@ export class SearchService {
    * 导航控制：后退、前进、刷新、停止（AC-44 / AC-48）。
    */
   navigateSearch(action: 'back' | 'forward' | 'reload' | 'stop'): void {
+    this.navSeq += 1
+    this.extractSeq += 1
     if (action === 'stop') {
       this.updateState({ loading: false })
     } else if (action === 'reload') {
@@ -305,6 +319,8 @@ export class SearchService {
    * 关闭搜索窗口：记录 lastUrl、隐藏窗口并释放 WebContentsView（AC-48）。
    */
   closeSearch(): void {
+    this.navSeq += 1
+    this.extractSeq += 1
     const preservedUrl = this.state.url || this.state.lastUrl
     this.updateState({
       loading: false,
@@ -317,7 +333,10 @@ export class SearchService {
    * 清除独立搜索分区数据与当前会话导航历史，保留引擎列表与默认引擎（AC-64）。
    */
   async clearSearchData(): Promise<void> {
+    const seq = ++this.navSeq
+    this.extractSeq += 1
     await this.windowBridge.clearSessionData()
+    if (seq !== this.navSeq) return
     this.state = createInitialSearchState()
     this.windowBridge.broadcastState(this.getState())
     this.logger?.info('search', { message: 'persist:search 会话数据已清除' })
@@ -333,9 +352,11 @@ export class SearchService {
    */
   async extractCurrentPage(action: 'extract' | 'closePreview' = 'extract'): Promise<void> {
     if (action === 'closePreview') {
+      this.extractSeq += 1
       this.windowBridge.setExtractPreviewInset?.(0)
       return
     }
+    const seq = ++this.extractSeq
     const currentUrl = this.state.url || this.state.lastUrl || ''
     const currentTitle = this.state.title || currentUrl
     if (!currentUrl || !this.windowBridge.extractCurrentHtml || !this.pageFetchPort) {
@@ -347,11 +368,13 @@ export class SearchService {
 
     try {
       const snap = await this.windowBridge.extractCurrentHtml()
+      if (seq !== this.extractSeq) return
       const extracted = this.pageFetchPort.extractFromHtml(
         snap.html,
         snap.url || currentUrl,
         snap.title || currentTitle,
       )
+      if (seq !== this.extractSeq) return
       this.windowBridge.setExtractPreviewInset?.(240)
       this.windowBridge.sendExtracted?.({
         title: extracted.title,
@@ -359,6 +382,7 @@ export class SearchService {
         text: extracted.text,
       })
     } catch (err) {
+      if (seq !== this.extractSeq) return
       const appErr =
         err instanceof GlossaeError
           ? err.appError

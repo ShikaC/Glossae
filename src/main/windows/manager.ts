@@ -293,7 +293,14 @@ export class WindowManager {
       }
       if (!app.dock.isVisible()) {
         this.dockLastTransitionAt = Date.now()
-        void app.dock.show()
+        // 追踪异步 app.dock.show() 完成后的真实可见窗口状态，防止唯一窗口在切换期间关闭导致 Dock 残留
+        void Promise.resolve(app.dock.show())
+          .then(() => {
+            if (!this.isQuitting && !this.hasVisibleDockSurface()) {
+              this.syncMacDockVisibility()
+            }
+          })
+          .catch(() => undefined)
       }
       return
     }
@@ -350,6 +357,42 @@ export class WindowManager {
   /**
    * 打开并聚焦主应用窗口（会话工作台 / 知识库 / 待审核 / 设置）。
    */
+  private showAndFocusEntry(entry: ManagedWindowEntry): void {
+    entry.visibleIntent = true
+    if (entry.window.isMinimized()) {
+      entry.window.restore()
+    }
+    if (process.platform === 'darwin') {
+      app.focus({ steal: true })
+    }
+    entry.window.show()
+    entry.window.focus()
+  }
+
+  private getSameDisplaySiblingRect(surface: 'search' | 'result', displayId: number): Rect | null {
+    const entry = this.singleWindows.get(surface)
+    if (!entry || entry.window.isDestroyed() || !entry.window.isVisible()) return null
+    const bounds = entry.window.getBounds()
+    return screen.getDisplayMatching(bounds).id === displayId ? bounds : null
+  }
+
+  private applyFloatingPinBase(win: BrowserWindow, pinned: boolean): void {
+    if (pinned) {
+      if (process.platform === 'darwin') {
+        win.setVisibleOnAllWorkspaces(true, {
+          visibleOnFullScreen: true,
+          skipTransformProcessType: true,
+        })
+      }
+      win.setAlwaysOnTop(true, 'floating')
+    } else {
+      win.setAlwaysOnTop(false)
+      if (process.platform === 'darwin') {
+        win.setVisibleOnAllWorkspaces(false, { skipTransformProcessType: true })
+      }
+    }
+  }
+
   openWorkspace(target?: {
     view?: WorkspaceView
     conversationId?: string
@@ -360,15 +403,7 @@ export class WindowManager {
       this.currentSettingsSection = target.section
     }
     const entry = this.ensureSingleWindow('settings', { show: true })
-    entry.visibleIntent = true
-    if (entry.window.isMinimized()) {
-      entry.window.restore()
-    }
-    if (process.platform === 'darwin') {
-      app.focus({ steal: true })
-    }
-    entry.window.show()
-    entry.window.focus()
+    this.showAndFocusEntry(entry)
     this.sendToEntry(entry, 'workspace:navigate', {
       view,
       ...(target?.conversationId ? { conversationId: target.conversationId } : {}),
@@ -383,15 +418,7 @@ export class WindowManager {
   openSettings(section: SettingsSection = 'general'): BrowserWindow {
     this.currentSettingsSection = section
     const entry = this.ensureSingleWindow('settings', { show: true })
-    entry.visibleIntent = true
-    if (entry.window.isMinimized()) {
-      entry.window.restore()
-    }
-    if (process.platform === 'darwin') {
-      app.focus({ steal: true })
-    }
-    entry.window.show()
-    entry.window.focus()
+    this.showAndFocusEntry(entry)
     this.sendToEntry(entry, 'settings:navigate', { section })
     this.sendToEntry(entry, 'workspace:navigate', { view: 'settings', section })
     return entry.window
@@ -408,15 +435,7 @@ export class WindowManager {
       }
     }
     const entry = this.ensureSingleWindow('knowledge', { show: true })
-    entry.visibleIntent = true
-    if (entry.window.isMinimized()) {
-      entry.window.restore()
-    }
-    if (process.platform === 'darwin') {
-      app.focus({ steal: true })
-    }
-    entry.window.show()
-    entry.window.focus()
+    this.showAndFocusEntry(entry)
     this.sendToEntry(entry, 'knowledge:init', this.currentKnowledgeState)
     return entry.window
   }
@@ -432,15 +451,7 @@ export class WindowManager {
     this.reviewDraftFetched = false
 
     const entry = this.ensureSingleWindow('review', { show: true })
-    entry.visibleIntent = true
-    if (entry.window.isMinimized()) {
-      entry.window.restore()
-    }
-    if (process.platform === 'darwin') {
-      app.focus({ steal: true })
-    }
-    entry.window.show()
-    entry.window.focus()
+    this.showAndFocusEntry(entry)
     // 8.7：审核窗口聚焦时短促前置到结果面板之上
     if (this.resultPinned && !entry.window.isDestroyed()) {
       entry.window.setAlwaysOnTop(true, 'floating')
@@ -459,6 +470,8 @@ export class WindowManager {
    */
   hideReviewWindow(): void {
     this.clearReviewHandshakeTimer()
+    this.currentReviewDraftId = null
+    this.reviewDraftFetched = false
     const entry = this.singleWindows.get('review')
     if (entry && !entry.window.isDestroyed()) {
       entry.visibleIntent = false
@@ -527,23 +540,6 @@ export class WindowManager {
       clearTimeout(this.reviewHandshakeTimer)
       this.reviewHandshakeTimer = null
     }
-  }
-
-  /**
-   * 获取或创建指定表面的窗口骨架（用于 M0 验证与后续里程碑复用）。
-   */
-  openSurfaceSkeleton(surface: Exclude<WindowSurface, 'capture'>): BrowserWindow {
-    const entry = this.ensureSingleWindow(surface, { show: true })
-    if (entry.window.isMinimized()) {
-      entry.window.restore()
-    }
-    if (surface === 'toolbar' || surface === 'result' || surface === 'search') {
-      entry.window.showInactive()
-    } else {
-      entry.window.show()
-      entry.window.focus()
-    }
-    return entry.window
   }
 
   /**
@@ -643,18 +639,8 @@ export class WindowManager {
       if (safeW !== rawW || safeH !== rawH) {
         entry.window.setSize(safeW, safeH, false)
       }
-      const searchEntry = this.singleWindows.get('search')
-      const searchVisible = Boolean(
-        searchEntry && !searchEntry.window.isDestroyed() && searchEntry.window.isVisible(),
-      )
       // 仅当兄弟搜索窗位于同一显示器上时才参与防重叠计算，防止跨屏坐标将结果面板错推至主屏左边缘
-      let sameDisplaySearchRect: Rect | null = null
-      if (searchVisible && searchEntry) {
-        const sb = searchEntry.window.getBounds()
-        if (screen.getDisplayMatching(sb).id === display.id) {
-          sameDisplaySearchRect = sb
-        }
-      }
+      const sameDisplaySearchRect = this.getSameDisplaySiblingRect('search', display.id)
       const pos = computeRightMiddlePlacement({
         windowSize: { width: safeW, height: safeH },
         workArea: display.workArea,
@@ -683,22 +669,7 @@ export class WindowManager {
   }
 
   private applyResultPinnedState(win: BrowserWindow): void {
-    if (this.resultPinned) {
-      if (process.platform === 'darwin') {
-        win.setVisibleOnAllWorkspaces(true, {
-          visibleOnFullScreen: true,
-          skipTransformProcessType: true,
-        })
-        win.setAlwaysOnTop(true, 'floating')
-      } else {
-        win.setAlwaysOnTop(true, 'floating')
-      }
-    } else {
-      win.setAlwaysOnTop(false)
-      if (process.platform === 'darwin') {
-        win.setVisibleOnAllWorkspaces(false, { skipTransformProcessType: true })
-      }
-    }
+    this.applyFloatingPinBase(win, this.resultPinned)
   }
 
   hideResultPanel(): void {
@@ -735,17 +706,7 @@ export class WindowManager {
       x: Math.round(anchor.x),
       y: Math.round(anchor.y),
     })
-    const resultEntry = this.singleWindows.get('result')
-    const resultVisible = Boolean(
-      resultEntry && !resultEntry.window.isDestroyed() && resultEntry.window.isVisible(),
-    )
-    let sameDisplayResultRect: Rect | null = null
-    if (resultVisible && resultEntry) {
-      const rb = resultEntry.window.getBounds()
-      if (screen.getDisplayMatching(rb).id === display.id) {
-        sameDisplayResultRect = rb
-      }
-    }
+    const sameDisplayResultRect = this.getSameDisplaySiblingRect('result', display.id)
 
     if (!win.isVisible()) {
       const remembered = !sameDisplayResultRect
@@ -785,6 +746,7 @@ export class WindowManager {
   hideSearchWindow(): void {
     const entry = this.singleWindows.get('search')
     if (!entry || entry.window.isDestroyed()) return
+    entry.visibleIntent = false
     entry.window.hide()
   }
 
@@ -798,25 +760,15 @@ export class WindowManager {
   }
 
   private applySearchPinnedState(win: BrowserWindow): void {
-    if (this.searchPinned) {
-      if (process.platform === 'darwin') {
-        win.setVisibleOnAllWorkspaces(true, {
-          visibleOnFullScreen: true,
-          skipTransformProcessType: true,
-        })
-        win.setAlwaysOnTop(true, 'floating')
-      } else {
-        win.setAlwaysOnTop(true, 'floating')
-      }
-      // 两者同时置顶时保证结果面板高于搜索窗口
-      const resultEntry = this.singleWindows.get('result')
-      if (this.resultPinned && resultEntry && !resultEntry.window.isDestroyed()) {
+    this.applyFloatingPinBase(win, this.searchPinned)
+    const resultEntry = this.singleWindows.get('result')
+    if (this.resultPinned && resultEntry && !resultEntry.window.isDestroyed()) {
+      if (this.searchPinned) {
+        // 两者同时置顶时保证结果面板高于搜索窗口
         resultEntry.window.setAlwaysOnTop(true, 'pop-up-menu')
-      }
-    } else {
-      win.setAlwaysOnTop(false)
-      if (process.platform === 'darwin') {
-        win.setVisibleOnAllWorkspaces(false, { skipTransformProcessType: true })
+      } else {
+        // 取消搜索窗置顶后，将先前抬升至 pop-up-menu 的结果面板恢复至常规 floating 层级
+        this.applyResultPinnedState(resultEntry.window)
       }
     }
   }
@@ -828,13 +780,11 @@ export class WindowManager {
   private hideUnfocusedSettingsOnMac(): void {
     if (process.platform !== 'darwin' || isE2eHooksRuntime()) return
     const settingsEntry = this.singleWindows.get('settings')
-    if (
-      settingsEntry &&
-      !settingsEntry.window.isDestroyed() &&
-      settingsEntry.window.isVisible() &&
-      !settingsEntry.window.isFocused()
-    ) {
-      settingsEntry.window.hide()
+    if (settingsEntry && !settingsEntry.window.isDestroyed() && !settingsEntry.window.isFocused()) {
+      settingsEntry.visibleIntent = false
+      if (settingsEntry.window.isVisible()) {
+        settingsEntry.window.hide()
+      }
     }
   }
 
@@ -1176,6 +1126,15 @@ export class WindowManager {
       }
     })
 
+    win.webContents.on('render-process-gone', (_event, details) => {
+      this.options.logger?.warn('window', {
+        code: 'E_RENDERER_CRASHED',
+        message: `capture 覆盖层渲染进程异常退出（displayId=${display.displayId}, reason=${details.reason}），立即释放覆盖层`,
+      })
+      this.closeCaptureOverlays()
+      this.onCaptureOverlayDestroyed?.(senderId)
+    })
+
     win.on('closed', () => {
       overlay.pendingSends.length = 0
       this.senderToSurface.delete(senderId)
@@ -1331,7 +1290,7 @@ export class WindowManager {
       ) {
         win.webContents.send('knowledge:init', this.currentKnowledgeState)
       }
-      if (!win.isDestroyed() && surface === 'review') {
+      if (!win.isDestroyed() && surface === 'review' && entry.visibleIntent) {
         const queuedInit = queue.some((m) => m.channel === 'draft:init')
         if (!queuedInit && this.currentReviewDraftId) {
           win.webContents.send('draft:init', { draftId: this.currentReviewDraftId })
@@ -1394,6 +1353,34 @@ export class WindowManager {
         this.syncMacDockVisibility()
       })
     }
+
+    win.webContents.on('render-process-gone', (_event, details) => {
+      this.options.logger?.warn('window', {
+        code: 'E_RENDERER_CRASHED',
+        message: `窗口 ${surface} 渲染进程异常退出（reason=${details.reason}），销毁僵尸窗口以便下次重建`,
+      })
+      entry.pendingSends.length = 0
+      entry.visibleIntent = false
+      this.senderToSurface.delete(senderId)
+      if (this.singleWindows.get(surface) === entry) {
+        this.singleWindows.delete(surface)
+      }
+      if (surface === 'result') {
+        this.onResultWindowClosedByUser?.()
+      } else if (surface === 'search') {
+        this.onSearchWindowClosedByUser?.()
+      } else if (surface === 'review') {
+        this.clearReviewHandshakeTimer()
+        this.currentReviewDraftId = null
+        this.reviewDraftFetched = false
+      }
+      if (!win.isDestroyed()) {
+        win.destroy()
+      }
+      if (MAC_DOCK_VISIBLE_SURFACES.has(surface)) {
+        this.syncMacDockVisibility()
+      }
+    })
 
     win.on('closed', () => {
       entry.pendingSends.length = 0

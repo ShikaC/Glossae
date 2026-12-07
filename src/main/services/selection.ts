@@ -376,7 +376,7 @@ export class SelectionContextService {
   ): boolean {
     if (!win) {
       // 前台窗口信息缺失时仍先检查焦点是否处于 Glossae 自身窗口，避免对自家外壳注入模拟复制
-      return Boolean(this.isOwnWindowFocused?.())
+      return this.isOwnWindowFocused()
     }
     const probe: SelectionSnapshot = {
       id: '__probe__',

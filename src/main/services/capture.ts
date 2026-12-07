@@ -93,6 +93,7 @@ interface ActiveCaptureRecord {
   inFlightOcrKey: string | null
   inFlightOcrPromise?: Promise<string> | null
   enteredResultPanel: boolean
+  explainLaunched?: boolean
   released?: boolean
 }
 
@@ -158,10 +159,18 @@ export class CaptureService {
 
     const seq = ++this.startSeq
 
-    // 开启新截图会话前先关闭旧覆盖层并清理旧会话
-    if (this.active && !this.active.enteredResultPanel) {
-      this.windowBridge.closeOverlays()
-      this.active = null
+    // 开启新截图会话前先关闭旧覆盖层并清理旧会话；
+    // 若旧会话已进入视觉 1500ms 辅助 OCR 竞态窗口但尚未真正发射结果面板，同步标为 released 阻断其延迟复活抢占新会话
+    if (this.active) {
+      if (!this.active.enteredResultPanel) {
+        this.windowBridge.closeOverlays()
+        this.active.released = true
+        this.markSessionReleased(this.active.session.sessionId)
+        this.active = null
+      } else if (!this.active.explainLaunched) {
+        this.active.released = true
+        this.markSessionReleased(this.active.session.sessionId)
+      }
     }
 
     const activeWindow = await this.windowPort.getActiveWindow().catch(() => null)
@@ -297,8 +306,13 @@ export class CaptureService {
         selection.displayRects,
       )
 
-      // 若抓取期间会话被取消、owner 销毁或已有更新的 imageRevision，直接丢弃旧结果
-      if (this.active !== rec || rec.session.imageRevision !== nextImageRev) {
+      // 若抓取期间会话被取消、已进入结果面板、owner 销毁或已有更新的 imageRevision，直接丢弃旧结果
+      if (
+        this.active !== rec ||
+        rec.enteredResultPanel ||
+        rec.released ||
+        rec.session.imageRevision !== nextImageRev
+      ) {
         return
       }
 
@@ -316,8 +330,13 @@ export class CaptureService {
       rec.inFlightCapture = false
 
       await this.windowBridge.setOverlaysVisible(true)
-      // 恢复覆盖层可见后再次确认会话与版本仍有效，避免间隙取消后误推完成事件
-      if (this.active !== rec || rec.session.imageRevision !== nextImageRev) {
+      // 恢复覆盖层可见后再次确认会话与版本仍有效，避免间隙取消或已进入结果面板后误推完成事件
+      if (
+        this.active !== rec ||
+        rec.enteredResultPanel ||
+        rec.released ||
+        rec.session.imageRevision !== nextImageRev
+      ) {
         return
       }
       if (rec.ownerSenderId !== null) {
@@ -328,7 +347,12 @@ export class CaptureService {
         })
       }
     } catch (err) {
-      if (this.active === rec && rec.session.imageRevision === nextImageRev) {
+      if (
+        this.active === rec &&
+        !rec.enteredResultPanel &&
+        !rec.released &&
+        rec.session.imageRevision === nextImageRev
+      ) {
         rec.inFlightCapture = false
         rec.captureLocked = false
         await this.windowBridge.setOverlaysVisible(true)
@@ -380,9 +404,11 @@ export class CaptureService {
     try {
       const recognized = (await ocrPromise).trim()
 
-      // 版本并发保护：OCR 返回时若图片或 OCR 版本已变，静默丢弃迟到结果（AC-62）
+      // 版本并发保护：OCR 返回时若图片/OCR 版本已变、会话已释放或已进入结果面板，静默丢弃迟到结果（AC-62）
       if (
         this.active !== rec ||
+        rec.enteredResultPanel ||
+        rec.released ||
         rec.session.imageRevision !== expectedImageRev ||
         rec.session.ocrRevision !== expectedOcrRev
       ) {
@@ -421,6 +447,8 @@ export class CaptureService {
     } catch (err) {
       if (
         this.active !== rec ||
+        rec.enteredResultPanel ||
+        rec.released ||
         rec.session.imageRevision !== expectedImageRev ||
         rec.session.ocrRevision !== expectedOcrRev
       ) {
@@ -464,6 +492,11 @@ export class CaptureService {
     if (rec.enteredResultPanel) {
       return
     }
+    if (rec.inFlightCapture) {
+      throw new GlossaeError('E_CAPTURE_NOT_READY', '截图画面仍在抓取中，请稍候片刻', {
+        retryable: true,
+      })
+    }
     if (!rec.latestPngDataUrl) {
       throw new GlossaeError('E_CAPTURE_NOT_READY', '当前没有可用的截图图像，请先框选区域', {
         retryable: true,
@@ -499,6 +532,7 @@ export class CaptureService {
       }
       rec.contextDraft = frozenContext
       rec.enteredResultPanel = true
+      rec.explainLaunched = true
       this.windowBridge.closeOverlays()
 
       try {
@@ -604,6 +638,7 @@ export class CaptureService {
     }
 
     try {
+      rec.explainLaunched = true
       this.onExplainLaunch({
         captureSessionId: rec.session.sessionId,
         context: frozenContext,
@@ -669,6 +704,17 @@ export class CaptureService {
     this.active = null
   }
 
+  /**
+   * 外部发起新划词动作或页面解释时，作废尚未真正发射结果面板的在途视觉辅助 OCR 竞态会话，防止延迟复活抢占新会话。
+   */
+  cancelPendingExplainLaunch(): void {
+    if (this.active && this.active.enteredResultPanel && !this.active.explainLaunched) {
+      this.active.released = true
+      this.markSessionReleased(this.active.session.sessionId)
+      this.active = null
+    }
+  }
+
   cancelCapture(sessionId: string): void {
     this.markSessionReleased(sessionId)
     if (this.active && this.active.session.sessionId === sessionId) {
@@ -678,8 +724,10 @@ export class CaptureService {
       this.logger?.info('capture', { message: 'capture session cancelled' })
       return
     }
-    // 幂等清理可能残留的覆盖层
-    this.windowBridge.closeOverlays()
+    // 仅当无活跃新会话时才兜底关闭残留覆盖层，杜绝旧覆盖层迟到的 cancel 误杀新会话
+    if (!this.active) {
+      this.windowBridge.closeOverlays()
+    }
   }
 
   /**

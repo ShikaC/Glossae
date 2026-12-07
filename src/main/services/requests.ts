@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { createAppError, GlossaeError, type AppError } from '@contracts/errors'
+import { createAppError, GlossaeError, type AppError, type ErrorCode } from '@contracts/errors'
 import type {
   AiDeltaPayload,
   AiDonePayload,
@@ -41,14 +41,17 @@ import {
   estimateTokens,
   SELECTION_PREVIEW_MAX_LENGTH,
   sliceByCodePoints,
+  truncateTextHeadTail,
 } from '@core/context/index'
 import type { PageFetchPort, ProviderPort, WebSearchPort, WindowPort } from '@core/ports/index'
 import {
   decideTextRoute,
   extractSearchQueryFromContext,
   extractUrlFromSelection,
+  isHttpOrHttpsUrl,
   splitDocumentIntoSegments,
   type DocumentSegment,
+  type ModelProfile,
 } from '@core/routing/index'
 import { isAbortError } from '../providers/http'
 import type { CaptureExplainLaunchPayload } from './capture'
@@ -550,18 +553,10 @@ export class RequestPipelineService {
       prevCurrent.abortController?.abort()
       prevCurrent.abortController = null
       if (prevRunning) {
-        const partial = extractStreamingCoreMeaning(prevCurrent.rawStreamBuffer) ?? ''
-        const allowCaptureSelection =
-          this.conversation.session.contextSnapshot.origin !== 'capture' ||
-          this.settingsService.getSettingsView().archive.saveCaptureImages
-        const interrupted = buildInterruptedAnswerPlaceholder({
-          actionId: prevCurrent.actionId,
-          title: this.getFallbackTitle(
-            this.conversation.session.contextSnapshot,
-            allowCaptureSelection,
-          ),
-          partialCoreMeaning: partial,
-        })
+        const interrupted = this.buildInterruptedAnswer(
+          prevCurrent,
+          this.conversation.session.contextSnapshot,
+        )
         prevCurrent.answer = interrupted
         prevCurrent.status = 'done'
         if (prevCurrent.readyReceived) {
@@ -647,19 +642,7 @@ export class RequestPipelineService {
     if (record.status === 'requesting' || record.status === 'streaming') {
       record.abortController?.abort()
       record.abortController = null
-      const partial = extractStreamingCoreMeaning(record.rawStreamBuffer) ?? ''
-      const allowCaptureSelection =
-        this.conversation.session.contextSnapshot.origin !== 'capture' ||
-        this.settingsService.getSettingsView().archive.saveCaptureImages
-      const fallbackTitle = this.getFallbackTitle(
-        this.conversation.session.contextSnapshot,
-        allowCaptureSelection,
-      )
-      record.answer = buildInterruptedAnswerPlaceholder({
-        actionId: record.actionId,
-        title: fallbackTitle,
-        partialCoreMeaning: partial,
-      })
+      record.answer = this.buildInterruptedAnswer(record, this.conversation.session.contextSnapshot)
       record.status = 'done'
     }
 
@@ -688,19 +671,10 @@ export class RequestPipelineService {
     record.abortController?.abort()
     record.abortController = null
 
-    const partial = extractStreamingCoreMeaning(record.rawStreamBuffer) ?? ''
-    const allowCaptureSelection =
-      this.conversation.session.contextSnapshot.origin !== 'capture' ||
-      this.settingsService.getSettingsView().archive.saveCaptureImages
-    const fallbackTitle = this.getFallbackTitle(
+    const interruptedAnswer = this.buildInterruptedAnswer(
+      record,
       this.conversation.session.contextSnapshot,
-      allowCaptureSelection,
     )
-    const interruptedAnswer = buildInterruptedAnswerPlaceholder({
-      actionId: record.actionId,
-      title: fallbackTitle,
-      partialCoreMeaning: partial,
-    })
 
     record.answer = interruptedAnswer
     record.status = 'done'
@@ -756,8 +730,11 @@ export class RequestPipelineService {
     record.rawStreamBuffer = ''
     record.error = undefined
     record.answer = undefined
-    // 清理 session.answers 中该轮旧回答，阻止首轮联网重跑期间绕过状态校验并发发起追问
+    // 清理 session.answers 与 historyTurns 中该轮旧回答，阻止首轮联网重跑失败/取消后残留脏历史
     delete this.conversation.session.answers[requestId]
+    this.conversation.historyTurns = this.conversation.historyTurns.filter(
+      (item) => item.requestId !== requestId,
+    )
     record.status = 'requesting'
     void this.executeModelRequest(record)
   }
@@ -910,7 +887,7 @@ export class RequestPipelineService {
 
     if (params.mode === 'openOriginal') {
       const snap = conv.session.contextSnapshot
-      if (snap.layers.l3 && snap.pageUrl && isSafeHttpUrl(snap.pageUrl)) {
+      if (snap.layers.l3 && snap.pageUrl && isHttpOrHttpsUrl(snap.pageUrl)) {
         await this.callbacks.openExternalUrl(snap.pageUrl)
         return { target: 'browser' }
       }
@@ -957,13 +934,7 @@ export class RequestPipelineService {
     const conv = this.conversation
     if (!conv || conv.currentRequestId !== record.requestId) return
 
-    const failoverChain =
-      typeof this.settingsService.getFailoverProfiles === 'function'
-        ? this.settingsService.getFailoverProfiles()
-        : (() => {
-            const active = this.settingsService.getActiveProfile()
-            return active ? [active] : []
-          })()
+    const failoverChain = this.getFailoverChain()
     if (failoverChain.length === 0) {
       const err = createAppError('E_MODEL_PROFILE_INVALID', '当前没有可用的模型档案')
       record.error = err
@@ -981,8 +952,8 @@ export class RequestPipelineService {
 
     const startedAt = Date.now()
     const actionDef = ACTION_REGISTRY[record.actionId]
-    const streamEnabled = settings.streamOutput ?? true
-    const deepThinkingEnabled = settings.deepThinking ?? false
+    const streamEnabled = settings.streamOutput
+    const deepThinkingEnabled = settings.deepThinking
 
     let snapshot = conv.session.contextSnapshot
     let shouldAttachImage = Boolean(
@@ -1140,58 +1111,14 @@ export class RequestPipelineService {
           webSearchCfg.trigger === 'auto')
 
       let useNativeWebSearch = wantsWebSearch && webSearchCfg.mode === 'native'
-      const runBuiltinWebSearch = async (): Promise<WebSourceRef[]> => {
-        if (!this.webSearchPort) return []
-        const { query, directUrls } = extractSearchQueryFromContext({
+      const runBuiltinWebSearch = () =>
+        this.executeBuiltinWebSearch({
           selection: snapshot.selection,
           instruction: record.instruction,
           windowTitle: snapshot.windowTitle,
+          webSearchCfg,
+          signal: abortController.signal,
         })
-        if (!query && directUrls.length === 0) return []
-
-        const collected: WebSourceRef[] = []
-        if (query) {
-          try {
-            const searched = await this.webSearchPort.search(query, {
-              provider: webSearchCfg.provider,
-              maxResults: webSearchCfg.maxResults,
-              searxngBaseUrl: webSearchCfg.searxngBaseUrl,
-              apiKey: this.getWebSearchApiKey?.() ?? null,
-              signal: abortController.signal,
-            })
-            collected.push(...searched)
-          } catch {
-            if (abortController.signal.aborted) return []
-            // 尝试下方官网直抓兜底；若最终仍无来源则标记 webSearchFailed
-          }
-        }
-
-        if (abortController.signal.aborted) return []
-
-        // 若选区/OCR 中含明确域名（如网站标题贴图里的 pebrel.com），顺带安全抓取首条官网简介
-        if (directUrls.length > 0 && this.pageFetchPort) {
-          const primaryDirectUrl = directUrls[0]!
-          const alreadyListed = collected.some((item) => item.url.startsWith(primaryDirectUrl))
-          if (!alreadyListed) {
-            try {
-              const page = await this.pageFetchPort.fetchUrl(
-                primaryDirectUrl,
-                abortController.signal,
-              )
-              collected.unshift({
-                title: page.title || primaryDirectUrl,
-                url: page.url || primaryDirectUrl,
-                snippet: sliceByCodePoints(page.text.replace(/\s+/g, ' '), 300),
-                ...(page.siteName ? { siteName: page.siteName } : {}),
-              })
-            } catch {
-              // 官网直抓失败不阻塞主流程
-            }
-          }
-        }
-
-        return collected.slice(0, webSearchCfg.maxResults)
-      }
 
       if (wantsWebSearch && !useNativeWebSearch) {
         const fetchedSources = await runBuiltinWebSearch()
@@ -1216,6 +1143,7 @@ export class RequestPipelineService {
           : []
 
       let emittedStreamDelta = false
+      let emittedProgressDelta = false
 
       const runSingleProviderPass = async (passParams: {
         passSnapshot: ContextSnapshot
@@ -1315,7 +1243,7 @@ export class RequestPipelineService {
             if (reasoningStartedAt !== null && reasoningEndedAt === null) {
               reasoningEndedAt = Date.now()
             }
-            if (typeof delta.text === 'string' && record.rawStreamBuffer.length < 512 * 1024) {
+            if (record.rawStreamBuffer.length < 512 * 1024) {
               record.rawStreamBuffer += delta.text.slice(
                 0,
                 512 * 1024 - record.rawStreamBuffer.length,
@@ -1346,7 +1274,7 @@ export class RequestPipelineService {
             if (firstChunkMs === null) firstChunkMs = nowTs - startedAt
             if (reasoningStartedAt === null) reasoningStartedAt = nowTs
             reasoningEndedAt = nowTs
-            if (typeof delta.text === 'string' && reasoningChars.length < 512 * 1024) {
+            if (reasoningChars.length < 512 * 1024) {
               reasoningChars += delta.text.slice(0, 512 * 1024 - reasoningChars.length)
             }
             if (streamEnabled) {
@@ -1466,14 +1394,9 @@ export class RequestPipelineService {
             if (candidateIndex + 1 < failoverChain.length) {
               continue
             }
-            const summaryLines = failedAttempts.map(
-              (item, idx) => `${idx + 1}) ${item.name} (${item.model})：${item.message}`,
-            )
-            throw new GlossaeError(
-              'E_PROVIDER_BAD_REQUEST',
-              `所有已配置模型均调用失败：\n${summaryLines.join('\n')}`,
-              { retryable: failedAttempts.some((item) => item.retryable) },
-            )
+            // 本地非视觉 OCR 前置校验未实际调用远端 API，不计入该档案的网络调用失败次数
+            enteredModelPhase = false
+            throw buildAllModelsFailedError('E_PROVIDER_BAD_REQUEST', failedAttempts)
           }
           const normalizedFallback = fallbackOcr.trim()
           candidateCaptureOcrText = normalizedFallback
@@ -1534,6 +1457,9 @@ export class RequestPipelineService {
               translationTargetLanguage: settings.translationTargetLanguage,
               signal: abortController.signal,
               mapUsage: candidateMapUsage,
+              onProgressEmitted: () => {
+                emittedProgressDelta = true
+              },
             })
             if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) {
               return
@@ -1704,6 +1630,7 @@ export class RequestPipelineService {
             !this.isCurrentRequest(record.requestId) ||
             record.rawStreamBuffer.length > 0 ||
             emittedStreamDelta ||
+            emittedProgressDelta ||
             !hasNextCandidate
           ) {
             if (partialUsage && !abortController.signal.aborted) {
@@ -1724,15 +1651,7 @@ export class RequestPipelineService {
                 candidateErr instanceof GlossaeError
                   ? candidateErr.appError.code
                   : 'E_PROVIDER_TIMEOUT'
-              const finalRetryable = failedAttempts.some((item) => item.retryable)
-              const summaryLines = failedAttempts.map(
-                (item, idx) => `${idx + 1}) ${item.name} (${item.model})：${item.message}`,
-              )
-              const summaryErr = new GlossaeError(
-                finalCode,
-                `所有已配置模型均调用失败：\n${summaryLines.join('\n')}`,
-                { retryable: finalRetryable },
-              )
+              const summaryErr = buildAllModelsFailedError(finalCode, failedAttempts)
               if (partialUsage) {
                 ;(summaryErr as Error & { __partialUsage?: typeof partialUsage }).__partialUsage =
                   partialUsage
@@ -1873,9 +1792,12 @@ export class RequestPipelineService {
         role: 'assistant',
         content: assistantSummary,
       })
-      // 有界裁剪内存对话历史（保留最近 20 轮 / 40 条消息）
+      // 有界裁剪内存对话历史（保留最近 20 轮，并确保结果面板历史首位始终为 assistant 维持角色交替不变量）
       if (conv.historyTurns.length > 40) {
         conv.historyTurns = conv.historyTurns.slice(-40)
+        while (conv.historyTurns.length > 0 && conv.historyTurns[0]!.role !== 'assistant') {
+          conv.historyTurns.shift()
+        }
       }
 
       this.usageService?.recordSuccess({
@@ -1985,9 +1907,8 @@ export class RequestPipelineService {
 
           // 若用户开启“高置信度自动写入术语库”，仅针对普通选区中的全新术语/短语 explain 词条
           // （非文档模式、非降级、通过原文校验、未命中已有人工词条）自动入库
-          const autoApproveEnabled = Boolean(
-            this.settingsService.getSettingsView().knowledge?.autoApproveHighConfidence,
-          )
+          const autoApproveEnabled =
+            this.settingsService.getSettingsView().knowledge.autoApproveHighConfidence
           const isAutoApprovableKind =
             autoDraft.answer.kind === 'term' || autoDraft.answer.kind === 'phrase'
           if (
@@ -2136,6 +2057,7 @@ export class RequestPipelineService {
       totalTokens: number
       estimated: boolean
     }
+    onProgressEmitted?: () => void
   }): Promise<Array<{ index: number; heading?: string; summary: string }>> {
     const total = params.segments.length
     const results: Array<{ index: number; heading?: string; summary: string }> = new Array(total)
@@ -2215,6 +2137,7 @@ export class RequestPipelineService {
           summary: summary.trim() || sliceByCodePoints(segment.text, 240),
         }
         completed += 1
+        params.onProgressEmitted?.()
         this.callbacks.sendAiDelta({
           requestId: params.record.requestId,
           type: 'progress',
@@ -2275,7 +2198,16 @@ export class RequestPipelineService {
         retryKind: 'model',
         message: '发起一次模型 JSON 修复重试',
       })
-      const repairPrompt = buildSchemaRepairPrompt(record.rawStreamBuffer)
+      // 按模型可用上下文窗口以 token 预算精确头尾截断原始流缓冲，并显式关闭深度思考，防止中文超长输出击穿小窗口或长时间假死
+      const maxSchemaRepairTokens = Math.max(
+        600,
+        Math.floor((profile.contextWindow - profile.maxOutputTokens) * 0.55),
+      )
+      const boundedRawForRepair =
+        estimateTokens(record.rawStreamBuffer) > maxSchemaRepairTokens
+          ? truncateTextHeadTail(record.rawStreamBuffer, maxSchemaRepairTokens)
+          : record.rawStreamBuffer
+      const repairPrompt = buildSchemaRepairPrompt(boundedRawForRepair)
       const repairedRaw = await this.collectStreamText(
         {
           profile,
@@ -2284,6 +2216,7 @@ export class RequestPipelineService {
           maxOutputTokens: profile.maxOutputTokens,
           temperature: 0,
           jsonMode: profile.jsonMode,
+          deepThinking: false,
           sessionId: record.baseRequestId,
         },
         signal,
@@ -2357,9 +2290,8 @@ export class RequestPipelineService {
           corpus.push(source)
           usedRepairTokens += sourceTokens
         } else {
-          // 按估算比例安全截断超长正文，避免证据修复请求击穿模型上下文窗口
-          const maxChars = Math.max(200, Math.floor(remainingTokens * 2.5))
-          corpus.push(sliceByCodePoints(source, maxChars))
+          // 按 token 预算精确头尾截断超长正文（兼容中文高 token 密度），避免证据修复请求击穿模型上下文窗口
+          corpus.push(truncateTextHeadTail(source, remainingTokens))
           break
         }
       }
@@ -2375,6 +2307,7 @@ export class RequestPipelineService {
           maxOutputTokens: profile.maxOutputTokens,
           temperature: 0,
           jsonMode: profile.jsonMode,
+          deepThinking: false,
           sessionId: record.baseRequestId,
         },
         signal,
@@ -2421,13 +2354,13 @@ export class RequestPipelineService {
         req.deepThinking === undefined
           ? {
               ...req,
-              deepThinking: this.settingsService.getSettingsView().deepThinking ?? false,
+              deepThinking: this.settingsService.getSettingsView().deepThinking,
             }
           : req
       for await (const delta of this.providerPort.stream(effectiveReq, signal)) {
         if (signal.aborted) break
         if (delta.type === 'text') {
-          if (typeof delta.text === 'string' && out.length < 512 * 1024) {
+          if (out.length < 512 * 1024) {
             out += delta.text.slice(0, 512 * 1024 - out.length)
           }
         } else if (delta.type === 'usage') {
@@ -2593,13 +2526,7 @@ export class RequestPipelineService {
     abortController: AbortController
   }): Promise<void> {
     const { abortController, conversationId, requestId, instruction } = params
-    const failoverChain =
-      typeof this.settingsService.getFailoverProfiles === 'function'
-        ? this.settingsService.getFailoverProfiles()
-        : (() => {
-            const active = this.settingsService.getActiveProfile()
-            return active ? [active] : []
-          })()
+    const failoverChain = this.getFailoverChain()
     if (failoverChain.length === 0 || !this.conversationArchive) {
       if (this.activeWorkspaceChat?.requestId === requestId) {
         this.activeWorkspaceChat = null
@@ -2615,8 +2542,8 @@ export class RequestPipelineService {
     let profile = failoverChain[0]!
 
     const settings = this.settingsService.getSettingsView()
-    const streamEnabled = settings.streamOutput ?? true
-    const deepThinkingEnabled = settings.deepThinking ?? false
+    const streamEnabled = settings.streamOutput
+    const deepThinkingEnabled = settings.deepThinking
     const startedAt = Date.now()
     let enteredModelPhase = false
     let recordedSuccess = false
@@ -2634,22 +2561,26 @@ export class RequestPipelineService {
     try {
       const historyTurns = this.conversationArchive.getHistoryTurnsForModel(conversationId)
       const isFirstTurn = params.record.turns.length === 0
+      const persistedDocText = params.record.documentText?.trim() ?? ''
+      const hasPersistedDoc = persistedDocText.length > 0
+      const persistedImageDataUrl = params.record.captureImageDataUrl?.trim() || null
       const baseSelection =
         params.record.selectionText?.trim() || params.record.ocrText?.trim() || instruction
       const snapshot: ContextSnapshot = {
         id: randomUUID(),
         selection: baseSelection,
-        mode: 'selection',
+        mode: hasPersistedDoc ? 'document' : 'selection',
         origin: params.record.origin === 'chat' ? 'selection' : params.record.origin,
         ...(params.record.sourceApp ? { sourceApp: params.record.sourceApp } : {}),
         ...(params.record.windowTitle ? { windowTitle: params.record.windowTitle } : {}),
         ...(params.record.pageUrl ? { pageUrl: params.record.pageUrl } : {}),
+        ...(hasPersistedDoc ? { documentText: persistedDocText } : {}),
         budgetTokens: settings.context.budgetTokens,
         layers: {
           l1: Boolean(params.record.windowTitle),
           l2: false,
           l3: Boolean(params.record.pageUrl),
-          l4: false,
+          l4: hasPersistedDoc,
         },
         capturedAt: new Date().toISOString(),
       }
@@ -2662,52 +2593,14 @@ export class RequestPipelineService {
           webSearchCfg.trigger === 'auto')
       let useNativeWebSearch = wantsWebSearch && webSearchCfg.mode === 'native'
 
-      const runBuiltinSearch = async (): Promise<WebSourceRef[]> => {
-        if (!this.webSearchPort) return []
-        const { query, directUrls } = extractSearchQueryFromContext({
+      const runBuiltinSearch = () =>
+        this.executeBuiltinWebSearch({
           selection: params.record.selectionText || params.record.ocrText || '',
           instruction,
           windowTitle: params.record.windowTitle,
+          webSearchCfg,
+          signal: abortController.signal,
         })
-        if (!query && directUrls.length === 0) return []
-        const collected: WebSourceRef[] = []
-        if (query) {
-          try {
-            const searched = await this.webSearchPort.search(query, {
-              provider: webSearchCfg.provider,
-              maxResults: webSearchCfg.maxResults,
-              searxngBaseUrl: webSearchCfg.searxngBaseUrl,
-              apiKey: this.getWebSearchApiKey?.() ?? null,
-              signal: abortController.signal,
-            })
-            collected.push(...searched)
-          } catch {
-            if (abortController.signal.aborted) return []
-            // 尝试下方官网直抓兜底
-          }
-        }
-        if (abortController.signal.aborted) return []
-        if (directUrls.length > 0 && this.pageFetchPort) {
-          const primaryDirectUrl = directUrls[0]!
-          if (!collected.some((item) => item.url.startsWith(primaryDirectUrl))) {
-            try {
-              const page = await this.pageFetchPort.fetchUrl(
-                primaryDirectUrl,
-                abortController.signal,
-              )
-              collected.unshift({
-                title: page.title || primaryDirectUrl,
-                url: page.url || primaryDirectUrl,
-                snippet: sliceByCodePoints(page.text.replace(/\s+/g, ' '), 300),
-                ...(page.siteName ? { siteName: page.siteName } : {}),
-              })
-            } catch {
-              // 官网直抓失败不阻塞主流程
-            }
-          }
-        }
-        return collected.slice(0, webSearchCfg.maxResults)
-      }
 
       if (wantsWebSearch && !useNativeWebSearch) {
         const fetched = await runBuiltinSearch()
@@ -2718,14 +2611,16 @@ export class RequestPipelineService {
 
       let streamedAnyText = false
       const runPass = async (nativeFlag: boolean, sources: WebSourceRef[]) => {
+        // 按当前候选模型能力动态决定是否附带留档截图，避免视觉主模型故障转移至纯文本备选模型时传图触发 400
+        const attachWorkspaceImage = Boolean(persistedImageDataUrl && profile.vision)
         const prompt = buildActionPrompt({
           actionId: 'explain',
           context: snapshot,
           translationTargetLanguage: settings.translationTargetLanguage,
           instruction,
           history: historyTurns.length > 0 ? historyTurns : undefined,
-          includeDocumentText: false,
-          hasAttachedImage: false,
+          includeDocumentText: hasPersistedDoc,
+          hasAttachedImage: attachWorkspaceImage,
           maxInputTokens: Math.max(1024, profile.contextWindow - profile.maxOutputTokens),
           ...(sources.length > 0 ? { webSources: sources } : {}),
         })
@@ -2751,6 +2646,9 @@ export class RequestPipelineService {
             jsonMode: profile.jsonMode,
             stream: streamEnabled,
             deepThinking: deepThinkingEnabled,
+            ...(attachWorkspaceImage && persistedImageDataUrl
+              ? { imageDataUrl: persistedImageDataUrl }
+              : {}),
             ...(nativeFlag ? { enableNativeWebSearch: true } : {}),
             sessionId: conversationId,
           },
@@ -2879,15 +2777,7 @@ export class RequestPipelineService {
                 candidateErr instanceof GlossaeError
                   ? candidateErr.appError.code
                   : 'E_PROVIDER_TIMEOUT'
-              const finalRetryable = workspaceFailedAttempts.some((item) => item.retryable)
-              const summaryLines = workspaceFailedAttempts.map(
-                (item, idx) => `${idx + 1}) ${item.name} (${item.model})：${item.message}`,
-              )
-              throw new GlossaeError(
-                finalCode,
-                `所有已配置模型均调用失败：\n${summaryLines.join('\n')}`,
-                { retryable: finalRetryable },
-              )
+              throw buildAllModelsFailedError(finalCode, workspaceFailedAttempts)
             }
             throw candidateErr
           }
@@ -2944,7 +2834,7 @@ export class RequestPipelineService {
         profileId: profile.id,
         promptTokens,
         completionTokens,
-        totalTokens: promptTokens + completionTokens,
+        totalTokens: Math.max(promptTokens + completionTokens, passResult.usage.totalTokens),
         estimated: estimatedUsage,
       })
       recordedSuccess = true
@@ -3047,6 +2937,95 @@ export class RequestPipelineService {
     }
   }
 
+  private getFailoverChain(): ModelProfile[] {
+    if (this.settingsService.getFailoverProfiles) {
+      return this.settingsService.getFailoverProfiles()
+    }
+    const active = this.settingsService.getActiveProfile()
+    return active ? [active] : []
+  }
+
+  private buildInterruptedAnswer(
+    record: ManagedRequestRecord,
+    snapshot: ContextSnapshot,
+  ): AnswerPayload {
+    const partial = extractStreamingCoreMeaning(record.rawStreamBuffer) ?? ''
+    const allowCaptureSelection =
+      snapshot.origin !== 'capture' ||
+      this.settingsService.getSettingsView().archive.saveCaptureImages
+    return buildInterruptedAnswerPlaceholder({
+      actionId: record.actionId,
+      title: this.getFallbackTitle(snapshot, allowCaptureSelection),
+      partialCoreMeaning: partial,
+    })
+  }
+
+  private async executeBuiltinWebSearch(params: {
+    selection: string
+    instruction?: string
+    windowTitle?: string
+    webSearchCfg: {
+      provider: 'duckduckgo' | 'searxng' | 'tavily' | 'brave'
+      maxResults: number
+      searxngBaseUrl: string
+    }
+    signal: AbortSignal
+  }): Promise<WebSourceRef[]> {
+    if (!this.webSearchPort) return []
+    const { query, directUrls } = extractSearchQueryFromContext({
+      selection: params.selection,
+      instruction: params.instruction,
+      windowTitle: params.windowTitle,
+    })
+    if (!query && directUrls.length === 0) return []
+
+    const collected: WebSourceRef[] = []
+    if (query) {
+      try {
+        const searched = await this.webSearchPort.search(query, {
+          provider: params.webSearchCfg.provider,
+          maxResults: params.webSearchCfg.maxResults,
+          searxngBaseUrl: params.webSearchCfg.searxngBaseUrl,
+          apiKey: this.getWebSearchApiKey?.() ?? null,
+          signal: params.signal,
+        })
+        collected.push(...searched)
+      } catch {
+        if (params.signal.aborted) return []
+        // 尝试下方官网直抓兜底
+      }
+    }
+
+    if (params.signal.aborted) return []
+
+    if (directUrls.length > 0 && this.pageFetchPort) {
+      const primaryDirectUrl = directUrls[0]!
+      const normalizeHost = (raw: string): string => {
+        try {
+          return new URL(raw).hostname.replace(/^www\./i, '').toLowerCase()
+        } catch {
+          return raw.toLowerCase()
+        }
+      }
+      const targetHost = normalizeHost(primaryDirectUrl)
+      if (!collected.some((item) => normalizeHost(item.url) === targetHost)) {
+        try {
+          const page = await this.pageFetchPort.fetchUrl(primaryDirectUrl, params.signal)
+          collected.unshift({
+            title: page.title || primaryDirectUrl,
+            url: page.url || primaryDirectUrl,
+            snippet: sliceByCodePoints(page.text.replace(/\s+/g, ' '), 300),
+            ...(page.siteName ? { siteName: page.siteName } : {}),
+          })
+        } catch {
+          // 官网直抓失败不阻塞主流程
+        }
+      }
+    }
+
+    return collected.slice(0, params.webSearchCfg.maxResults)
+  }
+
   private getFallbackTitle(snapshot: ContextSnapshot, allowCaptureSelection = true): string {
     if (snapshot.origin === 'capture' && !allowCaptureSelection) {
       return sliceByCodePoints(snapshot.windowTitle || '截图解释', 40)
@@ -3055,11 +3034,14 @@ export class RequestPipelineService {
   }
 }
 
-function isSafeHttpUrl(raw: string): boolean {
-  try {
-    const parsed = new URL(raw)
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
-  } catch {
-    return false
-  }
+function buildAllModelsFailedError(
+  code: ErrorCode,
+  attempts: ReadonlyArray<{ name: string; model: string; message: string; retryable: boolean }>,
+): GlossaeError {
+  const summaryLines = attempts.map(
+    (item, idx) => `${idx + 1}) ${item.name} (${item.model})：${item.message}`,
+  )
+  return new GlossaeError(code, `所有已配置模型均调用失败：\n${summaryLines.join('\n')}`, {
+    retryable: attempts.some((item) => item.retryable),
+  })
 }

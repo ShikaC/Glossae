@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { app, BrowserWindow, Menu, nativeTheme, screen, Tray } from 'electron'
+import { normalizeAcceleratorForCompare } from '@contracts/settings'
 import type { SelectionSnapshot, WebSourceRef } from '@contracts/types'
 import { buildSingleDisplayRectFromDip } from '@core/capture/index'
 import { extractSurroundingFromOcr } from '@core/context/index'
@@ -188,62 +189,78 @@ function bootstrapMainProcess(): void {
   let registeredToolbarShortcut: string | null = null
   let registeredCaptureShortcut: string | null = null
 
-  const syncToolbarHotkey = (params: {
-    selectionTriggerMode: 'both' | 'hotkey' | 'auto'
-    shortcuts: { triggerToolbar: string }
-  }) => {
+  const unregisterGlobalHotkeys = () => {
     if (!hotkeyAdapter) return
     if (registeredToolbarShortcut) {
       hotkeyAdapter.unregister(registeredToolbarShortcut)
       registeredToolbarShortcut = null
     }
-    if (params.selectionTriggerMode === 'auto') {
-      return
-    }
-    const accel = params.shortcuts.triggerToolbar.trim()
-    if (!accel) return
-    const ok = hotkeyAdapter.register(accel, () => {
-      void (async () => {
-        const captured = await selectionAdapter?.captureCurrentSelectionNow()
-        if (captured) {
-          selectionService.handleSelectionDetected(captured.snapshot, captured.handle, {
-            viaHotkey: true,
-          })
-        }
-      })().catch((err) => {
-        logger.warn('hotkey', {
-          message: `工具栏快捷键执行失败: ${err instanceof Error ? err.message : String(err)}`,
-        })
-      })
-    })
-    if (ok) {
-      registeredToolbarShortcut = accel
-      logger.info('hotkey', { message: `工具栏快捷键已注册: ${accel}` })
-    } else {
-      logger.warn('hotkey', { message: `工具栏快捷键注册失败或被占用: ${accel}` })
-    }
-  }
-
-  const syncCaptureHotkey = (shortcuts: { capture: string }) => {
-    if (!hotkeyAdapter) return
     if (registeredCaptureShortcut) {
       hotkeyAdapter.unregister(registeredCaptureShortcut)
       registeredCaptureShortcut = null
     }
-    const accel = shortcuts.capture.trim()
-    if (!accel) return
-    const ok = hotkeyAdapter.register(accel, () => {
-      void captureServiceRef?.startCapture().catch((err) => {
-        logger.warn('capture', {
-          message: `全局截图快捷键触发失败: ${err instanceof Error ? err.message : String(err)}`,
+  }
+
+  // 原子重注册事务：先统一注销全部旧快捷键再统一注册新快捷键，防止解除同键冲突时后跑项误注销刚注册好的另一全局快捷键
+  const syncGlobalHotkeys = (params: {
+    selectionTriggerMode: 'both' | 'hotkey' | 'auto'
+    shortcuts: { triggerToolbar: string; capture: string }
+  }) => {
+    if (!hotkeyAdapter) return
+    unregisterGlobalHotkeys()
+
+    if (params.selectionTriggerMode !== 'auto') {
+      const toolbarAccel = params.shortcuts.triggerToolbar.trim()
+      if (toolbarAccel) {
+        const ok = hotkeyAdapter.register(toolbarAccel, () => {
+          void (async () => {
+            const captured = await selectionAdapter?.captureCurrentSelectionNow()
+            if (captured) {
+              selectionService.handleSelectionDetected(captured.snapshot, captured.handle, {
+                viaHotkey: true,
+              })
+            }
+          })().catch((err) => {
+            logger.warn('hotkey', {
+              message: `工具栏快捷键执行失败: ${err instanceof Error ? err.message : String(err)}`,
+            })
+          })
+        })
+        if (ok) {
+          registeredToolbarShortcut = toolbarAccel
+          logger.info('hotkey', { message: `工具栏快捷键已注册: ${toolbarAccel}` })
+        } else {
+          logger.warn('hotkey', { message: `工具栏快捷键注册失败或被占用: ${toolbarAccel}` })
+        }
+      }
+    }
+
+    const captureAccel = params.shortcuts.capture.trim()
+    const toolbarNormalized = registeredToolbarShortcut
+      ? normalizeAcceleratorForCompare(registeredToolbarShortcut, process.platform)
+      : null
+    if (
+      captureAccel &&
+      (!toolbarNormalized ||
+        normalizeAcceleratorForCompare(captureAccel, process.platform) !== toolbarNormalized)
+    ) {
+      const ok = hotkeyAdapter.register(captureAccel, () => {
+        void captureServiceRef?.startCapture().catch((err) => {
+          logger.warn('capture', {
+            message: `全局截图快捷键触发失败: ${err instanceof Error ? err.message : String(err)}`,
+          })
         })
       })
-    })
-    if (ok) {
-      registeredCaptureShortcut = accel
-      logger.info('hotkey', { message: `截图快捷键已注册: ${accel}` })
-    } else {
-      logger.warn('hotkey', { message: `截图快捷键注册失败或被占用: ${accel}` })
+      if (ok) {
+        registeredCaptureShortcut = captureAccel
+        logger.info('hotkey', { message: `截图快捷键已注册: ${captureAccel}` })
+      } else {
+        logger.warn('hotkey', { message: `截图快捷键注册失败或被占用: ${captureAccel}` })
+      }
+    } else if (captureAccel && toolbarNormalized) {
+      logger.warn('hotkey', {
+        message: `截图快捷键与工具栏快捷键在当前平台等价冲突，已跳过覆盖注册: ${captureAccel}`,
+      })
     }
   }
 
@@ -295,8 +312,7 @@ function bootstrapMainProcess(): void {
       nativeTheme.themeSource = theme
     },
     onShortcutsChanged: (params) => {
-      syncToolbarHotkey(params)
-      syncCaptureHotkey(params.shortcuts)
+      syncGlobalHotkeys(params)
     },
     onExcludedAppsChanged: (excludedApps) => {
       selectionAdapter?.setExcludedApps(excludedApps)
@@ -318,8 +334,7 @@ function bootstrapMainProcess(): void {
     }
   }
 
-  const startToolbarAppWatch = (_selection: SelectionSnapshot) => {
-    void _selection
+  const startToolbarAppWatch = () => {
     stopToolbarAppWatch()
     if (isE2eHooksEnabled) return
 
@@ -443,7 +458,7 @@ function bootstrapMainProcess(): void {
     },
     onSelectionShow: (selection, context) => {
       windowManager?.showToolbarAt(selection, context)
-      startToolbarAppWatch(selection)
+      startToolbarAppWatch()
     },
     onContextChanged: (context) => {
       windowManager?.sendToSurface('toolbar', 'context:changed', context)
@@ -554,6 +569,7 @@ function bootstrapMainProcess(): void {
     selectionService,
     pageFetchPort,
     onExplainPage: (params) => {
+      captureServiceRef?.cancelPendingExplainLaunch()
       requestPipelineRef?.runPageExplain(params)
     },
     openSettingsWindow: (section) => {
@@ -853,11 +869,10 @@ function bootstrapMainProcess(): void {
 
   // 启动时注册呼出悬浮工具栏与全局截图快捷键
   const currentSettingsForHotkey = settingsService.getSettingsView()
-  syncToolbarHotkey({
+  syncGlobalHotkeys({
     selectionTriggerMode: currentSettingsForHotkey.selectionTriggerMode,
     shortcuts: currentSettingsForHotkey.shortcuts,
   })
-  syncCaptureHotkey(currentSettingsForHotkey.shortcuts)
 
   // 仅在非打包 E2E 测试环境下暴露主进程选区、搜索页与截图测试钩子，不面向 renderer 或生产包
   if (isE2eHooksEnabled) {
