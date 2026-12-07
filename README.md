@@ -29,19 +29,33 @@
 
 <table>
   <tr>
-    <td width="46%" valign="top">
-      <img src="docs/assets/result-panel.png" alt="Glossae 悬浮结果面板" />
-      <p align="center"><sub>悬浮结果面板：结合语境的流式结构化解释、证据定位与多轮追问</sub></p>
+    <td width="50%" valign="top">
+      <img src="docs/assets/result-panel.png" alt="Glossae 划词解释结果面板" />
+      <p align="center"><sub>划词解释：结合语境的流式结构化定义、证据定位、一键复制与多轮追问</sub></p>
     </td>
-    <td width="54%" valign="top">
-      <img src="docs/assets/review-window.png" alt="Glossae 术语审核与收录窗口" />
-      <p align="center"><sub>独立审核窗口：支持领域 / 站点标签管理、重复词条合并与一键收录</sub></p>
+    <td width="50%" valign="top">
+      <img src="docs/assets/summarize-panel.png" alt="Glossae 总结全文结果面板" />
+      <p align="center"><sub>总结全文：长文附件卡片预览、分段主旨摘要与「主题词：要点」结构化提炼</sub></p>
     </td>
   </tr>
   <tr>
-    <td colspan="2" align="center">
+    <td width="50%" valign="top">
+      <img src="docs/assets/polish-panel.png" alt="Glossae 润色与多轮追问结果面板" />
+      <p align="center"><sub>润色与多轮追问：首轮输出自然分段的可复制正文，追问先展示思考分析再给出新版内容</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/search-window.png" alt="Glossae 独立悬浮搜索窗与正文抓取" />
+      <p align="center"><sub>独立悬浮搜索窗：隔离会话检索 AI 资讯、只读正文抓取预览与一键「解释页面」</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="40%" valign="top">
+      <img src="docs/assets/review-window.png" alt="Glossae 术语审核与收录窗口" />
+      <p align="center"><sub>独立审核窗口：支持领域 / 站点标签管理、重复词条合并与一键收录</sub></p>
+    </td>
+    <td width="60%" valign="top">
       <img src="docs/assets/workspace-knowledge.png" alt="Glossae 主工作台与本地知识库" />
-      <p align="center"><sub>主窗口分类会话工作台与 SQLite FTS5 本地术语库（支持 #领域 / @站点 标签筛选与手动录入）</sub></p>
+      <p align="center"><sub>主窗口分类会话工作台与 SQLite FTS5 本地术语库（支持按动作分类筛选与 #领域 / @站点 检索）</sub></p>
     </td>
   </tr>
 </table>
