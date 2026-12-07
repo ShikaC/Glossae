@@ -30,31 +30,31 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/assets/result-panel.png" alt="Glossae Explain Result Panel" />
+      <img src="docs/assets/en/result-panel.png" alt="Glossae Explain Result Panel" />
       <p align="center"><sub>Explain: context-grounded streaming definition, evidence quote, one-click copy & follow-up chat</sub></p>
     </td>
     <td width="50%" valign="top">
-      <img src="docs/assets/summarize-panel.png" alt="Glossae Summarize Full Document Panel" />
+      <img src="docs/assets/en/summarize-panel.png" alt="Glossae Summarize Full Document Panel" />
       <p align="center"><sub>Summarize Full Document: attachment card preview, paragraphed summary & structured section takeaways</sub></p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/assets/polish-panel.png" alt="Glossae Polish and Follow-up Panel" />
+      <img src="docs/assets/en/polish-panel.png" alt="Glossae Polish and Follow-up Panel" />
       <p align="center"><sub>Polish & Follow-up: naturally paragraphed drop-in text, with reasoning shown before revised drafts on follow-ups</sub></p>
     </td>
     <td width="50%" valign="top">
-      <img src="docs/assets/search-window.png" alt="Glossae Isolated Floating Search Window" />
+      <img src="docs/assets/en/search-window.png" alt="Glossae Isolated Floating Search Window" />
       <p align="center"><sub>Isolated Search Window: search AI news in a separate session, extract readable Markdown text & explain page</sub></p>
     </td>
   </tr>
   <tr>
     <td width="40%" valign="top">
-      <img src="docs/assets/review-window.png" alt="Glossae Term Review Window" />
+      <img src="docs/assets/en/review-window.png" alt="Glossae Term Review Window" />
       <p align="center"><sub>Review Window: domain & site tags, duplicate merge controls & approval workflow</sub></p>
     </td>
     <td width="60%" valign="top">
-      <img src="docs/assets/workspace-knowledge.png" alt="Glossae Workspace & Local Glossary" />
+      <img src="docs/assets/en/workspace-knowledge.png" alt="Glossae Workspace & Local Glossary" />
       <p align="center"><sub>Categorized Workspace & SQLite FTS5 Glossary Browser with action filters and #domain / @site search</sub></p>
     </td>
   </tr>
