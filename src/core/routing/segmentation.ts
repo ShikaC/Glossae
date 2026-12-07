@@ -1,4 +1,4 @@
-import { estimateTokens } from '../context/index'
+import { estimateTokens, sliceByCodePoints } from '../context/index'
 import { SEGMENT_OVERLAP_RATIO } from './index'
 
 /**
@@ -74,12 +74,26 @@ export function extractSearchQueryFromContext(params: {
     }
   }
 
-  // 2. 提取裸域名（例如 pebrel.com、trendshift.io、linux.do），剔除与源码/二进制文件名冲突的后缀（.sh/.rs/.so/.cc/.app）与路径前缀
+  // 2. 提取裸域名（例如 pebrel.com、trendshift.io、linux.do），排除邮箱（@ 后）、代码调用及常见语言命名空间
+  const CODE_NAMESPACE_EXCLUSIONS = new Set([
+    'system.io',
+    'java.io',
+    'node.io',
+    'file.io',
+    'file.do',
+    'os.io',
+    'sys.io',
+    'std.io',
+    'tokio.io',
+    'model.ai',
+    'node.dev',
+    'app.dev',
+  ])
   const bareDomainRe =
-    /(?<![a-z0-9_./\\-])([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.(?:com|org|net|io|dev|ai|cn|do|gg|xyz|edu|gov|info|tech|cloud|co\.uk|com\.cn|org\.cn))\b/gi
+    /(?<![a-z0-9_./\\@-])([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.(?:com|org|net|io|dev|ai|cn|do|gg|xyz|edu|gov|info|tech|cloud|co\.uk|com\.cn|org\.cn))\b(?!\s*\()/gi
   for (const match of combinedSource.matchAll(bareDomainRe)) {
     const domain = match[1]?.toLowerCase()
-    if (!domain) continue
+    if (!domain || CODE_NAMESPACE_EXCLUSIONS.has(domain)) continue
     const candidate = `https://${domain}`
     if (!seenUrl.has(candidate) && directUrls.length < 3) {
       seenUrl.add(candidate)
@@ -97,19 +111,19 @@ export function extractSearchQueryFromContext(params: {
 
   const parts: string[] = []
   if (cleanSelection) {
-    parts.push(sliceChars(cleanSelection, 90))
+    parts.push(sliceByCodePoints(cleanSelection, 90))
   } else if (cleanTitle) {
-    parts.push(sliceChars(cleanTitle, 60))
+    parts.push(sliceByCodePoints(cleanTitle, 60))
   }
   if (cleanInstruction && !(parts.length > 0 && GENERIC_WEB_VERIFY_RE.test(cleanInstruction))) {
     // 若提问包含具体实体或问题则一并带上；纯“联网查证/联网搜索”指令不稀释原选区检索词
-    const compactQ = sliceChars(cleanInstruction, 50)
+    const compactQ = sliceByCodePoints(cleanInstruction, 50)
     if (!parts.some((p) => p.includes(compactQ))) {
       parts.push(compactQ)
     }
   }
 
-  const query = sliceChars(parts.join(' ').trim(), 140)
+  const query = sliceByCodePoints(parts.join(' ').trim(), 140)
   return { query, directUrls }
 }
 
@@ -314,9 +328,4 @@ function takeTailByTokens(text: string, maxTokens: number): string {
         .join('')
         .trim()
     : ''
-}
-
-function sliceChars(text: string, maxChars: number): string {
-  const chars = Array.from(text)
-  return chars.length <= maxChars ? text : chars.slice(0, maxChars).join('')
 }

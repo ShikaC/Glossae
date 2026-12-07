@@ -83,13 +83,15 @@ export function verifyEvidenceAgainstContext(
     }
   }
 
-  // 拦截纯标点或极短无意义碎片（如 "."、"-"、"/"）借由 URL 或任意文本通过核验；
-  // 若选区 L0 本身即为单字符（如单个汉字/字母）且与证据完全一致时予以放行
+  // 拦截纯标点或单字符碎片（如 "."、"-"、"/"）借由 URL 或任意文本通过核验；
+  // 放行与选区完全一致的单字符，以及含至少 1 个字母/数字/汉字且总非空长度 >= 2 的符号技术术语（如 C++、C#、F#）
   const meaningfulChars = Array.from(trimmed.replace(/[\s\p{P}\p{S}]+/gu, ''))
+  const compactChars = Array.from(trimmed.replace(/\s+/g, ''))
   const exactSelectionMatch =
     snapshot.selection.trim().length > 0 &&
     normalizeWhitespace(snapshot.selection) === normalizeWhitespace(trimmed)
-  if (!exactSelectionMatch && meaningfulChars.length < 2) {
+  const isSymbolicTechTerm = meaningfulChars.length >= 1 && compactChars.length >= 2
+  if (!exactSelectionMatch && meaningfulChars.length < 2 && !isSymbolicTechTerm) {
     return {
       status: 'mismatch',
       verified: false,
@@ -124,17 +126,19 @@ export function verifyEvidenceAgainstContext(
     }
   }
 
-  // 第二步：标点与空白归一化本地重匹配
-  const normEvidencePunct = normalizePunctuationAndWhitespace(trimmed)
-  if (normEvidencePunct) {
-    for (const source of corpus) {
-      if (normalizePunctuationAndWhitespace(source).includes(normEvidencePunct)) {
-        return {
-          status: 'matched',
-          verified: true,
-          matchMode: 'punctuationLocal',
-          needsModelRetry: false,
-          evidenceUnverified: false,
+  // 第二步：标点与空白归一化本地重匹配（仅对含 >= 2 个有效字母/数字/汉字的证据执行，避免 C++ / C# 剥符号后退化为单字母误命中正文）
+  if (meaningfulChars.length >= 2) {
+    const normEvidencePunct = normalizePunctuationAndWhitespace(trimmed)
+    if (normEvidencePunct) {
+      for (const source of corpus) {
+        if (normalizePunctuationAndWhitespace(source).includes(normEvidencePunct)) {
+          return {
+            status: 'matched',
+            verified: true,
+            matchMode: 'punctuationLocal',
+            needsModelRetry: false,
+            evidenceUnverified: false,
+          }
         }
       }
     }

@@ -112,6 +112,16 @@ export function sliceByCodePoints(text: string, maxLen: number): string {
 }
 
 /**
+ * 按 Unicode 码点截断文本，超出 maxLen 时追加省略号。
+ */
+export function truncateByCodePoints(text: string, maxLen: number, ellipsis = '…'): string {
+  if (maxLen <= 0) return ''
+  const chars = Array.from(text)
+  if (chars.length <= maxLen) return text
+  return `${chars.slice(0, maxLen).join('')}${ellipsis}`
+}
+
+/**
  * 从 L2 窗口条带 OCR 文本中按选区定位并截取前后各 radiusChars 字符（M3 6.3）。
  * 无法定位时返回 null（交由调用方跳过 L2）。
  */
@@ -124,33 +134,75 @@ export function extractSurroundingFromOcr(
   const cleanSel = selection.trim()
   if (!cleanOcr || !cleanSel) return null
 
-  let idx = cleanOcr.indexOf(cleanSel)
-  let matchLen = cleanSel.length
+  const ocrCodePoints = Array.from(cleanOcr)
+  const selCodePoints = Array.from(cleanSel)
 
-  if (idx < 0) {
-    const lowerOcr = cleanOcr.toLowerCase()
-    const lowerSel = cleanSel.toLowerCase()
-    idx = lowerOcr.indexOf(lowerSel)
+  // 基于码点序列与归一化映射表定位匹配范围，彻底避免 UTF-16 代理对切碎与 toLowerCase 变长字符（如 İ）索引偏移
+  const findRangeInCodePoints = (
+    needle: string,
+    collapseWs: boolean,
+  ): { startCp: number; endCp: number } | null => {
+    const normChars: string[] = []
+    const normToOrigStart: number[] = []
+    const normToOrigEnd: number[] = []
+    let prevWasSpace = false
+    for (let i = 0; i < ocrCodePoints.length; i += 1) {
+      const cp = ocrCodePoints[i]!
+      if (collapseWs && /\s/.test(cp)) {
+        if (prevWasSpace) {
+          if (normToOrigEnd.length > 0) {
+            normToOrigEnd[normToOrigEnd.length - 1] = i + 1
+          }
+          continue
+        }
+        prevWasSpace = true
+        normChars.push(' ')
+        normToOrigStart.push(i)
+        normToOrigEnd.push(i + 1)
+        continue
+      }
+      prevWasSpace = false
+      const lowered = cp.toLowerCase()
+      // 按 UTF-16 码元对齐压入映射，确保 haystack.indexOf(normalizedNeedle) 的 UTF-16 下标在含 Emoji/增补区代理对时精确反查原码点区间
+      for (let u = 0; u < lowered.length; u += 1) {
+        normChars.push(lowered[u]!)
+        normToOrigStart.push(i)
+        normToOrigEnd.push(i + 1)
+      }
+    }
+    const haystack = normChars.join('')
+    const normalizedNeedle = (collapseWs ? needle.replace(/\s+/g, ' ') : needle).toLowerCase()
+    if (!normalizedNeedle) return null
+    const pos = haystack.indexOf(normalizedNeedle)
+    if (pos < 0) return null
+    const endPos = pos + normalizedNeedle.length - 1
+    const startCp = normToOrigStart[pos]
+    const endCp = normToOrigEnd[endPos]
+    if (startCp === undefined || endCp === undefined) return null
+    return { startCp, endCp }
   }
 
-  if (idx < 0) {
-    // 尝试按压缩空白后的短锚点匹配
-    const compactSel = cleanSel.replace(/\s+/g, ' ').slice(0, 24)
-    if (compactSel.length >= 2) {
-      idx = cleanOcr.toLowerCase().indexOf(compactSel.toLowerCase())
-      matchLen = compactSel.length
+  let range: { startCp: number; endCp: number } | null = null
+  const exactIdx = cleanOcr.indexOf(cleanSel)
+  if (exactIdx >= 0) {
+    const startCp = Array.from(cleanOcr.slice(0, exactIdx)).length
+    range = { startCp, endCp: startCp + selCodePoints.length }
+  }
+  if (!range) {
+    range = findRangeInCodePoints(cleanSel, false)
+  }
+  if (!range) {
+    // 尝试按压缩空白后的 24 码点短锚点匹配，同时在 OCR 文本上同步压缩空白
+    const compactSel = sliceByCodePoints(cleanSel.replace(/\s+/g, ' '), 24)
+    if (Array.from(compactSel).length >= 2) {
+      range = findRangeInCodePoints(compactSel, true)
     }
   }
+  if (!range) return null
 
-  if (idx < 0) return null
-
-  const beforeChars = Array.from(cleanOcr.slice(0, idx))
-  const matchedChars = Array.from(cleanOcr.slice(idx, idx + matchLen))
-  const afterChars = Array.from(cleanOcr.slice(idx + matchLen))
-
-  const left = beforeChars.slice(-radiusChars).join('')
-  const right = afterChars.slice(0, radiusChars).join('')
-  const combined = `${left}${matchedChars.join('')}${right}`.trim()
+  const leftStart = Math.max(0, range.startCp - radiusChars)
+  const rightEnd = Math.min(ocrCodePoints.length, range.endCp + radiusChars)
+  const combined = ocrCodePoints.slice(leftStart, rightEnd).join('').trim()
   return combined.length > cleanSel.length ? combined : null
 }
 

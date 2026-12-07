@@ -83,6 +83,8 @@ export interface DraftEntry {
   editingEntryId?: string | null
   /** 标记该草稿是否由高置信度开关自动确认写入 */
   autoApproved?: boolean
+  /** 标记该草稿已因版本单调或去重冲突被永久终止重试，启动恢复时跳过意图重建与自动重放 */
+  retryTerminated?: boolean
   mergeMode: MergeMode
   reviewedAt: string | null
 }

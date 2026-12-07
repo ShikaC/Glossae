@@ -120,7 +120,6 @@ export function aggregateModelUsage(
   let activeModelCount = 0
 
   for (const [id, stats] of Object.entries(byProfile)) {
-    if (!stats) continue
     if (stats.totalRequests > 0) {
       activeModelCount += 1
     }
@@ -130,7 +129,7 @@ export function aggregateModelUsage(
     promptTokens += stats.promptTokens
     completionTokens += stats.completionTokens
     totalTokens += stats.totalTokens
-    hasEstimatedTokens = hasEstimatedTokens || Boolean(stats.hasEstimatedTokens)
+    hasEstimatedTokens = hasEstimatedTokens || stats.hasEstimatedTokens
     if (stats.lastUsedAt) {
       const ts = Date.parse(stats.lastUsedAt)
       if (Number.isFinite(ts) && ts > lastUsedMs) {

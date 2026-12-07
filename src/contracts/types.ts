@@ -4,7 +4,6 @@
  */
 export type { ActionDefinition, ActionId, AnswerKind, ModelActionId } from '../core/actions/index'
 export type {
-  ActionRequest,
   AiDeltaPayload,
   AiDonePayload,
   AiErrorPayload,
@@ -15,7 +14,6 @@ export type {
   ConversationTurn,
   DegradationReason,
   FollowUpInput,
-  FollowUpRequest,
   RequestKind,
   ResultOpenPayload,
   StreamingAnswerPreview,
@@ -25,7 +23,6 @@ export type {
   CaptureCompletion,
   CaptureDisplayRect,
   CaptureMode,
-  CaptureResult,
   CaptureSelection,
   CaptureSession,
   DisplayGeometry,

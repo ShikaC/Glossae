@@ -1,6 +1,11 @@
 import type { ModelActionId } from './index'
 import type { ConversationTurn, WebSourceRef } from '../answer/index'
-import { allocateContextBudget, estimateTokens, type ContextSnapshot } from '../context/index'
+import {
+  allocateContextBudget,
+  estimateTokens,
+  truncateByCodePoints,
+  type ContextSnapshot,
+} from '../context/index'
 import type { GlossaryEntry } from '../glossary/index'
 import type { ProviderMessage } from '../ports/index'
 import { formatGlossaryFeedbackBlock } from '../review/transitions'
@@ -10,6 +15,16 @@ import type { DocumentSegment } from '../routing/index'
  * 动作提示词构造与修复重试提示词纯逻辑。
  * 遵循 PROJECT-SPEC.md 6.2、6.3、6.5、8.8 与 9.2。
  */
+
+function formatWebSourcesBlock(webSources: readonly WebSourceRef[]): string {
+  const formatted = webSources
+    .map(
+      (src, i) =>
+        `[${i + 1}] ${src.title}\nURL: ${src.url}${src.snippet ? `\n摘要: ${src.snippet}` : ''}`,
+    )
+    .join('\n\n')
+  return `[互联网参考来源]\n${formatted}`
+}
 
 export const MAX_FOLLOWUP_HISTORY_TURNS = 20
 
@@ -194,13 +209,7 @@ export function buildActionPrompt(params: {
     contextBlocks.push(`[正文摘录 L4]\n${allocated.documentExcerpt}`)
   }
   if (params.webSources && params.webSources.length > 0) {
-    const formattedSources = params.webSources
-      .map(
-        (src, i) =>
-          `[${i + 1}] ${src.title}\nURL: ${src.url}${src.snippet ? `\n摘要: ${src.snippet}` : ''}`,
-      )
-      .join('\n\n')
-    contextBlocks.push(`[互联网参考来源]\n${formattedSources}`)
+    contextBlocks.push(formatWebSourcesBlock(params.webSources))
   }
   if (params.glossaryEntries && params.glossaryEntries.length > 0) {
     const glossaryBlock = formatGlossaryFeedbackBlock(params.glossaryEntries)
@@ -428,16 +437,10 @@ export function buildSegmentReducePrompt(params: {
       )
       // 按单节保守字符上限等比裁剪，保证所有分节均被纳入汇总且不击穿上下文上限
       const perSegCharCap = Math.max(80, Math.floor(perSegTokenCap * 1.1))
-      effectiveSummaries = effectiveSummaries.map((item) => {
-        const chars = Array.from(item.summary)
-        return {
-          ...item,
-          summary:
-            chars.length > perSegCharCap
-              ? `${chars.slice(0, perSegCharCap).join('')}…`
-              : item.summary,
-        }
-      })
+      effectiveSummaries = effectiveSummaries.map((item) => ({
+        ...item,
+        summary: truncateByCodePoints(item.summary, perSegCharCap),
+      }))
     }
   }
 
@@ -450,13 +453,7 @@ export function buildSegmentReducePrompt(params: {
   blocks.push(`[分节摘要汇总]\n${summaryText}`)
 
   if (params.webSources && params.webSources.length > 0) {
-    const formattedSources = params.webSources
-      .map(
-        (src, i) =>
-          `[${i + 1}] ${src.title}\nURL: ${src.url}${src.snippet ? `\n摘要: ${src.snippet}` : ''}`,
-      )
-      .join('\n\n')
-    blocks.push(`[互联网参考来源]\n${formattedSources}`)
+    blocks.push(formatWebSourcesBlock(params.webSources))
   }
   if (params.instruction?.trim()) {
     blocks.push(`[用户补充指令]\n${params.instruction.trim()}`)

@@ -1,5 +1,6 @@
 import type { ModelActionId } from '../actions/index'
 import type { AnswerPayload } from '../answer/index'
+import { truncateByCodePoints } from '../context/index'
 import type { AppError } from '../errors'
 
 /**
@@ -56,9 +57,7 @@ const MAX_TITLE_CHARS = 48
 
 function clipTitle(raw: string): string {
   const single = raw.replace(/\s+/g, ' ').trim()
-  if (!single) return ''
-  const chars = Array.from(single)
-  return chars.length > MAX_TITLE_CHARS ? `${chars.slice(0, MAX_TITLE_CHARS).join('')}…` : single
+  return single ? truncateByCodePoints(single, MAX_TITLE_CHARS) : ''
 }
 
 /**

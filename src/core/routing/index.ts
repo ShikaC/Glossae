@@ -63,6 +63,34 @@ export const PROVIDER_TIMEOUT_MS = 60_000
 export const PROVIDER_FIRST_TOKEN_TIMEOUT_MS = 15_000
 
 /**
+ * 校验字符串是否为合法 http 或 https URL。
+ */
+export function isHttpOrHttpsUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim())
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 校验服务基础地址：仅允许 http/https，禁止携带 userinfo、query（?）与 fragment（#），
+ * 防止后续路径拼接时被 # 或 ? 截断形成任意路径 SSRF。
+ */
+export function isCleanHttpBaseUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim()
+  if (!trimmed || trimmed.includes('?') || trimmed.includes('#')) return false
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    return !parsed.username && !parsed.password && !parsed.search && !parsed.hash
+  } catch {
+    return false
+  }
+}
+
+/**
  * 校验模型档案参数合法性：
  * - contextWindow 必须大于 maxOutputTokens
  * - contextWindow - maxOutputTokens 必须至少为 1,536
@@ -70,29 +98,37 @@ export const PROVIDER_FIRST_TOKEN_TIMEOUT_MS = 15_000
  * - baseUrl 必须为 http 或 https 地址
  */
 export function validateModelProfileInput(profile: ModelProfileInput): AppError | null {
-  if (!profile.id.trim()) {
-    return createAppError('E_MODEL_PROFILE_INVALID', '模型档案标识不能为空')
+  const id = profile.id.trim()
+  const name = profile.name.trim()
+  const model = profile.model.trim()
+  const baseUrl = profile.baseUrl.trim()
+
+  if (!id || id.length > 128) {
+    return createAppError('E_MODEL_PROFILE_INVALID', '模型档案标识不能为空且不超过 128 字符')
   }
-  if (!profile.name.trim()) {
-    return createAppError('E_MODEL_PROFILE_INVALID', '模型档案名称不能为空')
+  if (!name || name.length > 80) {
+    return createAppError('E_MODEL_PROFILE_INVALID', '模型档案名称不能为空且不超过 80 字符')
   }
-  if (!profile.model.trim()) {
-    return createAppError('E_MODEL_PROFILE_INVALID', '模型名不能为空')
+  if (!model || model.length > 128) {
+    return createAppError('E_MODEL_PROFILE_INVALID', '模型名不能为空且不超过 128 字符')
+  }
+  if (!baseUrl || baseUrl.length > 2048) {
+    return createAppError('E_MODEL_PROFILE_INVALID', '服务地址不能为空且不超过 2048 字符')
   }
 
-  let parsedUrl: URL
-  try {
-    parsedUrl = new URL(profile.baseUrl)
-  } catch {
-    return createAppError('E_MODEL_PROFILE_INVALID', '服务地址格式无效')
+  if (!isHttpOrHttpsUrl(baseUrl)) {
+    return createAppError('E_MODEL_PROFILE_INVALID', '服务地址必须为合法的 http 或 https URL')
   }
-  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-    return createAppError('E_MODEL_PROFILE_INVALID', '服务地址只支持 http 或 https 协议')
+  if (!isCleanHttpBaseUrl(baseUrl)) {
+    return createAppError(
+      'E_MODEL_PROFILE_INVALID',
+      '服务基础地址禁止包含凭据、查询参数（?）或锚点（#）',
+    )
   }
 
   if (
-    !Number.isFinite(profile.contextWindow) ||
-    !Number.isFinite(profile.maxOutputTokens) ||
+    !Number.isInteger(profile.contextWindow) ||
+    !Number.isInteger(profile.maxOutputTokens) ||
     profile.contextWindow <= 0 ||
     profile.maxOutputTokens <= 0 ||
     profile.contextWindow <= profile.maxOutputTokens ||
@@ -100,7 +136,7 @@ export function validateModelProfileInput(profile: ModelProfileInput): AppError 
   ) {
     return createAppError(
       'E_MODEL_PROFILE_INVALID',
-      `上下文窗口与最大输出 token 必须为正数，且可用窗口至少为 ${MIN_AVAILABLE_CONTEXT_WINDOW} token`,
+      `上下文窗口与最大输出 token 必须为正整数，且可用窗口至少为 ${MIN_AVAILABLE_CONTEXT_WINDOW} token`,
     )
   }
 

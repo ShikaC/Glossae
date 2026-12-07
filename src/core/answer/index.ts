@@ -24,28 +24,6 @@ export interface ConversationTurn {
   content: string
 }
 
-export interface ActionRequest {
-  type: 'action'
-  requestId: string
-  actionId: ModelActionId
-  selectionId: string | null
-  context: ContextSnapshot
-  instruction?: string
-  history?: ConversationTurn[]
-}
-
-export interface FollowUpRequest {
-  type: 'followUp'
-  requestId: string
-  actionId: ModelActionId
-  baseRequestId: string
-  instruction?: string
-  history?: ConversationTurn[]
-  includeDocumentText?: boolean
-  includeImage?: boolean
-  enableWebSearch?: boolean
-}
-
 export interface FollowUpInput {
   baseRequestId: string
   instruction?: string
@@ -160,11 +138,36 @@ function scanJsonStringLiteral(
         const remaining = rawBuffer.length - (i + 1)
         const hex = rawBuffer.slice(i + 1, i + 5)
         if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-          out += String.fromCharCode(parseInt(hex, 16))
-          i += 4
+          const codeUnit = parseInt(hex, 16)
+          // 检测 UTF-16 高代理（0xD800–0xDBFF），等待后续 \uYYYY 低代理完整到达后再输出，杜绝跨 chunk 产出孤立高代理
+          if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+            const afterHigh = rawBuffer.slice(i + 5, i + 11)
+            const lowMatch = /^\\u([0-9a-fA-F]{4})$/.exec(afterHigh)
+            if (lowMatch) {
+              const lowUnit = parseInt(lowMatch[1]!, 16)
+              if (lowUnit >= 0xdc00 && lowUnit <= 0xdfff) {
+                out += String.fromCharCode(codeUnit, lowUnit)
+                i += 10
+              } else {
+                out += String.fromCharCode(codeUnit)
+                i += 4
+              }
+            } else if (
+              afterHigh.length < 6 &&
+              (afterHigh === '' || afterHigh === '\\' || /^\\u[0-9a-fA-F]{0,3}$/.test(afterHigh))
+            ) {
+              return { value: out, closed: false, endIndex: i - 1 }
+            } else {
+              out += String.fromCharCode(codeUnit)
+              i += 4
+            }
+          } else {
+            out += String.fromCharCode(codeUnit)
+            i += 4
+          }
         } else if (remaining < 4 && /^[0-9a-fA-F]*$/.test(hex)) {
           // 仅在剩余字符不足 4 位且当前均为合法十六进制前缀时等待后续 chunk
-          return { value: out, closed: false, endIndex: i }
+          return { value: out, closed: false, endIndex: i - 1 }
         } else {
           // 模型输出非法 \u 转义时按字面保留，避免后续整个流式预览永久冻结
           out += '\\u'
@@ -265,10 +268,16 @@ export function extractStreamingAnswerPreview(rawBuffer: string): StreamingAnswe
   const points = extractStreamingJsonStringArrayField(rawBuffer, 'keyPoints')
   const evidence = extractStreamingJsonStringField(rawBuffer, 'evidenceSpan')
 
-  // 若模型未按 JSON 开头直接输出纯文本，超过少量前缀后直接回退流式展示纯文本
+  // 若模型未按 JSON 开头直接输出纯文本，超过少量前缀后直接回退流式展示纯文本（排除含围栏或 JSON 对象开头的混排前言）
   if (core.value === null) {
     const trimmed = rawBuffer.trimStart()
-    if (trimmed.length >= 16 && !trimmed.startsWith('{') && !trimmed.startsWith('```')) {
+    if (
+      trimmed.length >= 16 &&
+      !trimmed.startsWith('{') &&
+      !trimmed.startsWith('```') &&
+      !trimmed.includes('```') &&
+      !trimmed.includes('{"')
+    ) {
       return {
         coreMeaning: trimmed,
         coreMeaningDone: false,

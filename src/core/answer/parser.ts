@@ -144,20 +144,30 @@ function scanBalancedJsonObjectsFrom(
  * - 若前言出现孤立 `{` 且后续出现任何 `"`（无论奇偶，均可能吞掉中间合法 JSON），执行最多 8 次跳过首个未闭合 `{` 的有界重扫，兼顾恢复能力与 O(N) 线性上限
  */
 function extractBalancedJsonObjects(text: string): string[] {
+  const collected: string[] = []
+  const seen = new Set<string>()
   let offset = 0
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const res = scanBalancedJsonObjectsFrom(text, offset)
-    if (res.ranges.length > 0) {
-      return res.ranges.map(({ start, end }) => text.slice(start, end + 1).trim())
+    const slices = res.ranges.map(({ start, end }) => text.slice(start, end + 1).trim())
+    for (const s of slices) {
+      if (!seen.has(s)) {
+        seen.add(s)
+        collected.push(s)
+      }
+    }
+    // 仅当本趟已捕获到含非空 coreMeaning 的有效回答对象时提前返回，避免前言示例对象（如 `{"demo": 1}`）叠加未闭合 `{` 遮蔽后文真实回答
+    if (slices.length > 0 && pickBestJsonCandidate(slices, true) !== null) {
+      return collected
     }
     if (!res.sawQuoteInsideOpen || res.firstUnclosedOpen === null) {
-      return []
+      return collected
     }
     const nextOpen = text.indexOf('{', res.firstUnclosedOpen + 1)
-    if (nextOpen < 0) return []
+    if (nextOpen < 0) return collected
     offset = nextOpen
   }
-  return []
+  return collected
 }
 
 function pickBestJsonCandidate(
@@ -218,7 +228,6 @@ export function repairRawJsonLocally(rawText: string): string | null {
     if (best) return best
     const fallbackObj = pickBestJsonCandidate([...fencedCandidates, ...balanced], false)
     if (fallbackObj) return fallbackObj
-    return balanced[0]!
   }
 
   if (fencedCandidates.length > 0) {

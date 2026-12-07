@@ -143,7 +143,7 @@ export function parseDomainTags(raw: string | null | undefined): string[] {
   const seen = new Set<string>()
   const out: string[] = []
   for (const part of raw.split(/[,，/／、|;；]+/)) {
-    const cleaned = part.trim()
+    const cleaned = part.normalize('NFKC').replace(/\s+/g, ' ').trim()
     if (!cleaned || cleaned.toLowerCase() === 'general') continue
     const key = cleaned.toLowerCase()
     if (!seen.has(key)) {
@@ -199,7 +199,7 @@ export function parseSiteTags(raw: string | null | undefined): string[] {
   const seen = new Set<string>()
   const out: string[] = []
   for (const part of raw.split(/[,，、|;；]+/)) {
-    const cleaned = part.trim()
+    const cleaned = part.normalize('NFKC').replace(/\s+/g, ' ').trim()
     if (!cleaned) continue
     let extracted = cleaned
     if (/^https?:\/\//i.test(cleaned)) {
@@ -322,4 +322,42 @@ export function sanitizeFileNameSegment(raw: string, fallback = 'untitled', maxB
     .replace(/[.\s]+$/g, '')
     .trim()
   return truncated || fallback
+}
+
+export interface GlossaryTagFilter {
+  mode: 'domain' | 'site' | 'any'
+  value: string
+  lower: string
+}
+
+/**
+ * 解析知识库检索筛选条件（支持 `domain:xxx`、`site:xxx` 前缀或无前缀匹配任意领域/站点）。
+ */
+export function parseGlossaryTagFilter(rawFilter?: string | null): GlossaryTagFilter | null {
+  const trimmed = rawFilter?.trim()
+  if (!trimmed) return null
+  const prefixMatch = /^(domain|site):(.*)$/i.exec(trimmed)
+  const mode = prefixMatch ? (prefixMatch[1]!.toLowerCase() as 'domain' | 'site') : 'any'
+  const value = (prefixMatch ? prefixMatch[2]! : trimmed).trim()
+  return value ? { mode, value, lower: value.toLowerCase() } : null
+}
+
+/**
+ * 判断词条是否命中给定的领域/站点标签筛选条件。
+ */
+export function matchesGlossaryTagFilter(
+  entry: Pick<GlossaryEntry, 'domain' | 'site'>,
+  filter: GlossaryTagFilter,
+): boolean {
+  const rawDomain = entry.domain?.trim() ?? ''
+  const rawSite = entry.site?.trim() ?? ''
+  const matchDomain =
+    rawDomain.toLowerCase() === filter.lower ||
+    parseDomainTags(rawDomain).some((tag) => tag.toLowerCase() === filter.lower)
+  const matchSite =
+    rawSite.toLowerCase() === filter.lower ||
+    parseSiteTags(rawSite).some((tag) => tag.toLowerCase() === filter.lower)
+  if (filter.mode === 'domain') return matchDomain
+  if (filter.mode === 'site') return matchSite
+  return matchDomain || matchSite
 }
