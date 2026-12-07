@@ -41,8 +41,8 @@
 
 ## 当前状态
 
-- **规格基线**：[PROJECT-SPEC.md](PROJECT-SPEC.md)（1.4，唯一产品与架构基线）
-- **功能进度**：M0–M4 核心能力已全部完成并通过单元、契约、集成及真实 Electron 端到端验收测试（17 组单测/集成测试文件 + 6 组 Playwright E2E）。
+- **规格基线**：[PROJECT-SPEC.md](PROJECT-SPEC.md)（产品与架构基线）
+- **验证覆盖**：核心能力覆盖单元、契约、集成及真实 Electron Playwright 端到端验收测试。
 - **双端验证状态**：
   - **macOS 14+（Apple Silicon）**：已完成本地构建、真实 `arm64` 打包及打包态原生模块与 ONNX OCR 推理冒烟（`pnpm verify:packaged`）。
   - **Windows 10 22H2+ / Windows 11（x64）**：已完成跨平台实现与 GitHub Actions `build-win` 自动打包验证，真机 M1-W 与 M5 完整冒烟待签字归档。
@@ -107,8 +107,7 @@ src/
 
 ## 开发与验收流程
 
-- **macOS**：本机负责开发、全套自动化测试、打包验证与平台冒烟，验收清单见 [docs/verification/macos/README.md](docs/verification/macos/README.md)。
-- **Windows**：通过 GitHub Actions 产出的 `glossae-win-x64-<version>-<sha7>` artifact 进行真机验收，流程见 [docs/verification/windows/README.md](docs/verification/windows/README.md)。
+- 打包与双端真机冒烟核查清单见 [docs/verification.md](docs/verification.md)。
 
 ## 相关文档
 
@@ -117,10 +116,8 @@ src/
 - [贡献指南](CONTRIBUTING.md)
 - [行为准则](CODE_OF_CONDUCT.md)
 - [安全策略](SECURITY.md)
-- [macOS 验收记录](docs/verification/macos/README.md)
-- [Windows 验收记录](docs/verification/windows/README.md)
 - [架构决策：可维护的模块化单体](docs/decisions/0001-maintainable-architecture.md)
-- [规格决策：1.4 冲突收口](docs/decisions/0002-specification-resolutions.md)
+- [规格决策：核心状态与边界裁决](docs/decisions/0002-specification-resolutions.md)
 
 ## 许可证与第三方组件说明
 

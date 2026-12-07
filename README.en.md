@@ -41,8 +41,8 @@
 
 ## Status
 
-- **Specification Baseline**: [PROJECT-SPEC.md](PROJECT-SPEC.md) (v1.4, single source of truth)
-- **Milestone Progress**: M0–M4 core features are implemented and verified with unit, contract, integration, and real Electron Playwright end-to-end tests (17 test files + 6 E2E suites).
+- **Specification Baseline**: [PROJECT-SPEC.md](PROJECT-SPEC.md) (product & architecture baseline)
+- **Verification Coverage**: Core workflows are verified with unit, contract, integration, and real Electron Playwright end-to-end tests.
 - **Platform Verification**:
   - **macOS 14+ (Apple Silicon)**: Local production build, `arm64` packaging, and packaged native module + ONNX OCR smoke verification (`pnpm verify:packaged`) passed.
   - **Windows 10 22H2+ / Windows 11 (x64)**: Cross-platform implementation and GitHub Actions `build-win` packaging workflow ready; real-device M1-W and M5 sign-off pending.
@@ -107,8 +107,7 @@ src/
 
 ## Development & Acceptance
 
-- **macOS**: Local development, automated test suites, packaging verification, and macOS smoke testing; see [docs/verification/macos/README.md](docs/verification/macos/README.md).
-- **Windows**: Real-device verification uses GitHub Actions `glossae-win-x64-<version>-<sha7>` artifacts; see [docs/verification/windows/README.md](docs/verification/windows/README.md).
+- Packaging and macOS/Windows smoke verification checklists are maintained in [docs/verification.md](docs/verification.md).
 
 ## Documentation
 
@@ -117,10 +116,8 @@ src/
 - [Contributing guide](CONTRIBUTING.md)
 - [Code of conduct](CODE_OF_CONDUCT.md)
 - [Security policy](SECURITY.md)
-- [macOS verification records](docs/verification/macos/README.md)
-- [Windows verification records](docs/verification/windows/README.md)
 - [Architecture decision: maintainable modular monolith](docs/decisions/0001-maintainable-architecture.md)
-- [Specification decision: 1.4 conflict resolutions](docs/decisions/0002-specification-resolutions.md)
+- [Specification decision: core state & boundary resolutions](docs/decisions/0002-specification-resolutions.md)
 
 ## License & Third-Party Notice
 

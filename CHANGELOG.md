@@ -1,33 +1,20 @@
 # Changelog
 
-本项目版本号遵循 [SemVer](https://semver.org/)。应用尚未发布，当前记录仓库文档基线。
+本项目版本号遵循 [SemVer](https://semver.org/)。
 
 ## [Unreleased]
 
 ### Added
 
-- **M4 本地知识库、待审核词条流、多目标持久化与 Obsidian 同步**：实现零第三方依赖的 Obsidian YAML frontmatter 解析/合并与 `<!-- glossae:begin/end -->` 托管块渲染（保留用户自定义键与块外正文，同名未托管文件按 `(领域)` / `-2` 递增后缀避让或返回 `E_SINK_BLOCKED`，绝不覆盖用户文件）、草稿视图净化（持久化彻底剔除 `answer.ocrText`）与条目合并/修订记录纯逻辑；实现 `glossary.jsonl` / `drafts.jsonl` append-only latest-wins 原子存储（忽略尾部半行、跳过损坏中间行并标记健康状态）、`sink-retry.json` 崩溃恢复与损坏备份重建、基于 `better-sqlite3` 的 SQLite FTS5 全文检索索引（支持版本检查、中文子串回退与 `knowledge:rebuild` 全量重建）及主进程单一权威 `KnowledgeService`（严格按 `jsonl → obsidian → sqlite` 顺序执行与 JSONL 失败隔离、冻结启用目标集合、容量 500 清理与 `draft:purge`）；在 `RequestPipelineService` 中启用首轮自动草稿、`draft:createRevision` 修订复用与 `[用户术语表]` 提示词回灌（排除来源窗口标题），全面启用全部 18 个 `draft:*` / `knowledge:*` IPC 通道；新增独立审核窗口（`ReviewSurface`，720×720 单实例 + 2 秒 `draft:get` 握手保护）、独立术语库窗口（`KnowledgeSurface`，960×640）及主工作台内嵌知识库与待审核队列浏览器（`KnowledgeBrowser`，支持 FTS5 检索、领域筛选、出现记录与修订历史、编辑后重新审核、多选批量确认/丢弃、失败重试/停止重试与终态历史清理），并在结果面板启用“审核并保存 / 更新术语 / 查术语库”与搜索窗口“术语库”入口；补齐 M4 单元、集成与 Playwright 真机 Electron 端到端验收测试。
-- **主窗口会话工作台与本地会话留档**：将主应用窗口重构为类 LLM 对话工作台（左侧提供“+ 新建会话”、知识库与待审核词条快捷入口、按今天/更早分组的历史会话留档列表与底部统一“设置”入口；右侧支持查看留档图文记录、在主窗口继续多轮对话与联网查证，或无缝切换至知识库与完整设置标签页）；新增 `ConversationArchiveService`（原子写入 `<userData>/conversations.json` 与独立 `<userData>/conversation-assets/` 截图资产，删除会话或清空历史同步清理本地图片，并在常规设置提供留档与图片存储开关）；悬浮结果面板新增“在主窗打开”快捷入口，点击“联网查证”改为追加新对话轮次以完整保留历史记录，并修复短追问气泡异常换行问题。
-- **M3 语境采集（L2–L4）、网页抓取、长文分片与混合 AI 联网搜索**：实现纯核心长文标题/段落分片与强制二分算法（10% 重叠）、URL 链接识别、选区/OCR 关键词与裸域名提取及 L2 局部 OCR 上下文锚点定位；实现带 SSRF 内网/回环守卫、8 秒超时与 2MB 上限的安全网页正文抓取适配器（`SafePageFetchAdapter`）及跨模型混合联网搜索适配器（`HybridWebSearchAdapter`，支持 DuckDuckGo 免 Key、SearXNG 自建、Tavily/Brave BYOK 加密密钥，并在 OpenAI/Anthropic 原生联网遇 400/404/422 时按配置自动回退内置检索，且对 OCR/选区中出现的裸域名自动附抓官网简介）；升级主进程语境与请求管线支持 L2 1.5 秒超时自动降级 `contextTimeout`（AC-56）、链接总结（`origin: 'link'`）、搜索窗只读正文抓取（`search:extract`）与“解释当前页面”（`search:explainPage`，失败降级 `pageFetchFailed`）、长文 3 路并发 map-reduce 分段总结（推送 `progress` 进度与中断清理）及一键“联网查证”；全面升级工具栏（总结/总结全文/总结链接与完整 L0–L4 语境卡片）、搜索窗口（抓取预览与解释页面）、截图覆盖层（联网开关）、结果面板（分段进度条、准备态与降级标签、可点击参考来源卡片、追问联网开关与一键“联网查证”）及设置页（混合联网搜索配置与测试）；补齐 M3 单元、集成与 Playwright 真机 Electron 端到端验收测试。
-- **M2 截图与本地 OCR**：实现多显示器物理像素截图几何与纯内存 PNG 拼接适配器（`ElectronCaptureAdapter`）、基于 `@gutenye/ocr-node`（PaddleOCR）的纯内存本地 OCR 适配器（`GutenOcrAdapter`）与主进程 `CaptureService`（支持 `imageRevision` / `ocrRevision` 并发版本控制、多覆盖层唯一 owner 校验与销毁清理）；扩展 `RequestPipelineService` 支持视觉/文字双通道（非视觉模型 OCR 可编辑确认后发送、视觉模型 400/415 自动降级至 OCR 文字通道并保留原图供切换模型重试、视觉无 OCR 时标记 `evidenceUnverified` 与 `low` 置信度、结果面板关闭即刻释放内存且零落盘）；新增多显示器截图覆盖层 UI、全局截图快捷键（`CommandOrControl+Shift+G`）与托盘“截图解释”入口，结果面板支持“解释图片”标签、降级/证据提示与可折叠“查看 OCR 文本”；补齐 M2 单元、集成与 Playwright 真机 Electron 端到端验收测试。
-- **流式全字段增量渲染、工具栏样式统一与模型使用量统计**：升级结果面板流式解析器支持 `coreMeaning` → `keyPoints` → `evidenceSpan` 全字段逐字实时渲染（含纯文本安全回退），消除中途停顿感；统一悬浮工具栏所有动作按钮视觉样式；新增 `<userData>/model-usage.json` 本地聚合统计、OpenAI/Anthropic 双协议 `usage` 捕获（含 OpenAI `stream_options` 400 自动降级与本地估算兜底）及设置页“模型”分区的当前模型使用量统计卡片与一键清零功能；修复 macOS 上过早调用 `app.dock.hide()` 导致的程序坞图标持续跳动问题。
-- **M1b 悬浮搜索窗口基础**：实现独立 `persist:search` 会话分区的 `WebContentsView` 搜索窗口控制器与主进程 `SearchService`（支持首次选引擎持久化、临时切换引擎、停用回退、全部停用跳转设置页、同窗口打开 `target=_blank`、关闭释放视图并恢复 `lastUrl`、加载失败/崩溃错误页重试、搜索页内划词唤醒工具栏、清除独立会话数据与置顶切换）；新增结果面板与搜索窗口非重叠协同定位纯规则；升级悬浮工具栏“搜索”拆分按钮与托盘“显示搜索窗口”入口，并补齐 M1b 单元、集成与 Playwright 真机端到端验收测试。
-- **M1a 划词主链路**：接入 `selection-hook` 全局划词监听与 `active-win` 来源窗口/精确激活适配；实现 OpenAI 兼容与 Anthropic Messages 双协议 SSE 流式适配器（含半行缓冲、429 `Retry-After` 重试与 OpenAI `response_format` 400 自动降级）；实现主进程单一权威 `SelectionContextService` 与 `RequestPipelineService`（语境冻结、结果面板 2 秒握手超时、面板重载同步、`ai:cancel` `interrupted=true` 与 `result:retry`、最近 20 轮追问会话、本地 JSON 修复 + 证据校验 + 最多 1 次模型修复重试）；完成悬浮工具栏（含 L0/L1 可编辑语境卡片）与结果面板流式 UI，并补齐单元、契约、集成与 Playwright 真机 Electron E2E 测试。
-- **M0 骨架**：建立模块化单体代码结构（`src/core`、`src/contracts`、`src/main`、`src/preload`、`src/renderer`），完成 77 个 IPC 通道 Zod 契约与 7 窗口发送方白名单、设置 schema 与迁移、`safeStorage` 密钥末四位视图与清除、`RuntimeConfigView` 非设置窗口隔离与广播（AC-34）、系统语言跟随与回退（AC-35）、设置窗口完整 UI 与其余 6 窗口骨架，以及单元/契约/集成测试。
-- 项目说明书 1.4：统一主进程请求管线与语境就绪语义，新增对话会话与追问历史、独立审核窗口、L2 1.5 秒超时、结果面板握手超时释放、页面正文抓取时序、语境预算贪心分配与 70/30 截断、启用写入目标集合、截图 `imageRevision` / `ocrRevision` 并发控制、草稿修订查找、失败重试状态、错误码分层、IPC sender 白名单与窗口重载同步；拆分 `core` / `contracts` / `main` / `preload` / `renderer` 边界，补齐动作映射、验收项与阶段映射。第二轮收口补充审核字段规则与确认时去重复验、`drafts.jsonl` latest-wins 与 `draft:purge`、`sinkTargets` 与 `sink-retry.json` 损坏重建、结果视图准备态与 `AiDeltaPayload.progress`、结果面板重载握手、截图承载层 owner 规则、发送方矩阵修正与阶段映射更新。第三轮复核补齐 `app:getRuntimeConfig` / `app:runtimeConfigChanged`（`RuntimeConfigView`）、统一 `ai:cancel` 与重载中断的 `interrupted = true` 语义及重试/跳过自动草稿规则，并补充 `ResultContextView.preparationReason = 'contextL2'`。
-- 架构决策记录 0001 与规格决策记录 0002：记录模块化单体、主进程单一权威、独立审核窗口、停用写入目标与截图 OCR 会话作用域。
-- 项目说明书 1.3：统一 Obsidian frontmatter、截图 OCR 与失败语义、截图生命周期、长文预算、密钥末四位、多显示器截图、语境 L2 默认开启与设置开关、界面语言、当前模型档案、解释当前页面、重试与路由、引擎持久化、审核字段、写入顺序与崩溃恢复、隐私数据流、来源定位与里程碑拆分；补齐 IPC、响应类型、数据模型、错误码与验收项，并收口结果面板就绪/关闭/重试、截图完成时序与主进程合成、多覆盖层发送边界与截图失败分流、语境层更新、JSONL 真相源失败隔离与重放门禁、Obsidian 未托管文件保护、审核窗口加载与修订来源、`knowledge:approve` 状态校验、`knowledge:stopRetry`、草稿时间戳、搜索会话恢复、发送窗口边界与验收阶段映射。
-- 项目说明书 1.2：补充 Windows CI artifact 真机验收流程、M1-W 基础验证节点、发布门禁与公开仓库历史策略。
-- 开源仓库基础文档：README、贡献指南、安全策略、变更记录与 MIT 许可证。
+- **全系统划词与语境管线（L0–L4）**：支持在任意应用划词或通过快捷键唤起悬浮工具栏，发起解释、翻译、总结、总结全文与总结链接；主进程统一管理语境冻结、预算分配、流式输出、多轮追问与一键定位原文。
+- **多屏截图与离线 OCR**：支持跨显示器框选截图、`@gutenye/ocr-node` 纯内存离线识别、视觉直传与可编辑 OCR 文字双通道，以及非视觉模型自动降级。
+- **悬浮搜索窗与混合联网查证**：提供独立 `persist:search` 分区的悬浮搜索窗、带 SSRF 防护的 Mozilla Readability 正文抓取与“解释当前页面”；支持 DuckDuckGo、SearXNG、Tavily、Brave 混合联网查证与官网简介附抓。
+- **BYOK 多模型与用量统计**：支持 OpenAI 兼容与 Anthropic Messages 双协议流式输出、`safeStorage` 密钥加密、故障转移链与本地模型使用量统计。
+- **主窗口工作台与本地知识库 / Obsidian 同步**：提供本地会话留档工作台、独立审核窗口、SQLite FTS5 全文检索术语库与 `JSONL → Obsidian → SQLite` 顺序持久化，保留 Obsidian 用户 frontmatter 与托管块外正文，并在后续解释中回灌已收录术语。
+- **双端打包与工程门禁**：提供 `electron-builder` macOS arm64 / Windows x64 打包配置、打包产物原生模块与 ONNX OCR 冒烟脚本（`pnpm verify:packaged`）及生产依赖许可证核查脚本（`pnpm check:licenses`）。
 
-### Changed
+### Security
 
-- **M5 发布打包门禁与文档收口**：新增跨平台打包产物真实二进制冒烟脚本（`scripts/verify-packaged-app.mjs` / `pnpm verify:packaged`），直接通过打包后的 Electron 可执行文件校验 `better-sqlite3`（含 FTS5）、`selection-hook`、`sharp`、`onnxruntime-node` 与 `@gutenye/ocr-models/node` + `@gutenye/ocr-node` ONNX 推理及跨平台二进制裁剪与 macOS `Info.plist` 声明；新增生产依赖许可证门禁脚本（`scripts/check-licenses.mjs` / `pnpm check:licenses`）并登记 `@img/sharp-libvips-*`（`LGPL-3.0-or-later`）动态链接合规说明；在 `.github/workflows/ci.yml` 接入许可证检查、macOS `dmg + zip` 打包与双端 `verify:packaged` 校验；补齐 `docs/verification/macos/README.md` 并同步中英文 README 与 Windows 未签名 SmartScreen 已知约束说明。
-- Windows 真机验收改为固定目录与 Actions artifact 流程，降低重复拉取仓库带来的操作成本。
-- 仓库从初始提交起按公开开源项目维护，所有提交遵循 Conventional Commits 与脱敏规范。
-
-### Fixed
-
-- **打包与双端平台硬阻断加固**：解包 `@gutenye/ocr-models` / `sharp` / `@img` 并通过 `@gutenye/ocr-models/node` 显式映射 `app.asar.unpacked` 模型路径，裁剪跨平台 `onnxruntime-node` 冗余二进制；补齐 macOS `hardenedRuntime` AppleEvents entitlements、`Info.plist` 权限说明与 `build/icon.{icns,ico,png}` 图标资产；Windows 全部 `powershell.exe` 子进程统一启用 `windowsHide: true`；为 `defaultSession` 注入统一生产 CSP 并将剪贴板恢复迁移至 Electron 异步多格式 API；修复混合 DPI 多屏拼接错位、L2 跨屏锚点误取主屏与托盘深浅色自适应。
-- **安全、隐私与持久化一致性加固**：升级网页抓取与混合联网搜索 SSRF 守卫（手动处理重定向跳转、拦截 IPv4 映射 IPv6 与 DNS 解析回环/私网地址、修正 `fdroid.org` 误判）；将本地会话留档默认收紧为仅纯文本留档（`saveCaptureImages: false`、剔除 `ocrText`、落盘文件权限 `0o600`）；加固 Obsidian 写入防符号链接逃逸、托管块标记转义、支持清空 `site` 与 YAML 键值转义；为 `persist:search` 与 `defaultSession` 添加默认拒绝权限处理器并拦截自动下载外部唤起；API Key 变更目标域名或协议时强制解绑且禁用重定向；修复 L2 跨选区隐私泄露；升级 SQLite FTS5 至 v2（新增 `site` 索引列与 SQL 层精确 `domain:`/`site:` 筛选，消除 500 条截断）；为 JSONL 追加写入补齐崩溃半行自愈，`sink-retry.json` 补齐终态 `.bak` 过滤与 superseded `partial` 草稿收敛，并强化日志脱敏与 IPC 主帧来源校验。
-- **状态机、并发竞态与交互细节加固**：修复 OpenAI/Anthropic 流式总超时错误码映射、追问中断态广播、结果面板取消握手回放、分段总结错误静默吞没、`historyTurns` 无界增长、删除/清空会话时取消在途工作台请求、截图覆盖层与 OCR 异步竞态、`did-start-loading` 窗口重载状态重置及用户关闭结果窗资源清理；全面优化暗黑模式按钮对比度（新增 `--accent-solid`）、所有模态窗与输入框 IME 组合态 `Escape`/`Enter` 防误触、知识库 `#领域`/`@站点` 精确筛选与手动词条失败原地复用草稿、审核窗口保存串行化与预览归一化对齐，以及工作台并发加载顺序保护。
+- 强制隔离 `core / contracts / preload / renderer / main` 模块边界与 IPC 窗口发送方白名单，所有渲染窗口启用 `sandbox` 与生产 CSP。
+- 对不可信网页抓取与搜索视图实施私有/回环/云元数据 IPv4+IPv6 拦截、DNS 钉扎与双栈 fail-closed 守卫。
+- 默认纯文本留档（`saveCaptureImages: false`）、剔除草稿中的 `ocrText`、以 `0o600` 权限落盘本地数据并对日志执行凭据脱敏。

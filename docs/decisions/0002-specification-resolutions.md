@@ -28,11 +28,11 @@
 16. 多显示器截图以 `capture:complete` 的发送窗口作为本次抓取 owner；拖拽、确认与合成期间不切换承载层，抓取结果只发回 owner，owner 销毁时取消抓取并释放会话。
 17. 非设置窗口（`toolbar`、`result`、`search`、`knowledge`、`review`、`capture`）通过 `app:getRuntimeConfig` 获取只读 `RuntimeConfigView`，并监听 `app:runtimeConfigChanged` 同步语言、主题、快捷键、模型就绪状态、搜索引擎列表与知识库模板预览配置；`settings:get` 仍限定给 `settings` 窗口，`secrets`、`apiKeyRef` 与 `apiKeyLastFour` 保持与非设置窗口隔离。
 18. `ai:cancel` 与结果面板重载中断统一设置 `AnswerPayload.interrupted = true` 并通过 `ai:done` 下发，跳过自动草稿创建（`draft:create`），且允许通过 `result:retry` 重新发起请求并清除 `interrupted`；`ResultContextView.preparationReason` 增加 `'contextL2'` 表示 L2 采集等待状态。
-19. 实现前第四轮审计收口：`settings` 发送方白名单补齐 `clipboard:writeText` 以支持设置页“复制模板”；`ContextBuilding` 或 `Requesting` 阶段尚无文本时取消所下发的 `interrupted = true` 占位 `AnswerPayload` 使用选区/页面标题、动作默认 `kind`、空 `coreMeaning` 与 `confidence = 'low'`，且 `coreMeaning` 为空时禁用“更新术语”；链接抓取文档模式（`origin = 'link'`）跳过 L2 条带采集以保持准备态唯一；仓库从首个提交起按公开开源项目维护。
-20. 悬浮工具栏触发增强：`AppSettings` 新增 `selectionTriggerMode`（`'both' | 'hotkey' | 'auto'`，默认 `'both'`）与 `shortcuts.triggerToolbar`（默认 `'CommandOrControl+Shift+E'`），支持自动划词与快捷键主动呼出并存；快捷键呼出优先读取当前选区，读取为空时尝试模拟复制并恢复原剪贴板，既有设置文件通过幂等迁移无损补齐默认值。
-21. 结果面板交互与流式配置收口（M1a 实机验收）：结果面板默认使用普通窗口层级（切至其他应用时自然退至后台保留会话），标题栏提供一键置顶切换（`result:setPinned`）；去掉“追问”折叠按钮，直接在底部常驻聊天输入框（首次出现仍以 `showInactive()` 保持原应用焦点，点击输入框后再聚焦）；新增 `AppSettings.streamOutput`（默认 `true`），允许用户在设置页切换流式输出或整段完成后展示，并将 JSON 契约中的 `coreMeaning` 置为首个字段加速首字上屏；结果面板操作精简为保留“定位原文”（支持 `result:revealSource { mode: 'activate', locateInPage: true }`，切回来源窗口并触发 `Cmd/Ctrl+F` 粘贴证据跳转）及流式中的“取消”/可重试时的“重试”，界面移除冗余的“复制”与“回到原文”按钮；macOS 入口提前隐藏 Dock 并配置 `LSUIElement: true` 实现纯状态栏静默驻留；所有透明浮层移除外投影以消除多余视觉干扰。
-22. 知识库设置界面去代码化与 Obsidian 导出定位：设置页“知识库”默认面向普通阅读用户展示已收录词条、待审核词条与待审核保留时长，将存储路径、子目录与 Markdown 格式示例折叠至“高级导出与存储选项”；M4 知识库阶段默认在应用内查看、审核与检索词条，并在知识库页面提供按需“导出到 Obsidian”及可选的“收录时自动同步到 Obsidian”。
-23. 流式全字段增量解析、工具栏按钮视觉统一、模型使用量统计与 macOS 程序坞动态显隐：结果面板流式解析升级为 `coreMeaning` → `keyPoints` → `evidenceSpan` 全字段逐字增量渲染并配合 60fps 平滑推进器消除中途停顿或整块弹出感；悬浮工具栏全部动作按钮保持统一视觉风格；新增 `<userData>/model-usage.json` 聚合统计存储、`model:getUsage` / `model:resetUsage` 通道与双协议真实 usage 捕获，在设置页“模型”分区展示当前模型请求次数、输入/输出/总 Token 与最近使用时间；macOS 程序坞图标由 `WindowManager.syncMacDockVisibility()` 统一管理，存在可见内容窗口（设置/结果/搜索/知识库/审核）时平稳显示，全部关闭后经冷却防抖自动隐藏并保持顶部状态栏后台常驻。
+19. 链接抓取文档模式（`origin = 'link'`）跳过 L2 条带采集以保持准备态唯一；无输出文本阶段取消下发的 `interrupted = true` 占位使用空 `coreMeaning` 并禁用“更新术语”。
+20. 悬浮工具栏支持自动划词与快捷键主动呼出并存（`selectionTriggerMode` 与 `shortcuts.triggerToolbar`）；快捷键呼出在选区为空时尝试模拟复制并还原剪贴板。
+21. 结果面板默认采用普通窗口层级并提供一键置顶切换（`result:setPinned`）；底部常驻追问输入框；支持 `streamOutput` 切换流式/整段展示，并将 `coreMeaning` 置为结构化 JSON 首个字段加速首字上屏。
+22. 词条默认在应用内查看、审核与检索，并提供按需“导出到 Obsidian”及可选的“收录时自动同步到 Obsidian”。
+23. 模型使用量聚合记录于 `<userData>/model-usage.json`（双协议真实 usage + 本地估算兜底）；macOS Dock 图标由 `WindowManager.syncMacDockVisibility()` 按内容窗口可见性统一控制。
 
 ## 结果
 
