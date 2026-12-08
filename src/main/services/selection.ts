@@ -304,7 +304,7 @@ export class SelectionContextService {
         break
       case 'l4':
         if (prev.mode === 'document' && payload.enabled === false) {
-          throw new GlossaeError('E_CONTEXT_LAYER_LOCKED', '文档模式下 L4 固定启用，无法关闭')
+          throw new GlossaeError('E_CONTEXT_LAYER_LOCKED', '文档模式下正文内容固定启用，无法关闭')
         }
         if (payload.enabled !== undefined) nextLayers.l4 = payload.enabled
         if (payload.documentText !== undefined) nextContext.documentText = payload.documentText
@@ -376,7 +376,7 @@ export class SelectionContextService {
   ): boolean {
     if (!win) {
       // 前台窗口信息缺失时仍先检查焦点是否处于 Glossae 自身窗口，避免对自家外壳注入模拟复制
-      return Boolean(this.isOwnWindowFocused?.())
+      return this.isOwnWindowFocused()
     }
     const probe: SelectionSnapshot = {
       id: '__probe__',

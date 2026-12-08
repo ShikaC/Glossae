@@ -45,24 +45,39 @@ const REPLAYABLE_STATE_CHANNELS = new Set<SendChannel>([
 const activeListeners = new Map<SendChannel, Set<(payload: unknown) => void>>()
 const bufferedBeforeSubscribe = new Map<
   SendChannel,
-  { payload: unknown; gen: number; delivered: boolean }
+  { payload: unknown; gen: number; delivered: boolean; bufferedAt: number }
 >()
 const pendingReplayCleanupGen = new Map<SendChannel, number>()
+const PRELOAD_BUFFER_TTL_MS = 15_000
 let nextBufferGen = 1
 
 for (const channel of SEND_CHANNELS) {
   ipcRenderer.on(channel, (_event: IpcRendererEvent, payload: unknown) => {
+    // 关联控制事件抵达时立即作废已过期的冷加载预缓冲状态，防止组件挂载后误重放已隐藏的旧选区
+    if (channel === 'toolbar:hide') {
+      bufferedBeforeSubscribe.delete('selection:changed')
+      bufferedBeforeSubscribe.delete('context:changed')
+    }
     const listeners = activeListeners.get(channel)
     if (listeners && listeners.size > 0) {
       // 实时事件抵达并直接投递前立即作废旧预缓冲快照，防止待执行微任务用旧状态逆序覆盖新状态
       bufferedBeforeSubscribe.delete(channel)
-      for (const fn of listeners) {
-        fn(payload)
+      for (const fn of Array.from(listeners)) {
+        try {
+          fn(payload)
+        } catch {
+          // 隔离单监听器异常，防止阻断同通道其余订阅者接收事件
+        }
       }
       return
     }
     if (REPLAYABLE_STATE_CHANNELS.has(channel)) {
-      bufferedBeforeSubscribe.set(channel, { payload, gen: nextBufferGen++, delivered: false })
+      bufferedBeforeSubscribe.set(channel, {
+        payload,
+        gen: nextBufferGen++,
+        delivered: false,
+        bufferedAt: Date.now(),
+      })
     }
   })
 }
@@ -117,32 +132,40 @@ const glossaeApi: GlossaeBridgeApi = {
     // 4) 按 gen 追踪清理微任务，杜绝跨代阻塞导致新快照滞留。
     const buffered = bufferedBeforeSubscribe.get(channel)
     if (buffered) {
-      const { payload: pending, gen } = buffered
-      const scheduleCleanupForGen = () => {
-        if (pendingReplayCleanupGen.get(channel) === gen) return
-        pendingReplayCleanupGen.set(channel, gen)
-        queueMicrotask(() => {
+      if (Date.now() - buffered.bufferedAt > PRELOAD_BUFFER_TTL_MS) {
+        bufferedBeforeSubscribe.delete(channel)
+      } else {
+        const { payload: pending, gen } = buffered
+        const scheduleCleanupForGen = () => {
+          if (pendingReplayCleanupGen.get(channel) === gen) return
+          pendingReplayCleanupGen.set(channel, gen)
           queueMicrotask(() => {
-            if (pendingReplayCleanupGen.get(channel) === gen) {
-              pendingReplayCleanupGen.delete(channel)
-            }
-            const current = bufferedBeforeSubscribe.get(channel)
-            if (current?.gen === gen && current.delivered) {
-              bufferedBeforeSubscribe.delete(channel)
-            }
+            queueMicrotask(() => {
+              if (pendingReplayCleanupGen.get(channel) === gen) {
+                pendingReplayCleanupGen.delete(channel)
+              }
+              const current = bufferedBeforeSubscribe.get(channel)
+              if (current?.gen === gen && current.delivered) {
+                bufferedBeforeSubscribe.delete(channel)
+              }
+            })
           })
-        })
-      }
-      queueMicrotask(() => {
-        const current = bufferedBeforeSubscribe.get(channel)
-        if (set?.has(typedListener) && current?.gen === gen) {
-          current.delivered = true
-          // 若同代先前的清理微任务已执行完毕（例如异步微任务延迟订阅），交付后立即补排清理，杜绝已消费快照滞留
-          scheduleCleanupForGen()
-          listener(pending as IpcSendMap[C])
         }
-      })
-      scheduleCleanupForGen()
+        queueMicrotask(() => {
+          const current = bufferedBeforeSubscribe.get(channel)
+          if (set?.has(typedListener) && current?.gen === gen) {
+            current.delivered = true
+            // 若同代先前的清理微任务已执行完毕（例如异步微任务延迟订阅），交付后立即补排清理，杜绝已消费快照滞留
+            scheduleCleanupForGen()
+            try {
+              listener(pending as IpcSendMap[C])
+            } catch {
+              // 隔离单监听器重放异常
+            }
+          }
+        })
+        scheduleCleanupForGen()
+      }
     }
 
     return () => {

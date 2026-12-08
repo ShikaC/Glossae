@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { extractStreamingAnswerPreview, formatReadableAnswerText } from '@contracts/facade'
 import type {
   AiStartedPayload,
@@ -7,13 +7,23 @@ import type {
   DraftEntryView,
   ModelActionId,
   ResultOpenPayload,
-  RuntimeConfigView,
   SinkReport,
 } from '@contracts/types'
 import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
 import { DocumentAttachmentCard } from '@renderer/components/DocumentAttachmentCard'
-import { getMessages } from '@renderer/i18n/index'
-import { useDocumentTheme } from '@renderer/theme'
+import {
+  CheckIcon,
+  CopyIcon,
+  GlobeIcon,
+  PauseIcon,
+  PinIcon,
+  SendArrowIcon,
+  WebVerifyIcon,
+} from '@renderer/components/Icons'
+import { useRuntimeConfig } from '@renderer/hooks/useRuntimeConfig'
+import { useToast } from '@renderer/hooks/useToast'
+import { formatDurationMs, VERIFY_ON_WEB_PROMPT } from '@renderer/utils/formatters'
+import { isImeComposing } from '@renderer/utils/keyboard'
 import styles from './ResultSurface.module.css'
 
 /**
@@ -41,16 +51,6 @@ interface ConversationTurnItem {
   reasoningDurationMs?: number
   error: AppError | null
   streaming: boolean
-}
-
-function formatDurationMs(ms: number): string {
-  if (ms < 60_000) {
-    return `${Math.max(0.1, ms / 1000).toFixed(1)}s`
-  }
-  const totalSec = Math.round(ms / 1000)
-  const mins = Math.floor(totalSec / 60)
-  const secs = totalSec % 60
-  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`
 }
 
 function sliceProgressiveAnswer(params: {
@@ -136,8 +136,8 @@ function getActionLabels(
         : { action: 'Summarize', primary: 'Summary', keyPoints: 'Key Points' }
     case 'polish':
       return isZh
-        ? { action: '润色', primary: '改写结果', keyPoints: '修改说明' }
-        : { action: 'Polish', primary: 'Rewritten', keyPoints: 'Changes' }
+        ? { action: '润色', primary: '润色结果', keyPoints: '修改说明' }
+        : { action: 'Polish', primary: 'Polished Text', keyPoints: 'Changes' }
   }
 }
 
@@ -162,11 +162,18 @@ function formatFirstUserMessage(
 }
 
 export function ResultSurface() {
-  const [config, setConfig] = useState<RuntimeConfigView | null>(null)
+  const { configRef, isZh } = useRuntimeConfig({ transparent: true })
   const [openPayload, setOpenPayload] = useState<ResultOpenPayload | null>(null)
   const [baseRequestId, setBaseRequestId] = useState<string | null>(null)
   const [turns, setTurns] = useState<ConversationTurnItem[]>([])
   const [pinned, setPinned] = useState(false)
+  const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!copiedTurnId) return
+    const timer = window.setTimeout(() => setCopiedTurnId(null), 1500)
+    return () => window.clearTimeout(timer)
+  }, [copiedTurnId])
   const [expandedCaptureImage, setExpandedCaptureImage] = useState(false)
   const [followUpText, setFollowUpText] = useState('')
   const [followUpWebSearch, setFollowUpWebSearch] = useState(false)
@@ -175,7 +182,7 @@ export function ResultSurface() {
   const [draftError, setDraftError] = useState<AppError | null>(null)
   const [sinkReport, setSinkReport] = useState<SinkReport | null>(null)
   const [autoSavedInResult, setAutoSavedInResult] = useState(false)
-  const [toast, setToast] = useState<string | null>(null)
+  const { toast, showToast } = useToast(3000)
 
   const currentRequestIdRef = useRef<string | null>(null)
   const conversationRequestIdsRef = useRef<Set<string>>(new Set())
@@ -183,29 +190,16 @@ export function ResultSurface() {
   const pendingFollowUpTextRef = useRef<string | null>(null)
   const submittingFollowUpRef = useRef(false)
   const threadEndRef = useRef<HTMLDivElement | null>(null)
-  const configRef = useRef<RuntimeConfigView | null>(null)
   const pinnedRef = useRef(false)
   const userOpenedReviewRef = useRef(false)
   const creatingRevisionRef = useRef(false)
+  const sinkActionBusyRef = useRef(false)
+  const autoScrollRef = useRef(true)
   const savedAutoCloseTimerRef = useRef<number | null>(null)
-
-  useEffect(() => {
-    configRef.current = config
-  }, [config])
 
   useEffect(() => {
     pinnedRef.current = pinned
   }, [pinned])
-
-  const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
-  const isZh = locale === 'zh-CN'
-
-  function showToast(text: string): void {
-    setToast(text)
-    window.setTimeout(() => {
-      setToast((prev) => (prev === text ? null : prev))
-    }, 3000)
-  }
 
   const handleClosePanel = useCallback((requestId: string) => {
     // 面板关闭即刻清空渲染态中的截图 preview DataURL、轮次缓存与同步 ref，释放内存并阻断旧响应串扰
@@ -218,6 +212,7 @@ export function ResultSurface() {
     submittingFollowUpRef.current = false
     pendingFollowUpTextRef.current = null
     userOpenedReviewRef.current = false
+    sinkActionBusyRef.current = false
     setSubmittingFollowUp(false)
     setOpenPayload(null)
     setBaseRequestId(null)
@@ -231,20 +226,6 @@ export function ResultSurface() {
   }, [])
 
   useEffect(() => {
-    document.documentElement.dataset.transparent = 'true'
-    let active = true
-
-    void window.glossae
-      .invoke('app:getRuntimeConfig')
-      .then((view) => {
-        if (active) setConfig(view)
-      })
-      .catch(() => undefined)
-
-    const unsubConfig = window.glossae.on('app:runtimeConfigChanged', (next) => {
-      setConfig(next)
-    })
-
     const unsubOpen = window.glossae.on('result:open', (payload) => {
       if (savedAutoCloseTimerRef.current !== null) {
         window.clearTimeout(savedAutoCloseTimerRef.current)
@@ -257,6 +238,7 @@ export function ResultSurface() {
 
       if (payload.requestKind === 'first') {
         conversationRequestIdsRef.current = new Set([payload.requestId])
+        autoScrollRef.current = true
         setBaseRequestId(payload.requestId)
         setExpandedCaptureImage(false)
         setFollowUpText('')
@@ -268,7 +250,8 @@ export function ResultSurface() {
         setAutoSavedInResult(false)
         const curCfg = configRef.current
         setFollowUpWebSearch(
-          Boolean(curCfg?.search.webSearch.enabled && curCfg.search.webSearch.trigger === 'auto'),
+          payload.actionId !== 'polish' &&
+            Boolean(curCfg?.search.webSearch.enabled && curCfg.search.webSearch.trigger === 'auto'),
         )
         pendingFollowUpTextRef.current = null
         setTurns([
@@ -303,13 +286,24 @@ export function ResultSurface() {
           savedAutoCloseTimerRef.current = null
         }
         userOpenedReviewRef.current = false
+        activeDraftIdRef.current = null
+        autoScrollRef.current = true
+        setActiveDraft(null)
         setSinkReport(null)
         setAutoSavedInResult(false)
         setDraftError(null)
         setTurns((prev) => {
-          const existingIndex = prev.findIndex((item) => item.requestId === payload.requestId)
+          // 进入新一轮追问或重放前，将全部已完成前序轮次的逐字推进器立刻追平，防止前轮回答永久截断并残留闪烁光标
+          const flushedPrev = prev.map((item) =>
+            item.answer && item.requestId !== payload.requestId
+              ? { ...item, revealedChars: Number.MAX_SAFE_INTEGER }
+              : item,
+          )
+          const existingIndex = flushedPrev.findIndex(
+            (item) => item.requestId === payload.requestId,
+          )
           if (existingIndex >= 0) {
-            return prev.map((item, idx) =>
+            return flushedPrev.map((item, idx) =>
               idx === existingIndex
                 ? {
                     ...item,
@@ -319,6 +313,8 @@ export function ResultSurface() {
                     progress: null,
                     hadStreamDeltas: false,
                     revealedChars: 0,
+                    durationMs: undefined,
+                    reasoningDurationMs: undefined,
                     answer: null,
                     error: null,
                     streaming: true,
@@ -327,7 +323,7 @@ export function ResultSurface() {
             )
           }
           return [
-            ...prev,
+            ...flushedPrev,
             {
               requestId: payload.requestId,
               requestKind: 'followUp',
@@ -371,6 +367,8 @@ export function ResultSurface() {
                     : null,
                 hadStreamDeltas: false,
                 revealedChars: 0,
+                durationMs: undefined,
+                reasoningDurationMs: undefined,
               }
             : item,
         ),
@@ -486,13 +484,27 @@ export function ResultSurface() {
     }
 
     const unsubDraftCreated = window.glossae.on('draft:create', (payload) => {
-      // 严格校验草稿归属当前会话请求集合，防止旧会话异步草稿误绑到新会话按钮
+      // 严格校验草稿归属当前会话与当前活动轮次，防止旧会话或首轮迟到事件串扰追问轮次的入库状态与按钮
       const allowedIds = conversationRequestIdsRef.current
       if (payload.requestId && !allowedIds.has(payload.requestId)) {
         return
       }
+      if (
+        payload.requestId &&
+        currentRequestIdRef.current &&
+        payload.requestId !== currentRequestIdRef.current
+      ) {
+        return
+      }
       if ('draft' in payload) {
         if (payload.draft.sourceRequestId && !allowedIds.has(payload.draft.sourceRequestId)) {
+          return
+        }
+        if (
+          payload.draft.sourceRequestId &&
+          currentRequestIdRef.current &&
+          payload.draft.sourceRequestId !== currentRequestIdRef.current
+        ) {
           return
         }
         setActiveDraft(payload.draft)
@@ -521,13 +533,10 @@ export function ResultSurface() {
     })
 
     return () => {
-      active = false
       if (savedAutoCloseTimerRef.current !== null) {
         window.clearTimeout(savedAutoCloseTimerRef.current)
         savedAutoCloseTimerRef.current = null
       }
-      delete document.documentElement.dataset.transparent
-      unsubConfig()
       unsubOpen()
       unsubStarted()
       unsubDelta()
@@ -536,19 +545,13 @@ export function ResultSurface() {
       unsubDraftCreated()
       unsubSinkStatus()
     }
-  }, [handleClosePanel])
-
-  useDocumentTheme(config?.theme)
-
-  useEffect(() => {
-    document.documentElement.lang = locale
-  }, [locale])
+  }, [configRef, handleClosePanel])
 
   const retryingRef = useRef(false)
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return
+      if (isImeComposing(e)) return
       if (e.key === 'Escape' && openPayload) {
         handleClosePanel(openPayload.requestId)
       }
@@ -558,7 +561,9 @@ export function ResultSurface() {
   }, [openPayload, handleClosePanel])
 
   useEffect(() => {
-    threadEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
+    if (autoScrollRef.current) {
+      threadEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
+    }
   }, [turns])
 
   // 平滑流式字符推进器：即使高速模型或代理按批次吐出 chunk，也以 60fps 连续逐字呈现，消除“停顿后整块弹出”的割裂感
@@ -681,6 +686,8 @@ export function ResultSurface() {
               progress: null,
               hadStreamDeltas: false,
               revealedChars: 0,
+              durationMs: undefined,
+              reasoningDurationMs: undefined,
               answer: null,
               error: null,
               streaming: true,
@@ -722,9 +729,7 @@ export function ResultSurface() {
     // 首轮已有回答时以追加追问方式发起联网查证，完整保留此前会话记录
     if (canFollowUp && baseRequestId) {
       const displayLabel = isZh ? '联网查证' : 'Verify on Web'
-      const instruction = isZh
-        ? '请联网搜索并核验上述内容，严格结合上一轮提问所属的领域与场景，只聚焦最吻合的含义并补充准确背景与参考来源，过滤无关同名义项。'
-        : 'Please search the web to verify the above within the exact domain of the previous context, focusing only on the matching meaning and filtering out unrelated homonyms.'
+      const instruction = isZh ? VERIFY_ON_WEB_PROMPT.zh : VERIFY_ON_WEB_PROMPT.en
       const targetReqId = openPayload.requestId
       submittingFollowUpRef.current = true
       setSubmittingFollowUp(true)
@@ -784,6 +789,19 @@ export function ResultSurface() {
       setPinned(res.pinned)
     } catch {
       showToast(isZh ? '切换置顶状态失败' : 'Failed to toggle pin')
+    }
+  }
+
+  async function handleCopyTurnResult(turnId: string, rawText: string): Promise<void> {
+    const text = rawText.trim()
+    if (!text) return
+    try {
+      await window.glossae.invoke('clipboard:writeText', { text })
+      setCopiedTurnId(turnId)
+      showToast(isZh ? '已复制到剪贴板' : 'Copied to clipboard')
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr.message || (isZh ? '复制失败' : 'Failed to copy'))
     }
   }
 
@@ -864,7 +882,8 @@ export function ResultSurface() {
   }
 
   async function handleRetrySinkInResult(): Promise<void> {
-    if (!sinkReport) return
+    if (!sinkReport || sinkActionBusyRef.current) return
+    sinkActionBusyRef.current = true
     const targetEntryId = sinkReport.entryId
     const targetReqId = currentRequestIdRef.current
     try {
@@ -889,11 +908,14 @@ export function ResultSurface() {
       if (currentRequestIdRef.current !== targetReqId) return
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '重试写入失败' : 'Retry failed'))
+    } finally {
+      sinkActionBusyRef.current = false
     }
   }
 
   async function handleStopRetryInResult(): Promise<void> {
-    if (!sinkReport) return
+    if (!sinkReport || sinkActionBusyRef.current) return
+    sinkActionBusyRef.current = true
     const targetEntryId = sinkReport.entryId
     const targetReqId = currentRequestIdRef.current
     try {
@@ -907,6 +929,8 @@ export function ResultSurface() {
       if (currentRequestIdRef.current !== targetReqId) return
       const appErr = err as AppError
       showToast(appErr.message || (isZh ? '停止重试失败' : 'Stop retry failed'))
+    } finally {
+      sinkActionBusyRef.current = false
     }
   }
 
@@ -994,42 +1018,7 @@ export function ResultSurface() {
                 aria-describedby="result-pin-tip"
                 onClick={() => void handleTogglePin()}
               >
-                {pinned ? (
-                  <svg
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.8"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M12 17v5" />
-                    <path
-                      d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1Z"
-                      fill="currentColor"
-                    />
-                  </svg>
-                ) : (
-                  <svg
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.8"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <g transform="rotate(42 12 12)">
-                      <path d="M12 17v5" />
-                      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1Z" />
-                    </g>
-                  </svg>
-                )}
+                <PinIcon pinned={pinned} />
               </button>
               <span
                 id="result-pin-tip"
@@ -1050,7 +1039,14 @@ export function ResultSurface() {
           </div>
         </header>
 
-        <div className={styles.body} aria-live="polite">
+        <div
+          className={styles.body}
+          aria-live="polite"
+          onScroll={(e) => {
+            const el = e.currentTarget
+            autoScrollRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48
+          }}
+        >
           {turns.map((turn) => {
             const labels = getActionLabels(turn.actionId, isZh)
             const preview = turn.answer ? null : extractStreamingAnswerPreview(turn.rawTextBuffer)
@@ -1344,9 +1340,11 @@ export function ResultSurface() {
                         <div className={styles.coreText}>
                           {hasStartedText ? (
                             <>
-                              {formatReadableAnswerText(
-                                progressive.coreMeaning || turn.answer?.coreMeaning || '',
-                              ) ||
+                              {(turn.actionId === 'polish' && turn.requestKind !== 'followUp'
+                                ? progressive.coreMeaning || turn.answer?.coreMeaning || ''
+                                : formatReadableAnswerText(
+                                    progressive.coreMeaning || turn.answer?.coreMeaning || '',
+                                  )) ||
                                 (turn.answer
                                   ? isZh
                                     ? '（已中断，暂无内容）'
@@ -1381,46 +1379,50 @@ export function ResultSurface() {
                       </div>
                     )}
 
-                    {!turn.error && progressive.keyPoints.length > 0 && (
-                      <div>
-                        <div className={styles.sectionLabel}>{labels.keyPoints}</div>
-                        <ul className={styles.keyPoints}>
-                          {progressive.keyPoints.map((point, index, list) => (
-                            <li key={`kp-${index}`}>
-                              {point}
-                              {showKeyPointCursor && index === list.length - 1 && (
-                                <span className={styles.streamingCursor} aria-hidden="true" />
-                              )}
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-
-                    {!turn.error && progressive.evidenceSpan && (
-                      <div className={styles.evidenceBox}>
-                        <div className={styles.evidenceHeader}>
-                          <span className={styles.sectionLabel}>
-                            {isZh ? '证据片段' : 'Evidence'}
-                          </span>
-                          {showCompletedMeta && (
-                            <button
-                              type="button"
-                              className={styles.btn}
-                              onClick={() => void handleLocateEvidence(turn.requestId)}
-                            >
-                              {isZh ? '定位原文' : 'Locate Source'}
-                            </button>
-                          )}
+                    {!turn.error &&
+                      !(turn.actionId === 'polish' && turn.requestKind !== 'followUp') &&
+                      progressive.keyPoints.length > 0 && (
+                        <div>
+                          <div className={styles.sectionLabel}>{labels.keyPoints}</div>
+                          <ul className={styles.keyPoints}>
+                            {progressive.keyPoints.map((point, index, list) => (
+                              <li key={`kp-${index}`}>
+                                {point}
+                                {showKeyPointCursor && index === list.length - 1 && (
+                                  <span className={styles.streamingCursor} aria-hidden="true" />
+                                )}
+                              </li>
+                            ))}
+                          </ul>
                         </div>
-                        <p className={styles.evidenceQuote}>
-                          {progressive.evidenceSpan}
-                          {showEvidenceCursor && (
-                            <span className={styles.streamingCursor} aria-hidden="true" />
-                          )}
-                        </p>
-                      </div>
-                    )}
+                      )}
+
+                    {!turn.error &&
+                      !(turn.actionId === 'polish' && turn.requestKind !== 'followUp') &&
+                      progressive.evidenceSpan && (
+                        <div className={styles.evidenceBox}>
+                          <div className={styles.evidenceHeader}>
+                            <span className={styles.sectionLabel}>
+                              {isZh ? '证据片段' : 'Evidence'}
+                            </span>
+                            {showCompletedMeta && (
+                              <button
+                                type="button"
+                                className={styles.btn}
+                                onClick={() => void handleLocateEvidence(turn.requestId)}
+                              >
+                                {isZh ? '定位原文' : 'Locate Source'}
+                              </button>
+                            )}
+                          </div>
+                          <p className={styles.evidenceQuote}>
+                            {progressive.evidenceSpan}
+                            {showEvidenceCursor && (
+                              <span className={styles.streamingCursor} aria-hidden="true" />
+                            )}
+                          </p>
+                        </div>
+                      )}
 
                     {showTailProgress && (
                       <div className={styles.metaRow}>
@@ -1453,15 +1455,17 @@ export function ResultSurface() {
                                   : 'Saved to Glossary'}
                             </span>
                           )}
-                        <span className={styles.badge}>
-                          {isZh ? '置信度' : 'Confidence'}: {turn.answer.confidence}
-                        </span>
-                        {turn.answer.domain && (
+                        {turn.actionId !== 'polish' && (
+                          <span className={styles.badge}>
+                            {isZh ? '置信度' : 'Confidence'}: {turn.answer.confidence}
+                          </span>
+                        )}
+                        {turn.actionId !== 'polish' && turn.answer.domain && (
                           <span className={styles.badge}>
                             {isZh ? '领域' : 'Domain'}: {turn.answer.domain}
                           </span>
                         )}
-                        {turn.answer.site && (
+                        {turn.actionId !== 'polish' && turn.answer.site && (
                           <span className={styles.badge}>
                             {isZh ? '站点' : 'Site'}: {turn.answer.site}
                           </span>
@@ -1589,6 +1593,40 @@ export function ResultSurface() {
                       </details>
                     )}
                   </div>
+                  {!turn.streaming && !turn.error && Boolean(turn.answer?.coreMeaning.trim()) && (
+                    <div className={styles.assistantActions}>
+                      <span className={styles.iconBtnWrap}>
+                        <button
+                          type="button"
+                          className={`${styles.iconBtn} ${styles.assistantActionBtn}`}
+                          aria-label={isZh ? '复制结果' : 'Copy Result'}
+                          aria-describedby={`result-copy-tip-${turn.requestId}`}
+                          onClick={() =>
+                            void handleCopyTurnResult(turn.requestId, turn.answer!.coreMeaning)
+                          }
+                        >
+                          {copiedTurnId === turn.requestId ? (
+                            <CheckIcon size={15} />
+                          ) : (
+                            <CopyIcon size={15} />
+                          )}
+                        </button>
+                        <span
+                          id={`result-copy-tip-${turn.requestId}`}
+                          role="tooltip"
+                          className={styles.iconTooltip}
+                        >
+                          {copiedTurnId === turn.requestId
+                            ? isZh
+                              ? '已复制'
+                              : 'Copied'
+                            : isZh
+                              ? '复制结果'
+                              : 'Copy Result'}
+                        </span>
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
             )
@@ -1638,21 +1676,7 @@ export function ResultSurface() {
                     disabled={!canFollowUp}
                     onClick={() => setFollowUpWebSearch((prev) => !prev)}
                   >
-                    <svg
-                      width="17"
-                      height="17"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <circle cx="12" cy="12" r="9.5" />
-                      <path d="M2.5 12h19" />
-                      <path d="M12 2.5a14.5 14.5 0 0 1 0 19 14.5 14.5 0 0 1 0-19Z" />
-                    </svg>
+                    <GlobeIcon size={17} />
                   </button>
                   <span id="result-web-toggle-tip" role="tooltip" className={styles.iconTooltip}>
                     {followUpWebSearch
@@ -1673,24 +1697,7 @@ export function ResultSurface() {
                       aria-describedby="result-web-verify-tip"
                       onClick={() => void handleVerifyOnWeb()}
                     >
-                      <svg
-                        width="17"
-                        height="17"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.8"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
-                      >
-                        <path d="M20 11.5a8.5 8.5 0 1 0-8.5 8.5" />
-                        <path d="M3 11.5h17" />
-                        <path d="M11.5 3a12.5 12.5 0 0 0 0 17" />
-                        <path d="M11.5 3c2.2 2.2 3.5 5.2 3.7 8.5" />
-                        <circle cx="17.2" cy="17.2" r="3.2" />
-                        <path d="m19.6 19.6 2.2 2.2" />
-                      </svg>
+                      <WebVerifyIcon />
                     </button>
                     <span id="result-web-verify-tip" role="tooltip" className={styles.iconTooltip}>
                       {isZh ? '联网查证' : 'Verify on Web'}
@@ -1737,10 +1744,7 @@ export function ResultSurface() {
                       aria-describedby="result-pause-tip"
                       onClick={() => void handleCancel()}
                     >
-                      <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true">
-                        <rect x="6.5" y="5" width="3.5" height="14" rx="1" fill="currentColor" />
-                        <rect x="14" y="5" width="3.5" height="14" rx="1" fill="currentColor" />
-                      </svg>
+                      <PauseIcon />
                     </button>
                     <span
                       id="result-pause-tip"
@@ -1760,20 +1764,7 @@ export function ResultSurface() {
                       disabled={!canFollowUp || submittingFollowUp || !followUpText.trim()}
                       onClick={() => void handleSendFollowUp()}
                     >
-                      <svg
-                        width="18"
-                        height="18"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2.1"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
-                      >
-                        <path d="M12 19V5" />
-                        <path d="m6 11 6-6 6 6" />
-                      </svg>
+                      <SendArrowIcon />
                     </button>
                     <span
                       id="result-send-tip"
@@ -1797,6 +1788,7 @@ export function ResultSurface() {
           )
           const showIncompleteSinkBanner = Boolean(sinkReport && !allSinksOk)
           const showReviewAndSave = Boolean(
+            openPayload.actionId === 'explain' &&
             !streaming &&
             activeAnswer &&
             !activeAnswer.interrupted &&
@@ -1805,6 +1797,7 @@ export function ResultSurface() {
             !(sinkReport && sinkReport.draftId === activeDraft.id && allSinksOk),
           )
           const showUpdateTerm = Boolean(
+            openPayload.actionId === 'explain' &&
             !streaming &&
             activeAnswer &&
             !activeAnswer.interrupted &&

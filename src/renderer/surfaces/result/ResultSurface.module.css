@@ -155,7 +155,9 @@
 
 .messageRowAssistant {
   display: flex;
-  justify-content: flex-start;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
 }
 
 .assistantBubble {
@@ -167,6 +169,18 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.assistantActions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 2px;
+}
+
+.assistantActionBtn {
+  width: 26px;
+  height: 26px;
 }
 
 .sectionLabelRow {

@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { GlossaeError } from '@contracts/errors'
 import type {
   AiDeltaPayload,
   AiDonePayload,
@@ -17,6 +18,7 @@ import type {
   WindowPort,
 } from '@core/ports/index'
 import { createAppIpcRouter } from '@main/ipc/handlers'
+import { ConversationArchiveService } from '@main/services/conversations'
 import { RequestPipelineService } from '@main/services/requests'
 import { SelectionContextService } from '@main/services/selection'
 import { SettingsService } from '@main/services/settings'
@@ -483,6 +485,589 @@ describe('M1a 统一请求管线集成测试', () => {
     expect(selectionService.handleSelectionDetected(snap, undefined, { viaHotkey: true })).toBe(
       true,
     )
+  })
+
+  it('SelectionContextService 跨平台归一化隐私黑名单，并在异步 L2、编辑层、冻结与 Abort 竞态下保持一致', async () => {
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'glossae-sel-race-'))
+    tempDirs.push(userDataDir)
+    const settingsService = new SettingsService({
+      userDataDir,
+      secretPort: new FakeSecretPort(),
+    })
+    settingsService.updateSettings({
+      excludedApps: ['1Password', 'Bitwarden.app', 'keepassxc.exe'],
+    })
+
+    let shownCount = 0
+    let resolveL2!: (val: { surrounding: string | null }) => void
+    const contextChanges: string[] = []
+    let activeDuringCapture = false
+
+    const svc = new SelectionContextService({
+      settingsService,
+      onSelectionShow: () => {
+        shownCount += 1
+      },
+      onContextChanged: (ctx) => {
+        if (ctx.surrounding) contextChanges.push(ctx.surrounding)
+      },
+      onToolbarHide: () => undefined,
+      captureSurroundingL2: (sel) => {
+        activeDuringCapture = svc.isSelectionActive(sel.id)
+        return new Promise((resolve) => {
+          resolveL2 = resolve
+        })
+      },
+    })
+
+    // 1. 隐私黑名单跨平台归一化
+    expect(
+      svc.isExcludedWindowInfo({
+        appName: '1Password Password Manager',
+        executableName: '1Password.exe',
+      }),
+    ).toBe(true)
+    expect(svc.isExcludedWindowInfo({ appName: 'KeePassXC', executableName: 'KeePassXC' })).toBe(
+      true,
+    )
+    expect(
+      svc.handleSelectionDetected({
+        id: 'sel-blocked',
+        text: 'secret',
+        sourceApp: 'Bitwarden',
+        surface: 'external',
+        capturedAt: new Date().toISOString(),
+      }),
+    ).toBe(false)
+    expect(shownCount).toBe(0)
+
+    // 2. 启动 L2 时 isSelectionActive 立即为 true，编辑 L1 后不丢失 L2 回填
+    svc.handleSelectionDetected({
+      id: 'sel-1',
+      text: 'Kubernetes',
+      surface: 'external',
+      sourceApp: 'Safari',
+      windowTitle: 'Docs',
+      capturedAt: new Date().toISOString(),
+    })
+    expect(activeDuringCapture).toBe(true)
+    svc.updateContextLayer({ selectionId: 'sel-1', layer: 'l1', enabled: false })
+    resolveL2({ surrounding: 'Kubernetes schedules containerized workloads.' })
+    await waitFor(() => contextChanges.includes('Kubernetes schedules containerized workloads.'))
+
+    // 3. freezeForRun 后 L2 完成仍可被 waitForPendingL2 取回
+    svc.handleSelectionDetected({
+      id: 'sel-2',
+      text: 'Raft',
+      surface: 'external',
+      sourceApp: 'Safari',
+      windowTitle: 'Paper',
+      capturedAt: new Date().toISOString(),
+    })
+    svc.freezeForRun('sel-2')
+    resolveL2({ surrounding: 'Raft is a consensus algorithm.' })
+    const waited = await svc.waitForPendingL2('sel-2', 500)
+    expect(waited.timedOut).toBe(false)
+    expect(waited.surrounding).toBe('Raft is a consensus algorithm.')
+
+    // 4. 用户手写 L2 后清除挂起态；AbortSignal 立即唤醒等待
+    svc.handleSelectionDetected({
+      id: 'sel-3',
+      text: 'Zero-Copy',
+      sourceApp: 'Safari',
+      surface: 'external',
+      capturedAt: new Date().toISOString(),
+    })
+    svc.updateContextLayer({
+      selectionId: 'sel-3',
+      layer: 'l2',
+      enabled: true,
+      surrounding: '用户手写的前后文',
+    })
+    expect(svc.hasPendingL2('sel-3')).toBe(false)
+
+    svc.handleSelectionDetected({
+      id: 'sel-4',
+      text: 'Consensus',
+      sourceApp: 'Safari',
+      surface: 'external',
+      capturedAt: new Date().toISOString(),
+    })
+    const ac = new AbortController()
+    const t0 = performance.now()
+    setTimeout(() => ac.abort(), 30)
+    const abortedWait = await svc.waitForPendingL2('sel-4', 2000, ac.signal)
+    expect(abortedWait.timedOut).toBe(false)
+    expect(performance.now() - t0).toBeLessThan(500)
+    resolveL2({ surrounding: null })
+  })
+
+  it('视觉 failover 隔离失败候选 OCR 原文，工作台续聊保留历史文档并在纯文本 failover 时剥离截图', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glossae-failover-ws-'))
+    tempDirs.push(dir)
+    const settingsService = new SettingsService({
+      userDataDir: dir,
+      secretPort: new FakeSecretPort(),
+    })
+    settingsService.updateSettings({
+      onboardingCompleted: true,
+      archive: { enabled: true, saveCaptureImages: true },
+      profiles: [
+        {
+          id: 'p-non-vision',
+          name: 'TextOnly',
+          protocol: 'openai',
+          baseUrl: 'https://api.example.com/v1',
+          model: 'text-only',
+          vision: false,
+          jsonMode: true,
+          contextWindow: 16000,
+          maxOutputTokens: 1024,
+          temperature: 0.2,
+        },
+        {
+          id: 'p-vision',
+          name: 'VisionModel',
+          protocol: 'openai',
+          baseUrl: 'https://api.example.com/v1',
+          model: 'vision-pro',
+          vision: true,
+          jsonMode: true,
+          contextWindow: 16000,
+          maxOutputTokens: 1024,
+          temperature: 0.2,
+        },
+      ],
+      apiKeyWrites: [
+        { profileId: 'p-non-vision', apiKey: 'sk-text-only-123456' },
+        { profileId: 'p-vision', apiKey: 'sk-vision-pro-123456' },
+      ],
+      activeProfileId: 'p-non-vision',
+    })
+
+    const selectionService = new SelectionContextService({
+      settingsService,
+      onSelectionShow: () => undefined,
+      onContextChanged: () => undefined,
+      onToolbarHide: () => undefined,
+    })
+    const archive = new ConversationArchiveService({ userDataDir: dir, settingsService })
+
+    // 1. 截图解释：候选 A（非视觉）拉起 OCR 后失败 -> failover 到候选 B（视觉）成功，最终答案不含候选 A 的 OCR 文本
+    const seenModels: string[] = []
+    let doneAnswer: { ocrText?: string; coreMeaning: string } | null = null
+    const captureProvider: ProviderPort = {
+      async *stream(req) {
+        seenModels.push(req.profile.model)
+        if (req.profile.model === 'text-only') {
+          throw new GlossaeError('E_PROVIDER_TIMEOUT', 'text-only failed', { retryable: true })
+        }
+        yield {
+          type: 'text',
+          text: JSON.stringify({
+            title: '视觉解析',
+            kind: 'term',
+            coreMeaning: '来自视觉模型的直接解析结果',
+            keyPoints: ['要点'],
+            evidenceSpan: '视觉解析',
+            confidence: 'high',
+            alternatives: [],
+            domain: '技术',
+          }),
+        }
+        yield { type: 'done' }
+      },
+      async listModels() {
+        return []
+      },
+      async test() {
+        return { ok: true, latencyMs: 5 }
+      },
+    }
+
+    const capturePipeline = new RequestPipelineService({
+      settingsService,
+      selectionService,
+      providerPort: captureProvider,
+      windowPort: new FakeWindowPort(),
+      callbacks: {
+        openResultPanel: () => undefined,
+        closeResultPanel: () => undefined,
+        hideToolbar: () => undefined,
+        writeClipboardText: () => undefined,
+        openExternalUrl: async () => undefined,
+        sendAiStarted: () => undefined,
+        sendAiDelta: () => undefined,
+        sendAiDone: ({ answer }) => {
+          doneAnswer = answer
+        },
+        sendAiError: () => undefined,
+        resolveOcrForVisionFallback: async () => '来自失败候选的敏感 OCR 原文',
+      },
+    })
+
+    const capReqId = capturePipeline.runCaptureAction({
+      captureSessionId: 'cap-1',
+      context: {
+        id: 'ctx-cap-1',
+        selection: '',
+        mode: 'selection',
+        origin: 'capture',
+        sourceApp: 'Preview',
+        windowTitle: 'Doc',
+        captureSessionId: 'cap-1',
+        budgetTokens: 1200,
+        layers: { l1: true, l2: false, l3: false, l4: false },
+        capturedAt: new Date().toISOString(),
+      },
+      imageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      originalImageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      ocrText: null,
+      includeImage: true,
+    })
+    capturePipeline.handleResultReady(capReqId)
+    await waitFor(() => doneAnswer !== null)
+    expect(seenModels).toEqual(['text-only', 'vision-pro'])
+    expect(doneAnswer!.coreMeaning).toBe('来自视觉模型的直接解析结果')
+    expect(doneAnswer!.ocrText).toBeUndefined()
+    capturePipeline.disposeAll()
+
+    // 2. 工作台续聊：保留历史文档、关闭自动留档仍持久化既有会话，且视觉转纯文本 failover 不携带截图
+    archive.upsertTurn({
+      conversationId: 'doc-conv-1',
+      origin: 'page',
+      selectionText: 'Doc Title',
+      documentText: 'UNIQUE_DOCUMENT_BODY_SECRET_TOKEN_XYZ',
+      turn: {
+        requestId: 'r-init',
+        requestKind: 'first',
+        actionId: 'explain',
+        promptText: 'Doc Title',
+        answer: {
+          title: 'Doc Title',
+          kind: 'term',
+          coreMeaning: '首轮总结',
+          keyPoints: [],
+          evidenceSpan: 'Doc Title',
+          confidence: 'high',
+          alternatives: [],
+          domain: 'AI',
+        },
+        createdAt: '2026-12-06T00:00:00.000Z',
+      },
+    })
+    archive.upsertTurn({
+      conversationId: 'cap-conv-failover',
+      origin: 'capture',
+      selectionText: 'Architecture Diagram',
+      captureImageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      turn: {
+        requestId: 'r-0',
+        requestKind: 'first',
+        actionId: 'explain',
+        promptText: '解释截图',
+        answer: {
+          title: 'Diagram',
+          kind: 'term',
+          coreMeaning: '首轮视觉解读',
+          keyPoints: [],
+          evidenceSpan: 'Architecture Diagram',
+          confidence: 'high',
+          alternatives: [],
+          domain: 'AI',
+        },
+        createdAt: '2026-12-06T00:00:00.000Z',
+      },
+    })
+
+    settingsService.updateSettings({
+      activeProfileId: 'p-vision',
+      archive: { enabled: false },
+    })
+
+    const wsCalls: Array<{ profileId: string; hasImage: boolean; prompt: string }> = []
+    let wsDoneCount = 0
+    const wsProvider: ProviderPort = {
+      async *stream(req) {
+        wsCalls.push({
+          profileId: req.profile.id,
+          hasImage: Boolean(req.imageDataUrl),
+          prompt: req.messages.map((m) => m.content).join('\n'),
+        })
+        if (req.imageDataUrl && req.profile.id === 'p-vision') {
+          throw new GlossaeError('E_PROVIDER_TIMEOUT', '主视觉模型超时', { retryable: true })
+        }
+        yield {
+          type: 'text',
+          text: JSON.stringify({
+            title: 'Reply',
+            kind: 'term',
+            coreMeaning: '工作台回复成功',
+            keyPoints: [],
+            evidenceSpan: 'Reply',
+            confidence: 'high',
+            alternatives: [],
+            domain: null,
+          }),
+        }
+        yield { type: 'done' }
+      },
+      async listModels() {
+        return []
+      },
+      async test() {
+        return { ok: true, latencyMs: 1 }
+      },
+    }
+
+    const wsPipeline = new RequestPipelineService({
+      settingsService,
+      selectionService,
+      providerPort: wsProvider,
+      windowPort: new FakeWindowPort(),
+      conversationArchive: archive,
+      callbacks: {
+        hideToolbar: () => undefined,
+        openResultPanel: () => undefined,
+        closeResultPanel: () => undefined,
+        sendAiStarted: () => undefined,
+        sendAiDelta: () => undefined,
+        sendAiDone: () => undefined,
+        sendAiError: () => undefined,
+        writeClipboardText: () => undefined,
+        openExternalUrl: async () => undefined,
+        sendWorkspaceAiDone: () => {
+          wsDoneCount += 1
+        },
+      },
+    })
+
+    wsPipeline.runWorkspaceChatTurn({
+      conversationId: 'doc-conv-1',
+      instruction: '请结合原文回答',
+    })
+    await waitFor(() => wsDoneCount === 1)
+    expect(wsCalls[0]!.prompt).toContain('UNIQUE_DOCUMENT_BODY_SECRET_TOKEN_XYZ')
+    expect(archive.getById('doc-conv-1')?.turns).toHaveLength(2)
+
+    wsPipeline.runWorkspaceChatTurn({
+      conversationId: 'cap-conv-failover',
+      instruction: '再详细讲一下',
+    })
+    await waitFor(() => wsDoneCount === 2)
+    expect(wsCalls.slice(1).map(({ profileId, hasImage }) => ({ profileId, hasImage }))).toEqual([
+      { profileId: 'p-vision', hasImage: true },
+      { profileId: 'p-non-vision', hasImage: false },
+    ])
+    wsPipeline.disposeAll()
+
+    // 验证主进程请求管线按 answerLanguage（显式指定与 auto 跟随系统语言）同步多语言系统提示词
+    const capturedSystems: string[] = []
+    let langDoneCount = 0
+    const langProvider: ProviderPort = {
+      async *stream(req) {
+        capturedSystems.push(req.system)
+        yield {
+          type: 'text',
+          text: JSON.stringify({
+            title: 'Muse',
+            kind: 'term',
+            coreMeaning: 'Personal AI agent.',
+            keyPoints: [],
+            evidenceSpan: 'Muse',
+            confidence: 'high',
+            alternatives: [],
+            domain: 'AI',
+          }),
+        }
+        yield { type: 'done' }
+      },
+      async listModels() {
+        return []
+      },
+      async test() {
+        return { ok: true, latencyMs: 1 }
+      },
+    }
+
+    const langPipeline = new RequestPipelineService({
+      settingsService,
+      selectionService,
+      providerPort: langProvider,
+      windowPort: new FakeWindowPort(),
+      conversationArchive: archive,
+      getSystemLocale: () => 'fr-FR',
+      callbacks: {
+        hideToolbar: () => undefined,
+        openResultPanel: () => undefined,
+        closeResultPanel: () => undefined,
+        sendAiStarted: () => undefined,
+        sendAiDelta: () => undefined,
+        sendAiDone: () => undefined,
+        sendAiError: () => undefined,
+        writeClipboardText: () => undefined,
+        openExternalUrl: async () => undefined,
+        sendWorkspaceAiDone: () => {
+          langDoneCount += 1
+        },
+      },
+    })
+
+    // 1. answerLanguage = 'auto' 且 language = 'system' -> 跟随 getSystemLocale() = 'fr-FR'
+    settingsService.updateSettings({ language: 'system', answerLanguage: 'auto' })
+    langPipeline.runWorkspaceChatTurn({
+      conversationId: 'doc-conv-1',
+      instruction: 'Explique Muse',
+    })
+    await waitFor(() => langDoneCount === 1)
+    expect(capturedSystems[0]).toContain('Vous êtes Glossae')
+    expect(capturedSystems[0]).toContain('Règles de réponse aux relances')
+
+    // 2. 显式切换为 ja-JP -> 全量切换为日文追问约束提示词
+    settingsService.updateSettings({ answerLanguage: 'ja-JP' })
+    langPipeline.runWorkspaceChatTurn({
+      conversationId: 'doc-conv-1',
+      instruction: 'Muse を説明して',
+    })
+    await waitFor(() => langDoneCount === 2)
+    expect(capturedSystems[1]).toContain('あなたは Glossae デスクトップ読書アシスタント')
+    expect(capturedSystems[1]).toContain('追加質問への回答ルール')
+    langPipeline.disposeAll()
+
+    // 验证润色动作：不触发自动联网搜索、跳过慢速 L2 OCR 等待不报 contextTimeout、跳过证据匹配，且仅“解释”进入待审核知识库
+    let webSearchCalledForPolish = 0
+    const autoDraftActions: string[] = []
+    let polishDoneAnswer: AiDonePayload['answer'] | null = null
+    let polishRequestId = ''
+    const polishProvider: ProviderPort = {
+      async *stream() {
+        yield {
+          type: 'text',
+          text: JSON.stringify({
+            title: '润色',
+            kind: 'passage',
+            coreMeaning: '这套方案运行在 Windows 本机，整合了查询插件与群内工具，开箱即用。',
+            keyPoints: ['不应展示的分点修改说明'],
+            evidenceSpan: '不应展示的引用',
+            confidence: 'high',
+            alternatives: ['备选'],
+            domain: '软件工具',
+          }),
+        }
+        yield { type: 'done' }
+      },
+      async listModels() {
+        return []
+      },
+      async test() {
+        return { ok: true, latencyMs: 1 }
+      },
+    }
+
+    settingsService.updateSettings({
+      search: {
+        engines: settingsService.getSettingsView().search.engines,
+        activeEngineId: settingsService.getSettingsView().search.activeEngineId,
+        webSearch: { mode: 'builtin', trigger: 'auto', provider: 'duckduckgo' },
+      },
+    })
+
+    const slowL2SelectionService = new SelectionContextService({
+      settingsService,
+      onSelectionShow: () => undefined,
+      onToolbarHide: () => undefined,
+      onContextChanged: () => undefined,
+      captureSurroundingL2: () =>
+        new Promise((resolve) => setTimeout(() => resolve({ surrounding: '慢速上下文' }), 500)),
+    })
+
+    const fakeKnowledge = {
+      createAutoDraft(input: { action: string }) {
+        autoDraftActions.push(input.action)
+        return {
+          id: `draft-${autoDraftActions.length}`,
+          status: 'draft' as const,
+          action: input.action as 'explain',
+        } as never
+      },
+      createOrUpdateRevisionDraft() {
+        return { draftId: 'rev-1', draft: { id: 'rev-1', status: 'draft' as const } as never }
+      },
+      lookupFeedbackEntries() {
+        return []
+      },
+    }
+
+    const polishPipeline = new RequestPipelineService({
+      settingsService,
+      selectionService: slowL2SelectionService,
+      providerPort: polishProvider,
+      windowPort: new FakeWindowPort(),
+      knowledgeService: fakeKnowledge,
+      l2WaitTimeoutMs: 40,
+      webSearchPort: {
+        async search() {
+          webSearchCalledForPolish += 1
+          return []
+        },
+      },
+      callbacks: {
+        hideToolbar: () => undefined,
+        openResultPanel: (payload) => {
+          polishRequestId = payload.requestId
+        },
+        closeResultPanel: () => undefined,
+        sendAiStarted: () => undefined,
+        sendAiDelta: () => undefined,
+        sendAiDone: (payload) => {
+          polishDoneAnswer = payload.answer
+        },
+        sendAiError: () => undefined,
+        writeClipboardText: () => undefined,
+        openExternalUrl: async () => undefined,
+      },
+    })
+
+    slowL2SelectionService.handleSelectionDetected({
+      id: 'sel-polish-1',
+      text: '把几个插件合在一起跑在 Windows 本地，做群聊机器人。',
+      sourceApp: 'Notes',
+      surface: 'external',
+      bounds: { x: 10, y: 10, width: 100, height: 20 },
+      capturedAt: '2026-12-07T00:00:00Z',
+    })
+    polishPipeline.runToolbarAction({ actionId: 'polish', selectionId: 'sel-polish-1' })
+    polishPipeline.handleResultReady(polishRequestId)
+    await waitFor(() => polishDoneAnswer !== null)
+
+    expect(webSearchCalledForPolish).toBe(0)
+    expect(polishDoneAnswer!.coreMeaning).toContain('这套方案运行在 Windows 本机')
+    expect(polishDoneAnswer!.keyPoints).toEqual([])
+    expect(polishDoneAnswer!.evidenceSpan).toBe('')
+    expect(polishDoneAnswer!.alternatives).toEqual([])
+    expect(polishDoneAnswer!.evidenceUnverified).toBeUndefined()
+    expect(polishDoneAnswer!.degradedReasons ?? []).not.toContain('contextTimeout')
+    expect(autoDraftActions).toEqual([])
+    expect(() => polishPipeline.createRevisionDraft(polishRequestId)).toThrow(/仅“解释”动作/)
+
+    // 总结与翻译同样不进入待审核知识库；仅解释进入待审核知识库
+    for (const actionId of ['summarize', 'translate', 'explain'] as const) {
+      polishDoneAnswer = null
+      const selId = `sel-${actionId}-1`
+      slowL2SelectionService.handleSelectionDetected({
+        id: selId,
+        text: '测试词条内容',
+        sourceApp: 'Notes',
+        surface: 'external',
+        bounds: { x: 10, y: 10, width: 100, height: 20 },
+        capturedAt: '2026-12-07T00:00:00Z',
+      })
+      polishPipeline.runToolbarAction({ actionId, selectionId: selId })
+      polishPipeline.handleResultReady(polishRequestId)
+      await waitFor(() => polishDoneAnswer !== null)
+    }
+    expect(autoDraftActions).toEqual(['explain'])
+    polishPipeline.disposeAll()
   })
 })
 

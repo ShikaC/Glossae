@@ -112,6 +112,202 @@ export function sliceByCodePoints(text: string, maxLen: number): string {
 }
 
 /**
+ * 按 Unicode 码点截断文本，超出 maxLen 时追加省略号。
+ */
+export function truncateByCodePoints(text: string, maxLen: number, ellipsis = '…'): string {
+  if (maxLen <= 0) return ''
+  const chars = Array.from(text)
+  if (chars.length <= maxLen) return text
+  return `${chars.slice(0, maxLen).join('')}${ellipsis}`
+}
+
+/** 触发多行无换行选区剪贴板结构补读的最小长度与跨行高度阈值 */
+const STRUCTURE_UPGRADE_MIN_MULTILINE_CHARS = 20
+const STRUCTURE_UPGRADE_MIN_MULTILINE_HEIGHT = 32
+const STRUCTURE_UPGRADE_LONG_FLAT_CHARS = 60
+
+export interface StructureUpgradeCheckParams {
+  text: string
+  fromClipboard: boolean
+  bounds?: Rect
+  verticalDragSpan?: number
+}
+
+/**
+ * 判断由辅助功能接口（AXAPI / UIA）读取的选区是否疑似被展平为单行而需要剪贴板补读以恢复段落换行：
+ * - 已来自剪贴板、已含换行符、过短词条或纯 URL 一律跳过，避免单词查词产生额外开销
+ * - 当无换行选区跨越多行（高度或拖选纵距 ≥ 32px 且字数 ≥ 20）或长度 ≥ 60 字符时返回 true
+ */
+export function shouldAttemptStructurePreservingClipboardRead(
+  params: StructureUpgradeCheckParams,
+): boolean {
+  if (params.fromClipboard) return false
+  const trimmed = params.text.trim()
+  if (!trimmed) return false
+  if (/[\r\n]/.test(trimmed)) return false
+  if (/^https?:\/\/\S+$/i.test(trimmed)) return false
+
+  const cpLen = codePointLength(trimmed)
+  if (cpLen < STRUCTURE_UPGRADE_MIN_MULTILINE_CHARS) return false
+
+  const spanY = Math.max(params.bounds?.height ?? 0, params.verticalDragSpan ?? 0)
+  if (spanY >= STRUCTURE_UPGRADE_MIN_MULTILINE_HEIGHT) {
+    return true
+  }
+  return cpLen >= STRUCTURE_UPGRADE_LONG_FLAT_CHARS
+}
+
+function compactSelectionForCompare(text: string): string {
+  return text.replace(/[\s\u00a0\u200b-\u200d\ufeff]+/g, '')
+}
+
+/**
+ * 规范化多段选区与长文文本的换行排版：
+ * - 统一 CRLF / CR 为 LF，清理每行尾部多余空格与不间断空白
+ * - 将 3 个及以上连续空行折叠为标准段落空行 `\n\n`，完整保留单行换行与双换行分段结构
+ */
+export function normalizeSelectionParagraphs(text: string): string {
+  if (!text) return ''
+  const normalizedLines = text
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t\f\v\u00a0]+$/g, ''))
+  return normalizedLines
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/**
+ * 校验剪贴板补读结果是否与辅助功能原始选区一致且真正恢复了换行结构：
+ * - 仅当剪贴板文本包含真实换行符、且与原文一致（支持精确匹配、首尾锚点或正文多点采样锚点命中）时采纳
+ * - 兼容微信公众号/网页长文中 AXAPI 重复采集头像作者标签或增减列表符号造成的少量字数差异
+ * - 任何不匹配情况一律回退保留原始 axText，杜绝误取剪贴板无关内容
+ */
+export function pickStructurePreservingSelectionText(
+  axText: string,
+  clipboardText: string | null | undefined,
+): string {
+  if (!clipboardText) return axText
+  const normalizedClip = normalizeSelectionParagraphs(clipboardText)
+  if (!/\n/.test(normalizedClip)) return axText
+
+  const axCompact = compactSelectionForCompare(axText)
+  const clipCompact = compactSelectionForCompare(normalizedClip)
+  if (!axCompact || !clipCompact) return axText
+
+  if (axCompact === clipCompact) {
+    return normalizedClip
+  }
+
+  const axChars = Array.from(axCompact)
+  const clipChars = Array.from(clipCompact)
+  const minLen = Math.min(axChars.length, clipChars.length)
+  const maxLen = Math.max(axChars.length, clipChars.length)
+  const ratio = maxLen > 0 ? minLen / maxLen : 0
+  if (ratio < 0.6) {
+    return axText
+  }
+
+  if (clipCompact.includes(axCompact) || axCompact.includes(clipCompact)) {
+    return normalizedClip
+  }
+
+  const anchorLen = Math.min(12, Math.floor(minLen / 3))
+  if (anchorLen >= 4) {
+    const axHead = axChars.slice(0, anchorLen).join('')
+    const clipHead = clipChars.slice(0, anchorLen).join('')
+    const axTail = axChars.slice(-anchorLen).join('')
+    const clipTail = clipChars.slice(-anchorLen).join('')
+    if (axHead === clipHead && axTail === clipTail) {
+      return normalizedClip
+    }
+  }
+
+  // 长文正文多点采样锚点校验：从原文内部均匀采样 3–5 段子串，至少 60% 逐字命中剪贴板正文即确认为同一篇文章
+  const sampleSize = axChars.length >= 120 ? 14 : axChars.length >= 45 ? 10 : 0
+  if (sampleSize > 0) {
+    const fractions = axChars.length >= 120 ? [0.1, 0.3, 0.5, 0.7, 0.9] : [0.2, 0.5, 0.8]
+    let total = 0
+    let hits = 0
+    for (const frac of fractions) {
+      const start = Math.max(
+        0,
+        Math.min(axChars.length - sampleSize, Math.floor(axChars.length * frac)),
+      )
+      const slice = axChars.slice(start, start + sampleSize).join('')
+      if (!slice) continue
+      total += 1
+      if (clipCompact.includes(slice)) {
+        hits += 1
+      }
+    }
+    if (total > 0 && hits / total >= 0.6) {
+      return normalizedClip
+    }
+  }
+
+  return axText
+}
+
+/** macOS CGEventFlags 修饰键位掩码 */
+const MAC_FLAG_SHIFT = 0x00020000
+const MAC_FLAG_CONTROL = 0x00040000
+const MAC_FLAG_ALTERNATE = 0x00080000
+const MAC_FLAG_COMMAND = 0x00100000
+const MAC_VK_ANSI_A = 0
+const WIN_VK_A = 0x41
+
+export interface SelectAllKeyEventInput {
+  platform: string
+  uniKey?: string
+  vkCode?: number
+  flags?: number
+  sys?: boolean
+  activeModifiers?: {
+    ctrl?: boolean
+    alt?: boolean
+    shift?: boolean
+    meta?: boolean
+  }
+}
+
+/**
+ * 判断底层全局键盘事件是否为「全选」快捷键（macOS Command+A，Windows/Linux Ctrl+A），
+ * 仅在单一主修饰键按下且无 Shift/Alt 等额外组合键时返回 true，避免误命中其它快捷键。
+ */
+export function isSelectAllKeyEvent(input: SelectAllKeyEventInput): boolean {
+  const keyLower = (input.uniKey ?? '').toLowerCase()
+  const flags = input.flags ?? 0
+
+  if (input.platform === 'darwin') {
+    const isA = keyLower === 'a' || input.vkCode === MAC_VK_ANSI_A
+    if (!isA) return false
+    const hasCmd = (flags & MAC_FLAG_COMMAND) !== 0
+    const hasOtherMods = (flags & (MAC_FLAG_SHIFT | MAC_FLAG_CONTROL | MAC_FLAG_ALTERNATE)) !== 0
+    return hasCmd && !hasOtherMods
+  }
+
+  if (input.platform === 'win32') {
+    const isA = keyLower === 'a' || input.vkCode === WIN_VK_A
+    if (!isA || !input.sys) return false
+    const mods = input.activeModifiers
+    if (!mods) return false
+    return Boolean(mods.ctrl) && !mods.alt && !mods.shift && !mods.meta
+  }
+
+  if (input.platform === 'linux') {
+    const isA = keyLower === 'a'
+    if (!isA) return false
+    const hasCtrl = (flags & 0x02) !== 0
+    const hasOtherMods = (flags & (0x01 | 0x04 | 0x08)) !== 0
+    return hasCtrl && !hasOtherMods
+  }
+
+  return false
+}
+
+/**
  * 从 L2 窗口条带 OCR 文本中按选区定位并截取前后各 radiusChars 字符（M3 6.3）。
  * 无法定位时返回 null（交由调用方跳过 L2）。
  */
@@ -124,33 +320,75 @@ export function extractSurroundingFromOcr(
   const cleanSel = selection.trim()
   if (!cleanOcr || !cleanSel) return null
 
-  let idx = cleanOcr.indexOf(cleanSel)
-  let matchLen = cleanSel.length
+  const ocrCodePoints = Array.from(cleanOcr)
+  const selCodePoints = Array.from(cleanSel)
 
-  if (idx < 0) {
-    const lowerOcr = cleanOcr.toLowerCase()
-    const lowerSel = cleanSel.toLowerCase()
-    idx = lowerOcr.indexOf(lowerSel)
+  // 基于码点序列与归一化映射表定位匹配范围，彻底避免 UTF-16 代理对切碎与 toLowerCase 变长字符（如 İ）索引偏移
+  const findRangeInCodePoints = (
+    needle: string,
+    collapseWs: boolean,
+  ): { startCp: number; endCp: number } | null => {
+    const normChars: string[] = []
+    const normToOrigStart: number[] = []
+    const normToOrigEnd: number[] = []
+    let prevWasSpace = false
+    for (let i = 0; i < ocrCodePoints.length; i += 1) {
+      const cp = ocrCodePoints[i]!
+      if (collapseWs && /\s/.test(cp)) {
+        if (prevWasSpace) {
+          if (normToOrigEnd.length > 0) {
+            normToOrigEnd[normToOrigEnd.length - 1] = i + 1
+          }
+          continue
+        }
+        prevWasSpace = true
+        normChars.push(' ')
+        normToOrigStart.push(i)
+        normToOrigEnd.push(i + 1)
+        continue
+      }
+      prevWasSpace = false
+      const lowered = cp.toLowerCase()
+      // 按 UTF-16 码元对齐压入映射，确保 haystack.indexOf(normalizedNeedle) 的 UTF-16 下标在含 Emoji/增补区代理对时精确反查原码点区间
+      for (let u = 0; u < lowered.length; u += 1) {
+        normChars.push(lowered[u]!)
+        normToOrigStart.push(i)
+        normToOrigEnd.push(i + 1)
+      }
+    }
+    const haystack = normChars.join('')
+    const normalizedNeedle = (collapseWs ? needle.replace(/\s+/g, ' ') : needle).toLowerCase()
+    if (!normalizedNeedle) return null
+    const pos = haystack.indexOf(normalizedNeedle)
+    if (pos < 0) return null
+    const endPos = pos + normalizedNeedle.length - 1
+    const startCp = normToOrigStart[pos]
+    const endCp = normToOrigEnd[endPos]
+    if (startCp === undefined || endCp === undefined) return null
+    return { startCp, endCp }
   }
 
-  if (idx < 0) {
-    // 尝试按压缩空白后的短锚点匹配
-    const compactSel = cleanSel.replace(/\s+/g, ' ').slice(0, 24)
-    if (compactSel.length >= 2) {
-      idx = cleanOcr.toLowerCase().indexOf(compactSel.toLowerCase())
-      matchLen = compactSel.length
+  let range: { startCp: number; endCp: number } | null = null
+  const exactIdx = cleanOcr.indexOf(cleanSel)
+  if (exactIdx >= 0) {
+    const startCp = Array.from(cleanOcr.slice(0, exactIdx)).length
+    range = { startCp, endCp: startCp + selCodePoints.length }
+  }
+  if (!range) {
+    range = findRangeInCodePoints(cleanSel, false)
+  }
+  if (!range) {
+    // 尝试按压缩空白后的 24 码点短锚点匹配，同时在 OCR 文本上同步压缩空白
+    const compactSel = sliceByCodePoints(cleanSel.replace(/\s+/g, ' '), 24)
+    if (Array.from(compactSel).length >= 2) {
+      range = findRangeInCodePoints(compactSel, true)
     }
   }
+  if (!range) return null
 
-  if (idx < 0) return null
-
-  const beforeChars = Array.from(cleanOcr.slice(0, idx))
-  const matchedChars = Array.from(cleanOcr.slice(idx, idx + matchLen))
-  const afterChars = Array.from(cleanOcr.slice(idx + matchLen))
-
-  const left = beforeChars.slice(-radiusChars).join('')
-  const right = afterChars.slice(0, radiusChars).join('')
-  const combined = `${left}${matchedChars.join('')}${right}`.trim()
+  const leftStart = Math.max(0, range.startCp - radiusChars)
+  const rightEnd = Math.min(ocrCodePoints.length, range.endCp + radiusChars)
+  const combined = ocrCodePoints.slice(leftStart, rightEnd).join('').trim()
   return combined.length > cleanSel.length ? combined : null
 }
 

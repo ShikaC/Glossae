@@ -192,9 +192,7 @@
   color: var(--text-muted);
 }
 
-.input,
-.select,
-.textarea {
+.input {
   width: 100%;
   padding: 8px 12px;
   border-radius: var(--radius-sm);
@@ -205,31 +203,10 @@
   line-height: 1.4;
 }
 
-.input:focus-visible,
-.select:focus-visible,
-.textarea:focus-visible {
+.input:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
   border-color: var(--accent);
-}
-
-/* 统一重置原生 select 样式，右侧留足 34px 空间放置自定义箭头，避免箭头与边框重叠 */
-.select {
-  appearance: none;
-  -webkit-appearance: none;
-  padding: 8px 34px 8px 12px;
-  cursor: pointer;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 4.25L6 7.75L9.5 4.25' stroke='%2364748b' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 12px center;
-  background-size: 12px 12px;
-  text-overflow: ellipsis;
-}
-
-.textarea {
-  resize: none;
-  font-family: var(--font-mono);
-  font-size: 12px;
 }
 
 .checkboxGroupRow {
@@ -808,29 +785,13 @@
   background: var(--bg-subtle);
 }
 
-/* 模型使用量统计卡片与单价配置 */
-.usageCard {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 14px 16px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-subtle);
-}
-
+/* 模型使用量统计 */
 .usageHeader {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-}
-
-.usageTitle {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text-primary);
 }
 
 .usageGrid {

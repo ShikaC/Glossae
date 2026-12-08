@@ -256,17 +256,50 @@ async function scanMacAppPaths(): Promise<string[]> {
   return results
 }
 
+interface MdlsBatchOptions {
+  execMdls?: (chunk: string[]) => Promise<string>
+  maxBatchMs?: number
+  maxBisectFailures?: number
+  now?: () => number
+}
+
+interface MdlsBatchBudget {
+  tripped: boolean
+  bisectFailures: number
+  maxBisectFailures: number
+  deadlineMs: number
+  now: () => number
+  execMdls: (chunk: string[]) => Promise<string>
+}
+
+const MDLS_BATCH_BUDGET_MS = 6_000
+const MDLS_MAX_BISECT_FAILURES = 8
+
+function isSystemMdlsFailure(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as { killed?: boolean; signal?: string | null; code?: string | number }
+  return Boolean(
+    e.killed || e.signal || e.code === 'ETIMEDOUT' || e.code === 'ENOENT' || e.code === 'EACCES',
+  )
+}
+
+async function defaultExecMdls(chunk: string[]): Promise<string> {
+  const { stdout } = await execFileAsync(
+    '/usr/bin/mdls',
+    ['-name', 'kMDItemCFBundleIdentifier', '-name', 'kMDItemDisplayName', '-raw', '--', ...chunk],
+    { timeout: 3000, maxBuffer: 8 * 1024 * 1024 },
+  )
+  return stdout
+}
+
 async function queryMdlsChunk(
   chunk: string[],
   metaMap: Map<string, { bundleId?: string; displayName?: string }>,
+  budget: MdlsBatchBudget,
 ): Promise<void> {
-  if (chunk.length === 0) return
+  if (chunk.length === 0 || budget.tripped || budget.now() >= budget.deadlineMs) return
   try {
-    const { stdout } = await execFileAsync(
-      '/usr/bin/mdls',
-      ['-name', 'kMDItemCFBundleIdentifier', '-name', 'kMDItemDisplayName', '-raw', '--', ...chunk],
-      { timeout: 3000, maxBuffer: 8 * 1024 * 1024 },
-    )
+    const stdout = await budget.execMdls(chunk)
     const tokens = stdout.split('\0')
     for (let idx = 0; idx < chunk.length; idx++) {
       const appPath = chunk[idx]!
@@ -280,22 +313,43 @@ async function queryMdlsChunk(
         ...(displayName ? { displayName } : {}),
       })
     }
-  } catch {
-    // 单条坏路径导致整批退出码非 0 时自动二分隔离，避免毒化整批元数据
+  } catch (err) {
+    // 超时、被信号终止或二进制不可用属于系统级故障，立即熔断整批并交由本地 Info.plist 兜底
+    if (isSystemMdlsFailure(err) || budget.now() >= budget.deadlineMs) {
+      budget.tripped = true
+      return
+    }
+    // 仅对单条坏路径导致的非 0 退出做有界二分隔离，封顶失败次数避免子进程风暴
+    budget.bisectFailures += 1
+    if (budget.bisectFailures > budget.maxBisectFailures) {
+      budget.tripped = true
+      return
+    }
     if (chunk.length > 1) {
       const mid = Math.ceil(chunk.length / 2)
-      await queryMdlsChunk(chunk.slice(0, mid), metaMap)
-      await queryMdlsChunk(chunk.slice(mid), metaMap)
+      await queryMdlsChunk(chunk.slice(0, mid), metaMap, budget)
+      await queryMdlsChunk(chunk.slice(mid), metaMap, budget)
     }
   }
 }
 
-async function readMacBundleIdsBatch(
+export async function readMacBundleIdsBatch(
   appPaths: string[],
+  options?: MdlsBatchOptions,
 ): Promise<Map<string, { bundleId?: string; displayName?: string }>> {
   const metaMap = new Map<string, { bundleId?: string; displayName?: string }>()
+  const now = options?.now ?? (() => Date.now())
+  const budget: MdlsBatchBudget = {
+    tripped: false,
+    bisectFailures: 0,
+    maxBisectFailures: options?.maxBisectFailures ?? MDLS_MAX_BISECT_FAILURES,
+    deadlineMs: now() + (options?.maxBatchMs ?? MDLS_BATCH_BUDGET_MS),
+    now,
+    execMdls: options?.execMdls ?? defaultExecMdls,
+  }
   for (let i = 0; i < appPaths.length; i += MDLS_CHUNK_SIZE) {
-    await queryMdlsChunk(appPaths.slice(i, i + MDLS_CHUNK_SIZE), metaMap)
+    if (budget.tripped || now() >= budget.deadlineMs) break
+    await queryMdlsChunk(appPaths.slice(i, i + MDLS_CHUNK_SIZE), metaMap, budget)
   }
   return metaMap
 }

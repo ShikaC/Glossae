@@ -25,16 +25,17 @@ import type {
 } from '@contracts/types'
 import {
   buildDedupeKey,
+  matchesGlossaryTagFilter,
   normalizeDomain,
   normalizeSite,
   normalizeTerm,
-  parseDomainTags,
-  parseSiteTags,
+  parseGlossaryTagFilter,
 } from '@core/glossary/index'
 import {
   canPurgeDraft,
   DRAFT_BATCH_LIMIT,
   DRAFT_QUEUE_LIMIT,
+  DRAFT_STATUSES,
   evaluateDraftRejectability,
   validateDraftReview,
 } from '@core/review/index'
@@ -91,6 +92,8 @@ export interface KnowledgeServiceOptions {
   upsertSqliteEntry?: (entry: GlossaryEntry) => void
 }
 
+const VALID_DRAFT_STATUSES = new Set<string>(DRAFT_STATUSES)
+
 function isValidGlossaryRecord(raw: unknown): GlossaryEntry | null {
   if (!raw || typeof raw !== 'object') return null
   const r = raw as Record<string, unknown>
@@ -99,7 +102,15 @@ function isValidGlossaryRecord(raw: unknown): GlossaryEntry | null {
     !r.id ||
     typeof r.term !== 'string' ||
     typeof r.normalizedTerm !== 'string' ||
+    typeof r.action !== 'string' ||
+    typeof r.kind !== 'string' ||
     typeof r.coreMeaning !== 'string' ||
+    !Array.isArray(r.keyPoints) ||
+    typeof r.evidenceQuote !== 'string' ||
+    typeof r.capturedAt !== 'string' ||
+    typeof r.confidence !== 'string' ||
+    typeof r.reviewedAt !== 'string' ||
+    typeof r.updatedAt !== 'string' ||
     !Array.isArray(r.occurrences) ||
     !Array.isArray(r.revisions)
   ) {
@@ -111,12 +122,19 @@ function isValidGlossaryRecord(raw: unknown): GlossaryEntry | null {
 function isValidDraftRecord(raw: unknown): DraftEntry | null {
   if (!raw || typeof raw !== 'object') return null
   const r = raw as Record<string, unknown>
+  const review = r.review as Record<string, unknown> | undefined
   if (
     typeof r.id !== 'string' ||
     !r.id ||
     typeof r.status !== 'string' ||
-    !r.review ||
-    typeof r.review !== 'object' ||
+    !VALID_DRAFT_STATUSES.has(r.status) ||
+    !Array.isArray(r.sinkTargets) ||
+    !review ||
+    typeof review !== 'object' ||
+    typeof review.term !== 'string' ||
+    typeof review.coreMeaning !== 'string' ||
+    typeof review.evidenceQuote !== 'string' ||
+    !Array.isArray(review.keyPoints) ||
     !r.answer ||
     typeof r.answer !== 'object'
   ) {
@@ -165,6 +183,10 @@ export class KnowledgeService {
   private jsonlOk = true
   private draftStoreOk = true
   private sinkRetryOk = true
+  /** 磁盘读取遭遇文件系统异常或损坏原文件备份受阻时置位，阻断覆写/清空既有持久化状态 */
+  private glossaryLoadReadOnly = false
+  private draftsLoadReadOnly = false
+  private sinkRetryLoadReadOnly = false
   private lastRebuiltAt: string | null = null
   private initialized = false
 
@@ -208,10 +230,19 @@ export class KnowledgeService {
     this.loadGlossaryFromDisk()
     this.loadDraftsFromDisk()
     this.initSqliteOnStartup()
+    // 磁盘基础状态加载完毕即置位 initialized，防止后续只读接口因清理写盘失败反复重入启动恢复与重放
+    this.initialized = true
     this.loadAndRecoverSinkRetry()
     this.replayPendingAndFailedOnStartup()
-    this.runRetentionCleanup()
-    this.initialized = true
+    try {
+      this.runRetentionCleanup()
+    } catch (err) {
+      this.draftStoreOk = false
+      this.logger?.warn('knowledge', {
+        code: 'E_DRAFT_STORE_FAILED',
+        message: `启动过期草稿清理写盘失败，已降级继续运行：${err instanceof Error ? err.message : String(err)}`,
+      })
+    }
 
     const status = this.getStatus()
     this.onIndexStatus?.(status)
@@ -484,7 +515,6 @@ export class KnowledgeService {
     mergeMode?: MergeMode
   }): { draftId: string; draft: DraftEntryView } {
     this.ensureInitialized()
-    this.ensureDraftCapacityForNew()
 
     const nowIso = this.now().toISOString()
     const term = input.term.trim()
@@ -520,8 +550,11 @@ export class KnowledgeService {
       })
     }
 
+    // 校验通过后再检查并回收容量，避免非法输入产生删除既有终态草稿的副作用
+    this.ensureDraftCapacityForNew()
+
     const displayAnswer: Omit<AnswerPayload, 'ocrText'> = {
-      title: term || '未命名术语',
+      title: term,
       kind: 'term',
       coreMeaning,
       keyPoints: [...keyPoints],
@@ -1003,7 +1036,7 @@ export class KnowledgeService {
   }
 
   /**
-   * 响应设置中 SQLite 开关的热切换：开启时打开并在缺失/落后时同步重建索引，关闭时释放句柄并通知状态变更。
+   * 响应设置中 SQLite 开关的热切换：开启时通过统一自愈入口打开并按需同步索引，关闭时释放句柄并通知状态变更。
    */
   syncSqliteSetting(enabled: boolean): KnowledgeStatus {
     this.ensureInitialized()
@@ -1014,45 +1047,7 @@ export class KnowledgeService {
       return status
     }
 
-    let opened = this.sqliteIndex.open()
-    if (!opened.ok) {
-      opened = this.sqliteIndex.resetCorruptDatabase()
-    }
-    if (opened.ok) {
-      let needsRebuild = opened.needsRebuild
-      if (!needsRebuild) {
-        try {
-          needsRebuild = this.isSqliteOutOfSync()
-        } catch {
-          needsRebuild = true
-        }
-      }
-      if (needsRebuild) {
-        const allEntries = Array.from(this.entries.values())
-        let rebuilt = false
-        try {
-          this.sqliteIndex.rebuild(allEntries)
-          rebuilt = true
-        } catch {
-          const recovered = this.sqliteIndex.resetCorruptDatabase()
-          if (recovered.ok) {
-            try {
-              this.sqliteIndex.rebuild(allEntries)
-              rebuilt = true
-            } catch {
-              this.sqliteIndex.close()
-            }
-          } else {
-            this.sqliteIndex.close()
-          }
-        }
-        if (rebuilt) {
-          this.lastRebuiltAt = this.now().toISOString()
-          this.reconcileSqliteRetriesAfterRebuild()
-        }
-      }
-    }
-
+    this.openAndSyncSqliteIndex({ reconcileRetries: true, logContext: 'setting' })
     const status = this.getStatus()
     this.onIndexStatus?.(status)
     return status
@@ -1060,30 +1055,35 @@ export class KnowledgeService {
 
   private reconcileSqliteRetriesAfterRebuild(): void {
     let retryChanged = false
-    for (const [draftKey, record] of Array.from(this.retryRecords.entries())) {
-      const jsonlOk = record.targets.find((t) => t.sink === 'jsonl')?.status === 'ok'
-      const currentEntry = this.entries.get(record.entryId)
-      const sqliteTarget = record.targets.find((t) => t.sink === 'sqlite')
-      if (
-        jsonlOk &&
-        sqliteTarget &&
-        sqliteTarget.status !== 'ok' &&
-        currentEntry &&
-        Date.parse(currentEntry.updatedAt) >= Date.parse(record.snapshot.updatedAt)
-      ) {
-        sqliteTarget.status = 'ok'
-        delete sqliteTarget.code
-        record.updatedAt = this.now().toISOString()
-        retryChanged = true
-        if (record.targets.every((t) => t.status === 'ok')) {
-          this.transitionDraftAfterSinks(record.draftId, 'written')
-          this.retryRecords.delete(draftKey)
+    try {
+      for (const [draftKey, record] of Array.from(this.retryRecords.entries())) {
+        const jsonlOk = record.targets.find((t) => t.sink === 'jsonl')?.status === 'ok'
+        const currentEntry = this.entries.get(record.entryId)
+        const sqliteTarget = record.targets.find((t) => t.sink === 'sqlite')
+        if (
+          jsonlOk &&
+          sqliteTarget &&
+          sqliteTarget.status !== 'ok' &&
+          currentEntry &&
+          Date.parse(currentEntry.updatedAt) >= Date.parse(record.snapshot.updatedAt)
+        ) {
+          sqliteTarget.status = 'ok'
+          delete sqliteTarget.code
+          record.updatedAt = this.now().toISOString()
+          retryChanged = true
+          if (record.targets.every((t) => t.status === 'ok')) {
+            const transitioned = this.transitionDraftAfterSinksSafe(record.draftId, 'written')
+            if (transitioned) {
+              this.retryRecords.delete(draftKey)
+            }
+          }
+          this.onSinkStatus?.(this.buildSinkReport(record))
         }
-        this.onSinkStatus?.(this.buildSinkReport(record))
       }
-    }
-    if (retryChanged) {
-      this.persistSinkRetrySafe()
+    } finally {
+      if (retryChanged) {
+        this.persistSinkRetrySafe()
+      }
     }
   }
 
@@ -1093,6 +1093,12 @@ export class KnowledgeService {
   rebuildIndex(): KnowledgeStatus {
     this.ensureInitialized()
     this.loadGlossaryFromDisk()
+    if (this.glossaryLoadReadOnly) {
+      throw new GlossaeError(
+        'E_STORE_CORRUPT',
+        '读取 glossary.jsonl 时发生文件系统异常，为防止清空现有 SQLite 索引已暂停重建，请检查文件权限后重试',
+      )
+    }
 
     const knowledgeSettings = this.settingsService.getKnowledgeSettings()
     if (knowledgeSettings.sqlite.enabled) {
@@ -1111,7 +1117,16 @@ export class KnowledgeService {
         if (!recovered.ok) {
           throw new GlossaeError('E_SINK_WRITE_FAILED', 'SQLite 索引损坏且重建失败')
         }
-        this.sqliteIndex.rebuild(allEntries)
+        try {
+          this.sqliteIndex.rebuild(allEntries)
+        } catch (err) {
+          // 二次重建失败时必须关闭刚重置的空库，使查询平滑回退 JSONL 线性扫描而非持续返回空列表
+          this.sqliteIndex.close()
+          throw new GlossaeError(
+            'E_SINK_WRITE_FAILED',
+            `SQLite 索引重建失败：${err instanceof Error ? err.message : String(err)}`,
+          )
+        }
       }
       this.lastRebuiltAt = this.now().toISOString()
 
@@ -1151,6 +1166,7 @@ export class KnowledgeService {
       const read = readJsonlLatestWinsSync(this.glossaryPath, isValidGlossaryRecord)
       this.entries = read.items
       this.jsonlOk = read.corruptLines === 0
+      this.glossaryLoadReadOnly = false
       if (read.ignoredTrailingHalfLine) {
         // 若同时存在中间损坏行，先留存备份再重写，防止可抢救损坏记录被无备份擦除
         const safeToRewrite =
@@ -1166,39 +1182,59 @@ export class KnowledgeService {
         })
       }
     } catch (err) {
-      this.entries = new Map()
+      // 启动首次读失败清空未初始化映射；运行期重建读失败保留内存中已有健康条目
+      if (!this.initialized) {
+        this.entries = new Map()
+      }
       this.jsonlOk = false
+      this.glossaryLoadReadOnly = true
       this.logger?.error('knowledge', {
         code: 'E_STORE_CORRUPT',
-        message: `读取 glossary.jsonl 失败：${err instanceof Error ? err.message : String(err)}`,
+        message: `读取 glossary.jsonl 失败，已启用只读保护防止清空索引或破坏去重：${err instanceof Error ? err.message : String(err)}`,
       })
     }
   }
 
   private loadDraftsFromDisk(): void {
+    let read: ReturnType<typeof readJsonlLatestWinsSync<DraftEntry>>
     try {
-      const read = readJsonlLatestWinsSync(this.draftsPath, isValidDraftRecord)
-      this.drafts = read.items
-      this.draftStoreOk = read.corruptLines === 0
-      if (read.ignoredTrailingHalfLine) {
+      read = readJsonlLatestWinsSync(this.draftsPath, isValidDraftRecord)
+    } catch (err) {
+      this.drafts = new Map()
+      this.draftStoreOk = false
+      this.draftsLoadReadOnly = true
+      this.logger?.error('knowledge', {
+        code: 'E_STORE_CORRUPT',
+        message: `读取 drafts.jsonl 失败，已启用只读保护防止覆写草稿队列与写入意图：${err instanceof Error ? err.message : String(err)}`,
+      })
+      return
+    }
+
+    this.drafts = read.items
+    this.draftStoreOk = read.corruptLines === 0
+    this.draftsLoadReadOnly = false
+
+    // 尾部半行自修写盘与读取阶段严格隔离：写盘受阻（如 ENOSPC/EROFS）时保留已完整读出的草稿并放行恢复流程
+    if (read.ignoredTrailingHalfLine) {
+      try {
         const safeToRewrite =
           read.corruptLines === 0 || this.backupFileBeforeRepair(this.draftsPath, 'drafts')
         if (safeToRewrite) {
           this.rewriteDraftsAtomically()
         }
-      }
-      if (read.corruptLines > 0) {
-        this.logger?.error('knowledge', {
-          code: 'E_STORE_CORRUPT',
-          message: `drafts.jsonl 跳过 ${read.corruptLines} 行损坏记录`,
+      } catch (err) {
+        this.draftStoreOk = false
+        this.logger?.warn('knowledge', {
+          code: 'E_DRAFT_STORE_FAILED',
+          message: `修复 drafts.jsonl 尾部半行写盘失败，已保留已加载草稿继续运行：${err instanceof Error ? err.message : String(err)}`,
         })
       }
-    } catch (err) {
-      this.drafts = new Map()
-      this.draftStoreOk = false
+    }
+
+    if (read.corruptLines > 0) {
       this.logger?.error('knowledge', {
         code: 'E_STORE_CORRUPT',
-        message: `读取 drafts.jsonl 失败：${err instanceof Error ? err.message : String(err)}`,
+        message: `drafts.jsonl 跳过 ${read.corruptLines} 行损坏记录`,
       })
     }
   }
@@ -1219,10 +1255,24 @@ export class KnowledgeService {
     return fp.maxUpdatedAt !== maxJsonlUpdatedAt
   }
 
-  private initSqliteOnStartup(): void {
-    const knowledgeSettings = this.settingsService.getKnowledgeSettings()
-    if (!knowledgeSettings.sqlite.enabled) {
-      this.sqliteIndex.close()
+  /**
+   * 启动与设置热切换共用的 SQLite 打开、指纹校验与损坏自愈单一权威入口：
+   * - glossaryLoadReadOnly 置位时严格跳过同步，守住磁盘既有健康索引不被空内存覆写
+   * - isSqliteOutOfSync() 遭遇数据页/索引页损坏异常时转为 needsRebuild 并走重置重建链路
+   * - 重建二次失败时关闭 SQLite 句柄平滑回退 JSONL 线性检索，确保不阻断初始化状态机
+   */
+  private openAndSyncSqliteIndex(options: {
+    reconcileRetries: boolean
+    logContext: 'startup' | 'setting'
+  }): void {
+    if (this.glossaryLoadReadOnly) {
+      this.logger?.warn('knowledge', {
+        code: 'E_STORE_CORRUPT',
+        message:
+          options.logContext === 'startup'
+            ? 'glossary.jsonl 处于只读保护状态，已跳过启动 SQLite 同步重建以保留现有索引'
+            : 'glossary.jsonl 处于只读保护状态，已跳过热切换 SQLite 同步重建以保留现有索引',
+      })
       return
     }
     let opened = this.sqliteIndex.open()
@@ -1232,28 +1282,57 @@ export class KnowledgeService {
     if (!opened.ok) {
       this.logger?.warn('knowledge', {
         code: 'E_SINK_WRITE_FAILED',
-        message: '启动打开 SQLite 索引失败，将自动回退 JSONL 线性检索',
+        message:
+          options.logContext === 'startup'
+            ? '启动打开 SQLite 索引失败，将自动回退 JSONL 线性检索'
+            : '热切换打开 SQLite 索引失败，将自动回退 JSONL 线性检索',
       })
       return
     }
-    if (opened.needsRebuild || this.isSqliteOutOfSync()) {
+    let needsRebuild = opened.needsRebuild
+    if (!needsRebuild) {
       try {
-        this.sqliteIndex.rebuild(Array.from(this.entries.values()))
-        this.lastRebuiltAt = this.now().toISOString()
+        needsRebuild = this.isSqliteOutOfSync()
       } catch {
-        const recovered = this.sqliteIndex.resetCorruptDatabase()
-        if (recovered.ok) {
-          try {
-            this.sqliteIndex.rebuild(Array.from(this.entries.values()))
-            this.lastRebuiltAt = this.now().toISOString()
-            return
-          } catch {
-            // fall through to close
-          }
+        needsRebuild = true
+      }
+    }
+    if (!needsRebuild) {
+      return
+    }
+    const allEntries = Array.from(this.entries.values())
+    let rebuilt = false
+    try {
+      this.sqliteIndex.rebuild(allEntries)
+      rebuilt = true
+    } catch {
+      const recovered = this.sqliteIndex.resetCorruptDatabase()
+      if (recovered.ok) {
+        try {
+          this.sqliteIndex.rebuild(allEntries)
+          rebuilt = true
+        } catch {
+          this.sqliteIndex.close()
         }
+      } else {
         this.sqliteIndex.close()
       }
     }
+    if (rebuilt) {
+      this.lastRebuiltAt = this.now().toISOString()
+      if (options.reconcileRetries) {
+        this.reconcileSqliteRetriesAfterRebuild()
+      }
+    }
+  }
+
+  private initSqliteOnStartup(): void {
+    const knowledgeSettings = this.settingsService.getKnowledgeSettings()
+    if (!knowledgeSettings.sqlite.enabled) {
+      this.sqliteIndex.close()
+      return
+    }
+    this.openAndSyncSqliteIndex({ reconcileRetries: false, logContext: 'startup' })
   }
 
   /**
@@ -1262,10 +1341,21 @@ export class KnowledgeService {
    */
   private loadAndRecoverSinkRetry(): void {
     this.retryRecords.clear()
+    if (this.draftsLoadReadOnly || this.glossaryLoadReadOnly) {
+      // 草稿或真相源读取失败时跳过裁切与落盘，保留磁盘上的全部历史未完成写入意图
+      this.sinkRetryLoadReadOnly = true
+      this.sinkRetryOk = false
+      this.logger?.warn('knowledge', {
+        code: 'E_STORE_CORRUPT',
+        message:
+          'glossary.jsonl 或 drafts.jsonl 处于只读保护状态，已暂停加载与修改 sink-retry.json',
+      })
+      return
+    }
+
     let corruptDetected = false
 
-    const tryLoadRetryFile = (filePath: string): boolean => {
-      const raw = fs.readFileSync(filePath, 'utf8')
+    const parseAndLoadRetryRaw = (raw: string): boolean => {
       const parsed: unknown = JSON.parse(raw)
       if (!Array.isArray(parsed)) {
         throw new Error('sink-retry.json root is not array')
@@ -1274,9 +1364,14 @@ export class KnowledgeService {
         if (!this.isValidRetryRecord(item)) {
           throw new Error('invalid SinkRetryRecord item')
         }
-        // 已进入终态（written / rejected）的草稿不再恢复重试意图，防止旧 .bak 复活已结束草稿
+        // 已进入终态（written / rejected）或已永久终止重试的草稿不再恢复重试意图，防止旧 .bak 复活已结束/已终止草稿
         const linkedDraft = this.drafts.get(item.draftId)
-        if (!linkedDraft || linkedDraft.status === 'written' || linkedDraft.status === 'rejected') {
+        if (
+          !linkedDraft ||
+          linkedDraft.status === 'written' ||
+          linkedDraft.status === 'rejected' ||
+          linkedDraft.retryTerminated === true
+        ) {
           continue
         }
         const prev = this.retryRecords.get(item.draftId)
@@ -1288,23 +1383,46 @@ export class KnowledgeService {
     }
 
     if (fs.existsSync(this.sinkRetryPath)) {
+      let primaryRaw: string
       try {
-        tryLoadRetryFile(this.sinkRetryPath)
+        primaryRaw = fs.readFileSync(this.sinkRetryPath, 'utf8')
+      } catch (readErr) {
+        this.sinkRetryLoadReadOnly = true
+        this.sinkRetryOk = false
+        this.logger?.error('knowledge', {
+          code: 'E_SINK_STORE_CORRUPT',
+          message: `读取 sink-retry.json 遭遇文件系统异常，已启用只读保护防止覆写历史写入意图：${readErr instanceof Error ? readErr.message : String(readErr)}`,
+        })
+        return
+      }
+      try {
+        parseAndLoadRetryRaw(primaryRaw)
         this.sinkRetryOk = true
       } catch {
         corruptDetected = true
         this.sinkRetryOk = false
         this.retryRecords.clear()
         const corruptBackup = path.join(this.userDataDir, `sink-retry.corrupt-${Date.now()}.json`)
+        let backedUp: boolean
         try {
           fs.copyFileSync(this.sinkRetryPath, corruptBackup)
+          backedUp = true
         } catch {
-          // ignore backup error
+          backedUp = false
         }
-        // 主文件损坏时优先尝试回退校验 .bak 备份
+        if (!backedUp) {
+          this.sinkRetryLoadReadOnly = true
+          this.logger?.error('knowledge', {
+            code: 'E_SINK_STORE_CORRUPT',
+            message: 'sink-retry.json 损坏且备份受阻，已启用只读保护并保留原文件',
+          })
+          return
+        }
+        // 主文件损坏且已完成备份时优先尝试回退校验 .bak 备份
         if (fs.existsSync(this.sinkRetryBackupPath)) {
           try {
-            tryLoadRetryFile(this.sinkRetryBackupPath)
+            const backupRaw = fs.readFileSync(this.sinkRetryBackupPath, 'utf8')
+            parseAndLoadRetryRaw(backupRaw)
           } catch {
             this.retryRecords.clear()
           }
@@ -1327,6 +1445,10 @@ export class KnowledgeService {
       if (draft.status !== 'approved' && draft.status !== 'partial' && draft.status !== 'failed') {
         continue
       }
+      // 已被版本单调/去重冲突/supersededMap 永久终止的草稿绝不重建意图或自动重放
+      if (draft.retryTerminated === true) {
+        continue
+      }
       if (this.findRetryRecordByDraftId(draft.id)) {
         continue
       }
@@ -1346,7 +1468,7 @@ export class KnowledgeService {
         Date.parse(existingEntry.updatedAt) > draftStamp &&
         (draft.sinkTargets.every((s) => s === 'jsonl') || hasNewerRetryCoveringTargets)
       ) {
-        this.transitionDraftAfterSinks(draft.id, 'written')
+        this.transitionDraftAfterSinksSafe(draft.id, 'written')
         continue
       }
       const rebuilt = this.rebuildRetryIntentForDraft(draft)
@@ -1371,8 +1493,12 @@ export class KnowledgeService {
       draft.sinkTargets.length > 0 ? this.orderTargets(draft.sinkTargets) : ['jsonl']
     const nowIso = this.now().toISOString()
 
-    // 6.7.4：若 JSONL 已有同一 draftId 的快照，直接复用该快照，不重复追加
-    const existingByDraft = this.findEntryByDraftId(draft.id)
+    // 6.7.4：若 JSONL 已有同一 draftId 的快照（或原地编辑草稿处于 partial 且目标条目已存在），直接复用，不重复追加
+    const existingByDraft =
+      this.findEntryByDraftId(draft.id) ??
+      (draft.editingEntryId && draft.status === 'partial'
+        ? (this.entries.get(draft.editingEntryId) ?? null)
+        : null)
     if (existingByDraft) {
       return {
         entryId: existingByDraft.id,
@@ -1424,20 +1550,33 @@ export class KnowledgeService {
    * - 重放 pending 与 failed 目标（绝不自动重试 blocked），严格遵守 JSONL 门禁
    */
   private replayPendingAndFailedOnStartup(): void {
-    const records = Array.from(this.retryRecords.values())
+    // 按快照时间戳升序重放，使同词条的多条历史待落盘合并记录能够按先后次序叠加而不丢更新
+    const records = Array.from(this.retryRecords.values()).sort(
+      (a, b) => Date.parse(a.snapshot.updatedAt) - Date.parse(b.snapshot.updatedAt),
+    )
     for (const record of records) {
+      // 若已被前序同词条记录收敛删除则跳过
+      if (!this.retryRecords.has(record.draftId)) {
+        continue
+      }
       const currentInJsonl = this.entries.get(record.entryId)
+      const jsonlTarget = record.targets.find((t) => t.sink === 'jsonl')
+      const oldJsonlOk = jsonlTarget?.status === 'ok'
+
       if (
         currentInJsonl &&
         currentInJsonl.draftId !== record.draftId &&
-        Date.parse(currentInJsonl.updatedAt) > Date.parse(record.snapshot.updatedAt)
+        Date.parse(currentInJsonl.updatedAt) >= Date.parse(record.snapshot.updatedAt)
       ) {
-        const oldJsonlOk = record.targets.find((t) => t.sink === 'jsonl')?.status === 'ok'
         if (!oldJsonlOk) {
-          // 从未落盘 JSONL 的过期草稿迁移为 failed 并清理重试记录，绝不误标为 written
-          this.transitionDraftAfterSinks(record.draftId, 'failed')
-          this.retryRecords.delete(record.draftId)
-          this.persistSinkRetrySafe()
+          // 从未落盘 JSONL 的过期草稿标记永久终止并迁移为 failed，清理重试记录，绝不误标为 written 或在后续重启复活
+          const transitioned = this.transitionDraftAfterSinksSafe(record.draftId, 'failed', {
+            retryTerminated: true,
+          })
+          if (transitioned) {
+            this.retryRecords.delete(record.draftId)
+            this.persistSinkRetrySafe()
+          }
           continue
         }
         const unfinishedDerived = record.targets
@@ -1452,22 +1591,57 @@ export class KnowledgeService {
           return unfinishedDerived.every((sink) => otherSinks.has(sink))
         })
         if (unfinishedDerived.length === 0 || coveredBySibling) {
-          this.transitionDraftAfterSinks(record.draftId, 'written')
-          this.retryRecords.delete(record.draftId)
-          this.persistSinkRetrySafe()
+          const transitioned = this.transitionDraftAfterSinksSafe(record.draftId, 'written')
+          if (transitioned) {
+            this.retryRecords.delete(record.draftId)
+            this.persistSinkRetrySafe()
+          }
           continue
         }
         // 仍存在未被新草稿覆盖的派生目标时，升级使用 JSONL 最新快照续跑派生目标，防止旧快照回写覆盖新版本
         record.snapshot = currentInJsonl
         record.updatedAt = this.now().toISOString()
         this.persistSinkRetrySafe()
+      } else if (
+        !oldJsonlOk &&
+        currentInJsonl &&
+        currentInJsonl.draftId !== record.draftId &&
+        Date.parse(currentInJsonl.updatedAt) < Date.parse(record.snapshot.updatedAt)
+      ) {
+        // 同词条前序重放已推进 JSONL 版本：基于最新 JSONL 快照重新合并当前草稿，保留前序出现记录与修订不丢更新
+        const sourceDraft = this.drafts.get(record.draftId)
+        const snapshotHasCurrent =
+          record.snapshot.occurrences.some((occ) => occ.draftId === currentInJsonl.draftId) ||
+          record.snapshot.revisions.some((rev) => rev.sourceDraftId === currentInJsonl.draftId)
+        if (sourceDraft && !snapshotHasCurrent) {
+          const prevMs = Date.parse(currentInJsonl.updatedAt)
+          const origMs = Date.parse(record.snapshot.updatedAt)
+          const mergedTs = new Date(
+            Math.max(
+              Number.isFinite(origMs) ? origMs : Date.now(),
+              (Number.isFinite(prevMs) ? prevMs : Date.now()) + 1,
+            ),
+          ).toISOString()
+          record.snapshot = buildGlossaryEntryFromDraft({
+            draft: sourceDraft,
+            existingEntry: currentInJsonl,
+            entryId: currentInJsonl.id,
+            occurrenceId: randomUUID(),
+            revisionId: randomUUID(),
+            reviewedAt: mergedTs,
+          })
+          record.updatedAt = this.now().toISOString()
+          this.persistSinkRetrySafe()
+        }
       }
 
       const allOk = record.targets.every((t) => t.status === 'ok')
       if (allOk) {
-        this.transitionDraftAfterSinks(record.draftId, 'written')
-        this.retryRecords.delete(record.draftId)
-        this.persistSinkRetrySafe()
+        const transitioned = this.transitionDraftAfterSinksSafe(record.draftId, 'written')
+        if (transitioned) {
+          this.retryRecords.delete(record.draftId)
+          this.persistSinkRetrySafe()
+        }
         continue
       }
 
@@ -1476,9 +1650,8 @@ export class KnowledgeService {
         (t) => t.status === 'pending' || t.status === 'failed',
       )
       if (!hasAutoRetryable) {
-        const jsonlOk = record.targets.find((t) => t.sink === 'jsonl')?.status === 'ok'
-        if (jsonlOk) {
-          this.transitionDraftAfterSinks(record.draftId, 'partial')
+        if (oldJsonlOk) {
+          this.transitionDraftAfterSinksSafe(record.draftId, 'partial')
         }
         continue
       }
@@ -1547,6 +1720,12 @@ export class KnowledgeService {
     draft: DraftEntry,
     options?: { autoApproved?: boolean },
   ): SinkReport {
+    if (this.glossaryLoadReadOnly || this.draftsLoadReadOnly || this.sinkRetryLoadReadOnly) {
+      throw new GlossaeError(
+        'E_STORE_CORRUPT',
+        '知识库启动读取发生文件系统异常，为防止破坏唯一去重与既有写入意图已暂停写入，请检查文件权限后重启',
+      )
+    }
     const frozenTargets = this.computeFrozenSinkTargets()
 
     const existingEntry =
@@ -1565,8 +1744,9 @@ export class KnowledgeService {
     }
     const nowIso = new Date(nowMs).toISOString()
 
-    const { autoApproved: _prevAuto, ...baseDraft } = draft
+    const { autoApproved: _prevAuto, retryTerminated: _prevTerminated, ...baseDraft } = draft
     void _prevAuto
+    void _prevTerminated
     const approvedDraft: DraftEntry = {
       ...baseDraft,
       status: 'approved',
@@ -1635,6 +1815,12 @@ export class KnowledgeService {
       supersededRetries?: readonly SinkRetryRecord[]
     },
   ): SinkReport {
+    if (this.glossaryLoadReadOnly) {
+      throw new GlossaeError(
+        'E_STORE_CORRUPT',
+        '启动读取 glossary.jsonl 时发生文件系统异常，为防止破坏去重不变量与历史词库已暂停写入，请检查文件权限后重启',
+      )
+    }
     const { entryId } = record
     this.writeLocks.add(entryId)
 
@@ -1647,14 +1833,51 @@ export class KnowledgeService {
       // === 门禁 1：JSONL 真相源 ===
       if (jsonlTarget.status !== 'ok') {
         jsonlTarget.attempts += 1
+        const existing = this.entries.get(entryId)
+        const alreadyPersisted =
+          existing !== undefined &&
+          existing.draftId === record.snapshot.draftId &&
+          existing.updatedAt === record.snapshot.updatedAt &&
+          existing.revisions.length === record.snapshot.revisions.length
+
+        // 版本单调门禁：严禁不同 draftId 的旧版快照倒灌覆盖 JSONL 真相源中更新的已确认版本
+        const staleVersionConflict =
+          existing !== undefined &&
+          existing.draftId !== record.snapshot.draftId &&
+          Date.parse(existing.updatedAt) >= Date.parse(record.snapshot.updatedAt)
+
+        // 去重复验（覆盖新建与原地改词/改域两条路径）：防止同 (term, domain) 的不同词条经 retrySink / 启动重放绕过唯一不变量
+        const duplicateCreateConflict = (() => {
+          const dup = this.findEntryByDedupeKey(
+            buildDedupeKey(record.snapshot.term, record.snapshot.domain),
+          )
+          return dup !== null && dup.id !== entryId
+        })()
+
+        if (staleVersionConflict || duplicateCreateConflict) {
+          jsonlTarget.status = 'failed'
+          jsonlTarget.code = 'E_SINK_WRITE_FAILED'
+          record.updatedAt = this.now().toISOString()
+          const transitioned = this.transitionDraftAfterSinksSafe(record.draftId, 'failed', {
+            retryTerminated: true,
+          })
+          if (transitioned) {
+            this.retryRecords.delete(record.draftId)
+          }
+          this.persistSinkRetrySafe()
+          this.logger?.warn('knowledge', {
+            code: 'E_SINK_WRITE_FAILED',
+            message: staleVersionConflict
+              ? `拒绝将过期草稿快照（${record.draftId}）倒灌至已更新词条 ${entryId}`
+              : `拒绝将冲突新建草稿（${record.draftId}）写入已存在同词同域词条`,
+          })
+          this.writeLocks.delete(entryId)
+          const rejectedReport = this.buildSinkReport(record)
+          this.onSinkStatus?.(rejectedReport)
+          return rejectedReport
+        }
+
         try {
-          // 幂等性检查（AC-37）：仅当 JSONL 已有同一 draftId 且 updatedAt 与修订数一致的快照时跳过重复追加
-          const existing = this.entries.get(entryId)
-          const alreadyPersisted =
-            existing !== undefined &&
-            existing.draftId === record.snapshot.draftId &&
-            existing.updatedAt === record.snapshot.updatedAt &&
-            existing.revisions.length === record.snapshot.revisions.length
           if (!alreadyPersisted) {
             this.appendGlossaryEntryFn(record.snapshot)
             this.entries.set(entryId, record.snapshot)
@@ -1678,10 +1901,28 @@ export class KnowledgeService {
           return failedReport
         }
         record.updatedAt = this.now().toISOString()
-        // 新快照已落盘 JSONL：仅收敛目标已被当前新记录完整接管的同词条历史旧重试记录
-        if (options.supersededRetries && options.supersededRetries.length > 0) {
+
+        // 统一收敛同词条更早的历史重试记录（覆盖 approveValidatedDraft、retrySink 与启动重放全部入口）
+        const currentSnapshotMs = Date.parse(record.snapshot.updatedAt)
+        const supersededMap = new Map<string, SinkRetryRecord>()
+        if (options.supersededRetries) {
+          for (const item of options.supersededRetries) {
+            if (item.draftId !== record.draftId) {
+              supersededMap.set(item.draftId, item)
+            }
+          }
+        }
+        for (const sibling of this.listRetryRecordsByEntryId(entryId)) {
+          if (
+            sibling.draftId !== record.draftId &&
+            Date.parse(sibling.snapshot.updatedAt) <= currentSnapshotMs
+          ) {
+            supersededMap.set(sibling.draftId, sibling)
+          }
+        }
+        if (supersededMap.size > 0) {
           const currentTargetSet = new Set(record.targets.map((t) => t.sink))
-          for (const oldRetry of options.supersededRetries) {
+          for (const oldRetry of supersededMap.values()) {
             const oldJsonlOk = oldRetry.targets.find((t) => t.sink === 'jsonl')?.status === 'ok'
             const oldUnfinishedSinks = oldRetry.targets
               .filter((t) => t.sink !== 'jsonl' && t.status !== 'ok')
@@ -1690,11 +1931,17 @@ export class KnowledgeService {
               currentTargetSet.has(sink),
             )
             if (!oldJsonlOk) {
-              this.retryRecords.delete(oldRetry.draftId)
-              this.transitionDraftAfterSinksSafe(oldRetry.draftId, 'failed')
+              const transitioned = this.transitionDraftAfterSinksSafe(oldRetry.draftId, 'failed', {
+                retryTerminated: true,
+              })
+              if (transitioned) {
+                this.retryRecords.delete(oldRetry.draftId)
+              }
             } else if (allCoveredByCurrent) {
-              this.retryRecords.delete(oldRetry.draftId)
-              this.transitionDraftAfterSinksSafe(oldRetry.draftId, 'written')
+              const transitioned = this.transitionDraftAfterSinksSafe(oldRetry.draftId, 'written')
+              if (transitioned) {
+                this.retryRecords.delete(oldRetry.draftId)
+              }
             } else {
               // 保留尚未被当前目标集合接管的旧派生重试记录时，同步升级快照至最新已落盘释义，防止手动重试倒灌旧内容
               oldRetry.snapshot = record.snapshot
@@ -1706,6 +1953,16 @@ export class KnowledgeService {
       }
 
       // === 门禁 2：仅当 JSONL 为 ok 时才执行 Obsidian 与 SQLite 派生目标 ===
+      // 派生写入前若真相源已有更新快照，强制升级 record.snapshot 防止旧快照倒灌 Obsidian / SQLite
+      const latestTruthEntry = this.entries.get(entryId)
+      if (
+        latestTruthEntry &&
+        Date.parse(latestTruthEntry.updatedAt) > Date.parse(record.snapshot.updatedAt)
+      ) {
+        record.snapshot = latestTruthEntry
+        record.updatedAt = this.now().toISOString()
+        this.persistSinkRetrySafe()
+      }
       const knowledgeSettings = this.settingsService.getKnowledgeSettings()
 
       for (const target of record.targets) {
@@ -1766,10 +2023,12 @@ export class KnowledgeService {
 
       const allOk = record.targets.every((t) => t.status === 'ok')
       if (allOk) {
-        // 6.7.4：全部成功后先将草稿迁移为 written，再删除 sink-retry 记录
-        this.transitionDraftAfterSinksSafe(record.draftId, 'written')
-        this.retryRecords.delete(record.draftId)
-        this.persistSinkRetrySafe()
+        // 6.7.4：全部成功后先将草稿迁移为 written 并确认落盘成功，再删除 sink-retry 记录，防止 drafts.jsonl 写失败导致状态机卡死
+        const transitioned = this.transitionDraftAfterSinksSafe(record.draftId, 'written')
+        if (transitioned) {
+          this.retryRecords.delete(record.draftId)
+          this.persistSinkRetrySafe()
+        }
       } else {
         this.transitionDraftAfterSinksSafe(record.draftId, 'partial')
       }
@@ -1786,28 +2045,39 @@ export class KnowledgeService {
   private transitionDraftAfterSinksSafe(
     draftId: string,
     nextStatus: 'written' | 'partial' | 'failed',
-  ): void {
+    options?: { retryTerminated?: boolean },
+  ): boolean {
     try {
-      this.transitionDraftAfterSinks(draftId, nextStatus)
+      this.transitionDraftAfterSinks(draftId, nextStatus, options)
+      return true
     } catch (err) {
       this.draftStoreOk = false
       this.logger?.warn('knowledge', {
         code: 'E_DRAFT_STORE_FAILED',
         message: `推进草稿终态（${nextStatus}）写盘失败：${err instanceof Error ? err.message : String(err)}`,
       })
+      return false
     }
   }
 
   private transitionDraftAfterSinks(
     draftId: string,
     nextStatus: 'written' | 'partial' | 'failed',
+    options?: { retryTerminated?: boolean },
   ): void {
     const draft = this.drafts.get(draftId)
     if (!draft) return
-    if (draft.status === nextStatus) return
+    const nextRetryTerminated =
+      nextStatus === 'failed' ? Boolean(options?.retryTerminated || draft.retryTerminated) : false
+    if (draft.status === nextStatus && Boolean(draft.retryTerminated) === nextRetryTerminated) {
+      return
+    }
+    const { retryTerminated: _prevTerminated, ...restDraft } = draft
+    void _prevTerminated
     const updated: DraftEntry = {
-      ...draft,
+      ...restDraft,
       status: nextStatus,
+      ...(nextRetryTerminated ? { retryTerminated: true } : {}),
       updatedAt: this.now().toISOString(),
     }
     this.persistDraftAppend(updated)
@@ -1874,6 +2144,9 @@ export class KnowledgeService {
   }
 
   private runRetentionCleanup(): number {
+    if (this.draftsLoadReadOnly) {
+      return 0
+    }
     const retentionDays = Math.max(
       1,
       this.settingsService.getKnowledgeSettings().draftRetentionDays,
@@ -1929,6 +2202,12 @@ export class KnowledgeService {
   }
 
   private persistDraftAppend(draft: DraftEntry): void {
+    if (this.draftsLoadReadOnly) {
+      throw new GlossaeError(
+        'E_DRAFT_STORE_FAILED',
+        '启动读取 drafts.jsonl 时发生文件系统异常，为防止覆写或损坏历史草稿已暂停写入，请检查文件权限后重启',
+      )
+    }
     const sanitized: DraftEntry = {
       ...draft,
       answer: stripOcrTextFromAnswer(draft.answer),
@@ -1945,6 +2224,19 @@ export class KnowledgeService {
   }
 
   private rewriteDraftsAtomically(sourceDrafts?: readonly DraftEntry[]): void {
+    if (this.draftsLoadReadOnly) {
+      throw new GlossaeError(
+        'E_DRAFT_STORE_FAILED',
+        '启动读取 drafts.jsonl 时发生文件系统异常，为防止覆写历史草稿已暂停重写，请检查文件权限后重启',
+      )
+    }
+    // 若磁盘上曾检测到中间损坏行，重写前必须先备份原文件以保留人工抢救窗口
+    if (!this.draftStoreOk) {
+      const backedUp = this.backupFileBeforeRepair(this.draftsPath, 'drafts')
+      if (!backedUp) {
+        throw new GlossaeError('E_DRAFT_STORE_FAILED', '备份受损 drafts.jsonl 失败，已中止重写')
+      }
+    }
     const list = sourceDrafts ?? Array.from(this.drafts.values())
     const lines = list
       .map((draft) =>
@@ -1957,6 +2249,7 @@ export class KnowledgeService {
     const content = lines ? `${lines}\n` : ''
     try {
       atomicWriteFileSync(this.draftsPath, content)
+      this.draftStoreOk = true
     } catch (err) {
       throw new GlossaeError(
         'E_DRAFT_STORE_FAILED',
@@ -1966,6 +2259,9 @@ export class KnowledgeService {
   }
 
   private rewriteGlossaryAtomically(): void {
+    if (this.glossaryLoadReadOnly) {
+      return
+    }
     const lines = Array.from(this.entries.values())
       .map((entry) => JSON.stringify(entry))
       .join('\n')
@@ -1982,6 +2278,12 @@ export class KnowledgeService {
   }
 
   private persistSinkRetryAtomically(): void {
+    if (this.sinkRetryLoadReadOnly || this.draftsLoadReadOnly || this.glossaryLoadReadOnly) {
+      throw new GlossaeError(
+        'E_STORE_CORRUPT',
+        '知识库持久化处于只读保护状态，已暂停覆写 sink-retry.json',
+      )
+    }
     const payload = JSON.stringify(Array.from(this.retryRecords.values()), null, 2)
     atomicWriteFileSync(this.sinkRetryPath, payload, {
       backupPath: this.sinkRetryBackupPath,
@@ -2009,18 +2311,6 @@ export class KnowledgeService {
       }
     }
     return matches
-  }
-
-  private findLatestRetryRecordByEntryId(entryId: string): SinkRetryRecord | null {
-    const matches = this.listRetryRecordsByEntryId(entryId)
-    if (matches.length === 0) return null
-    matches.sort((a, b) => {
-      const aJsonlOk = a.targets.find((t) => t.sink === 'jsonl')?.status === 'ok' ? 1 : 0
-      const bJsonlOk = b.targets.find((t) => t.sink === 'jsonl')?.status === 'ok' ? 1 : 0
-      if (aJsonlOk !== bJsonlOk) return bJsonlOk - aJsonlOk
-      return Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
-    })
-    return matches[0] ?? null
   }
 
   private findReusableDraftForRevision(
@@ -2061,6 +2351,7 @@ export class KnowledgeService {
     for (const entry of this.entries.values()) {
       if (entry.draftId === draftId) return entry
       if (entry.occurrences.some((occ) => occ.draftId === draftId)) return entry
+      if (entry.revisions.some((rev) => rev.sourceDraftId === draftId)) return entry
     }
     return null
   }
@@ -2072,35 +2363,12 @@ export class KnowledgeService {
     offset: number
   }): GlossaryEntry[] {
     const q = params.query?.trim().toLowerCase() ?? ''
-    const rawD = params.domain?.trim() ?? ''
-    const prefixMatch = /^(domain|site):(.*)$/i.exec(rawD)
-    const filterKind = prefixMatch ? prefixMatch[1]!.toLowerCase() : 'any'
-    const d = (prefixMatch ? prefixMatch[2]! : rawD).trim().toLowerCase()
+    const tagFilter = parseGlossaryTagFilter(params.domain)
 
     const filtered: GlossaryEntry[] = []
     for (const entry of this.entries.values()) {
-      if (d) {
-        const rawDomain = (entry.domain ?? '').trim()
-        const rawSite = (entry.site ?? '').trim()
-        const domainMatch =
-          rawDomain.toLowerCase() === d ||
-          parseDomainTags(rawDomain)
-            .map((t) => t.toLowerCase())
-            .includes(d)
-        const siteMatch =
-          rawSite.toLowerCase() === d ||
-          parseSiteTags(rawSite)
-            .map((t) => t.toLowerCase())
-            .includes(d)
-        const ok =
-          filterKind === 'domain'
-            ? domainMatch
-            : filterKind === 'site'
-              ? siteMatch
-              : domainMatch || siteMatch
-        if (!ok) {
-          continue
-        }
+      if (tagFilter && !matchesGlossaryTagFilter(entry, tagFilter)) {
+        continue
       }
       if (q) {
         const hay =

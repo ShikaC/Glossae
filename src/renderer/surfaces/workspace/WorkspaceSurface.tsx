@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AppError,
   AppSettingsView,
-  ArchivedConversationOrigin,
   ArchivedConversationRecord,
   ArchivedConversationSummary,
   SettingsSection,
@@ -10,9 +9,16 @@ import type {
 } from '@contracts/types'
 import { getMessages } from '@renderer/i18n/index'
 import { applyDocumentTheme, useDocumentTheme } from '@renderer/theme'
+import { KnowledgeBrowser } from '@renderer/surfaces/knowledge/KnowledgeBrowser'
 import { SettingsSurface } from '@renderer/surfaces/settings/SettingsSurface'
+import {
+  CONVERSATION_CATEGORIES,
+  formatArchiveCategoryLabel,
+  formatConversationCategoryLabel,
+  resolveConversationCategory,
+  type ConversationCategory,
+} from '@renderer/utils/formatters'
 import { ConversationThreadPane, type WorkspaceStreamingState } from './ConversationThreadPane'
-import { KnowledgeWorkspacePane } from './KnowledgeWorkspacePane'
 import styles from './WorkspaceSurface.module.css'
 
 /**
@@ -43,22 +49,6 @@ function isSameLocalDay(iso: string): boolean {
   )
 }
 
-function shortOriginTag(origin: ArchivedConversationOrigin, isZh: boolean): string {
-  switch (origin) {
-    case 'capture':
-      return isZh ? '截图' : 'IMG'
-    case 'link':
-      return isZh ? '链接' : 'URL'
-    case 'page':
-      return isZh ? '页面' : 'WEB'
-    case 'chat':
-      return isZh ? '对话' : 'CHAT'
-    case 'selection':
-    default:
-      return isZh ? '划词' : 'TXT'
-  }
-}
-
 export function WorkspaceSurface() {
   const [settings, setSettings] = useState<AppSettingsView | null>(null)
   const [view, setView] = useState<WorkspaceView>('settings')
@@ -74,10 +64,11 @@ export function WorkspaceSurface() {
     null,
   )
   const [filterText, setFilterText] = useState('')
+  const [categoryFilter, setCategoryFilter] = useState<'all' | ConversationCategory>('all')
   const [streamingState, setStreamingStateRaw] = useState<WorkspaceStreamingState | null>(null)
   // 同步追踪活跃流式状态：在 updater 外基于 ref 同步计算 next 后再写入 state，避免在 React 19 state updater 内产生副作用
   const streamingStateRef = useRef<WorkspaceStreamingState | null>(null)
-  const updateStreamingState = useCallback(
+  const setStreamingState = useCallback(
     (
       updater:
         | WorkspaceStreamingState
@@ -90,10 +81,14 @@ export function WorkspaceSurface() {
     },
     [],
   )
-  const setStreamingState = updateStreamingState
   const selectedIdRef = useRef<string | null>(null)
   const detailLoadSeqRef = useRef(0)
   const sendingMessageRef = useRef(false)
+  const creatingConversationRef = useRef(false)
+  const archivingIdsRef = useRef(new Set<string>())
+  const recentlyArchivedIdsRef = useRef(new Set<string>())
+  const cancelledRequestIdsRef = useRef(new Set<string>())
+  const errorSeqRef = useRef(0)
   const hasExplicitNavigationRef = useRef(false)
   const earlyStreamBufferRef = useRef(new Map<string, { text: string; reasoning: string }>())
   const settledStreamRef = useRef(
@@ -179,6 +174,12 @@ export function WorkspaceSurface() {
       // 若任意正在流式的会话已被归档或删除（不再出现在活跃列表），同步清理其流式状态与缓存，杜绝恢复后 isBusy 永久死锁；
       // 豁免未创建会话即报错的占位错误态（conversationId === 'error' 或已有 error），避免被后台列表广播误清
       const activeIds = new Set(nextSummaries.map((item) => item.id))
+      // 若曾被归档的会话经“恢复归档”重新回到活跃列表，从最近归档集合中移除
+      for (const id of Array.from(recentlyArchivedIdsRef.current)) {
+        if (activeIds.has(id)) {
+          recentlyArchivedIdsRef.current.delete(id)
+        }
+      }
       const curStream = streamingStateRef.current
       if (
         curStream &&
@@ -213,6 +214,9 @@ export function WorkspaceSurface() {
     })
 
     const unsubWsDelta = window.glossae.on('workspace:aiDelta', (payload) => {
+      if (cancelledRequestIdsRef.current.has(payload.requestId)) {
+        return
+      }
       // 直接基于同步 ref 判断请求是否已绑定，彻底消除 React 19 批处理下重复写入 earlyStreamBufferRef 导致的内存泄漏
       if (streamingStateRef.current?.requestId === payload.requestId) {
         setStreamingState((prev) => {
@@ -239,6 +243,10 @@ export function WorkspaceSurface() {
 
     const unsubWsDone = window.glossae.on('workspace:aiDone', (payload) => {
       earlyStreamBufferRef.current.delete(payload.requestId)
+      if (cancelledRequestIdsRef.current.has(payload.requestId)) {
+        cancelledRequestIdsRef.current.delete(payload.requestId)
+        return
+      }
       settledStreamRef.current.set(payload.requestId, {
         kind: 'done',
         conversation: payload.conversation,
@@ -260,6 +268,10 @@ export function WorkspaceSurface() {
 
     const unsubWsError = window.glossae.on('workspace:aiError', (payload) => {
       earlyStreamBufferRef.current.delete(payload.requestId)
+      if (cancelledRequestIdsRef.current.has(payload.requestId)) {
+        cancelledRequestIdsRef.current.delete(payload.requestId)
+        return
+      }
       settledStreamRef.current.set(payload.requestId, {
         kind: 'error',
         error: payload.error,
@@ -308,15 +320,32 @@ export function WorkspaceSurface() {
     }
   }
 
+  const availableCategories = useMemo(() => {
+    const present = new Set<ConversationCategory>()
+    for (const item of summaries) {
+      present.add(resolveConversationCategory(item))
+    }
+    return CONVERSATION_CATEGORIES.filter((cat) => present.has(cat))
+  }, [summaries])
+
   const filteredSummaries = useMemo(() => {
     const q = filterText.trim().toLowerCase()
-    if (!q) return summaries
-    return summaries.filter(
-      (item) =>
+    return summaries.filter((item) => {
+      const category = resolveConversationCategory(item)
+      if (categoryFilter !== 'all' && category !== categoryFilter) {
+        return false
+      }
+      if (!q) return true
+      const catZh = formatConversationCategoryLabel(category, true).toLowerCase()
+      const catEn = formatConversationCategoryLabel(category, false).toLowerCase()
+      return (
         item.title.toLowerCase().includes(q) ||
-        (item.sourceApp?.toLowerCase().includes(q) ?? false),
-    )
-  }, [summaries, filterText])
+        (item.sourceApp?.toLowerCase().includes(q) ?? false) ||
+        catZh.includes(q) ||
+        catEn.includes(q)
+      )
+    })
+  }, [summaries, filterText, categoryFilter])
 
   const groupedSummaries = useMemo(() => {
     const today: ArchivedConversationSummary[] = []
@@ -329,11 +358,14 @@ export function WorkspaceSurface() {
   }, [filteredSummaries])
 
   async function handleNewConversation(): Promise<void> {
+    if (creatingConversationRef.current) return
+    creatingConversationRef.current = true
     hasExplicitNavigationRef.current = true
     try {
       const { conversation } = await window.glossae.invoke('conversations:create', {
         title: isZh ? '新会话' : 'New Conversation',
       })
+      detailLoadSeqRef.current += 1
       selectConversationId(conversation.id)
       setActiveConversation(conversation)
       // 仅清理非流式错误占位，保留正在后台流式生成的其他会话单槽锁
@@ -344,19 +376,32 @@ export function WorkspaceSurface() {
       setView('conversations')
     } catch {
       setView('conversations')
+    } finally {
+      creatingConversationRef.current = false
     }
   }
 
   function handleSelectConversation(conversationId: string): void {
     hasExplicitNavigationRef.current = true
+    // 切换至具体会话时清理空白态错误占位，防止归档回到空白态时旧错误幽灵重现
+    if (streamingStateRef.current?.error) {
+      streamingStateRef.current = null
+      setStreamingState(null)
+    }
     selectConversationId(conversationId)
     setView('conversations')
     void loadConversationDetail(conversationId)
   }
 
   async function handleArchiveConversation(conversationId: string): Promise<void> {
-    // 提前捕获当前选中态；归档完成后再基于最新 summariesRef 计算下一个可用会话，避免陈旧闭包选中已归档/删除项
+    // 提前捕获当前选中态；同步记录正在归档与最近已归档 ID，彻底阻断空白态首条创建+归档竞态下 sendMessage 返回后写入幽灵流锁死工作台
     const wasSelected = selectedIdRef.current === conversationId
+    archivingIdsRef.current.add(conversationId)
+    recentlyArchivedIdsRef.current.add(conversationId)
+    if (recentlyArchivedIdsRef.current.size > 64) {
+      const oldest = recentlyArchivedIdsRef.current.values().next().value
+      if (oldest !== undefined) recentlyArchivedIdsRef.current.delete(oldest)
+    }
     try {
       await window.glossae.invoke('conversations:archive', { conversationId })
       if (streamingStateRef.current?.conversationId === conversationId) {
@@ -376,7 +421,10 @@ export function WorkspaceSurface() {
         }
       }
     } catch {
-      // 忽略归档异常，保持当前列表一致
+      // 归档失败时撤销最近归档标记，保持当前列表一致
+      recentlyArchivedIdsRef.current.delete(conversationId)
+    } finally {
+      archivingIdsRef.current.delete(conversationId)
     }
   }
 
@@ -394,14 +442,17 @@ export function WorkspaceSurface() {
     hasExplicitNavigationRef.current = true
     const initialSelectedId = selectedIdRef.current
     let targetId = params.conversationId
+    let createdInThisCall = false
     try {
       if (!targetId) {
         const { conversation } = await window.glossae.invoke('conversations:create', {
           title: params.instruction.slice(0, 40),
         })
         targetId = conversation.id
+        createdInThisCall = true
         // 仅当用户在创建等待期间未主动切往其他会话时绑定焦点，避免异步抢占当前视角
         if (selectedIdRef.current === initialSelectedId) {
+          detailLoadSeqRef.current += 1
           selectConversationId(conversation.id)
           setActiveConversation(conversation)
         }
@@ -420,6 +471,7 @@ export function WorkspaceSurface() {
           streamingStateRef.current = null
           setStreamingState(null)
           if (selectedIdRef.current === res.conversationId) {
+            detailLoadSeqRef.current += 1
             setActiveConversation(earlySettled.conversation)
           }
           return true
@@ -435,6 +487,23 @@ export function WorkspaceSurface() {
         streamingStateRef.current = errState
         setStreamingState(errState)
         return true
+      }
+      // 校验目标会话在 sendMessage 往返期间是否已被归档/移出活跃列表（含本轮新建后立刻归档场景），杜绝写入无终态的幽灵流导致全工作台永久锁死
+      const isStillActive =
+        !archivingIdsRef.current.has(res.conversationId) &&
+        !recentlyArchivedIdsRef.current.has(res.conversationId) &&
+        (createdInThisCall || summariesRef.current.some((s) => s.id === res.conversationId))
+      if (!isStillActive) {
+        earlyStreamBufferRef.current.delete(res.requestId)
+        cancelledRequestIdsRef.current.add(res.requestId)
+        if (cancelledRequestIdsRef.current.size > 32) {
+          const oldest = cancelledRequestIdsRef.current.values().next().value
+          if (oldest !== undefined) cancelledRequestIdsRef.current.delete(oldest)
+        }
+        void window.glossae
+          .invoke('conversations:cancelMessage', { requestId: res.requestId })
+          .catch(() => undefined)
+        return false
       }
       const earlyDelta = earlyStreamBufferRef.current.get(res.requestId)
       earlyStreamBufferRef.current.delete(res.requestId)
@@ -453,7 +522,7 @@ export function WorkspaceSurface() {
       const appErr = err as AppError
       const errState: WorkspaceStreamingState = {
         conversationId: targetId ?? 'error',
-        requestId: `err-${Date.now()}`,
+        requestId: `err-${++errorSeqRef.current}`,
         promptText: params.instruction,
         rawTextBuffer: '',
         reasoningBuffer: '',
@@ -469,6 +538,11 @@ export function WorkspaceSurface() {
 
   function handleCancelStreaming(requestId: string): void {
     earlyStreamBufferRef.current.delete(requestId)
+    cancelledRequestIdsRef.current.add(requestId)
+    if (cancelledRequestIdsRef.current.size > 32) {
+      const oldest = cancelledRequestIdsRef.current.values().next().value
+      if (oldest) cancelledRequestIdsRef.current.delete(oldest)
+    }
     streamingStateRef.current = null
     setStreamingState(null)
     void window.glossae.invoke('conversations:cancelMessage', { requestId }).catch(() => undefined)
@@ -494,7 +568,7 @@ export function WorkspaceSurface() {
         <div className={styles.convMain}>
           <span className={styles.convTitle}>{item.title}</span>
           <span className={styles.convMeta}>
-            <span className={styles.convOriginTag}>{shortOriginTag(item.origin, isZh)}</span>
+            <span className={styles.convOriginTag}>{formatArchiveCategoryLabel(item, isZh)}</span>
             {item.sourceApp && <span>{item.sourceApp}</span>}
           </span>
         </div>
@@ -587,8 +661,40 @@ export function WorkspaceSurface() {
 
         <div className={styles.listHeader}>
           <span>{isZh ? '历史会话' : 'Conversations'}</span>
-          <span>{summaries.length}</span>
+          <span>
+            {categoryFilter === 'all' && !filterText.trim()
+              ? summaries.length
+              : `${filteredSummaries.length}/${summaries.length}`}
+          </span>
         </div>
+
+        {(availableCategories.length > 1 || categoryFilter !== 'all') && (
+          <div
+            className={styles.categoryFilterBar}
+            role="group"
+            aria-label={isZh ? '按类型筛选会话' : 'Filter conversations by category'}
+          >
+            <button
+              type="button"
+              aria-pressed={categoryFilter === 'all'}
+              className={`${styles.categoryPill} ${categoryFilter === 'all' ? styles.categoryPillActive : ''}`}
+              onClick={() => setCategoryFilter('all')}
+            >
+              {isZh ? '全部' : 'All'}
+            </button>
+            {availableCategories.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                aria-pressed={categoryFilter === cat}
+                className={`${styles.categoryPill} ${categoryFilter === cat ? styles.categoryPillActive : ''}`}
+                onClick={() => setCategoryFilter(cat)}
+              >
+                {formatConversationCategoryLabel(cat, isZh)}
+              </button>
+            ))}
+          </div>
+        )}
 
         {summaries.length > 4 && (
           <input
@@ -752,9 +858,9 @@ export function WorkspaceSurface() {
         )}
 
         {(view === 'knowledge' || view === 'review') && (
-          <KnowledgeWorkspacePane
-            mode={view}
-            settings={settings}
+          <KnowledgeBrowser
+            key={view}
+            initialTab={view === 'review' ? 'drafts' : 'entries'}
             isZh={isZh}
             onOpenKnowledgeSettings={() => {
               setSettingsSection('knowledge')
@@ -765,7 +871,6 @@ export function WorkspaceSurface() {
 
         {view === 'settings' && (
           <SettingsSurface
-            embedded
             requestedSection={settingsSection}
             externalTheme={settings?.theme}
             onSectionChange={setSettingsSection}

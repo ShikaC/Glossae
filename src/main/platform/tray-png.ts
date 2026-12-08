@@ -2,7 +2,8 @@ import { deflateSync } from 'node:zlib'
 
 /**
  * 纯 Node 标准 RGBA PNG 托盘图标生成器（零 Electron 依赖，便于纯单元测试）。
- * 生成 32x32 @2x 透明底纯黑几何字母 "G" 模板图（4x4 超采样抗锯齿）。
+ * 生成 32x32 @2x 透明底「跨行双划」单色模板图标（4x4 超采样抗锯齿）：
+ * 18° 斜切双段高亮条，左侧沿同一条 18° 斜线笔直贯通对齐、上长下短，在 16px 状态栏下锐利清晰。
  */
 
 function crc32(buffer: Buffer): number {
@@ -54,47 +55,44 @@ function encodeRgbaPng(width: number, height: number, rgba: Uint8Array): Buffer 
   ])
 }
 
+function isInsideSlantedBar(
+  nx: number,
+  ny: number,
+  topLeftX: number,
+  topRightX: number,
+  topY: number,
+  bottomY: number,
+  slant: number,
+): boolean {
+  if (ny < topY || ny > bottomY) return false
+  const progress = (ny - topY) / (bottomY - topY)
+  const shift = slant * progress
+  return nx >= topLeftX - shift && nx <= topRightX - shift
+}
+
 export function buildTrayIconPngBuffer(
   size = 32,
   color: readonly [number, number, number] = [0, 0, 0],
 ): Buffer {
+  if (!Number.isInteger(size) || size <= 0) {
+    throw new RangeError(`tray icon size must be a positive integer, received ${size}`)
+  }
+
   const rgba = new Uint8Array(size * size * 4)
-  const cx = size / 2
-  const cy = size / 2
-  const outerR = size * 0.42
-  const innerR = size * 0.27
-  const barThickness = size * 0.13
+  const scale = 32 / size
 
+  // 归一化到 32x32 参考画布（18° 斜切且左侧共斜边一线贯通，包围盒 x ∈ [2.62, 29.38], y ∈ [5.6, 26.4]，几何中心精确位于 (16, 16)）
   const isInsideGlyph = (x: number, y: number): boolean => {
-    const dx = x - cx
-    const dy = y - cy
-    const dist = Math.hypot(dx, dy)
-
-    if (dist <= outerR && dist >= innerR) {
-      const angleDeg = (Math.atan2(dy, dx) * 180) / Math.PI
-      const inOpening = angleDeg > -44 && angleDeg < 6
-      if (!inOpening) return true
-    }
-
-    if (
-      dx >= -size * 0.01 &&
-      dx <= outerR &&
-      Math.abs(dy - size * 0.03) <= barThickness / 2 &&
-      dist <= outerR
-    ) {
+    const nx = x * scale
+    const ny = y * scale
+    // 上段（较长）：顶边 [9.38, 29.38]，底边 [6.52, 26.52]
+    if (isInsideSlantedBar(nx, ny, 9.38, 29.38, 5.6, 14.4, 2.86)) {
       return true
     }
-
-    if (
-      dx >= innerR - size * 0.01 &&
-      dx <= outerR &&
-      dy >= 0 &&
-      dy <= outerR * 0.65 &&
-      dist <= outerR
-    ) {
+    // 下段（较短，左侧沿同一条 18° 斜线贯通）：顶边 [5.48, 20.08]，底边 [2.62, 17.22]
+    if (isInsideSlantedBar(nx, ny, 5.48, 20.08, 17.6, 26.4, 2.86)) {
       return true
     }
-
     return false
   }
 

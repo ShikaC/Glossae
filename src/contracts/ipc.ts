@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { MODEL_ACTION_IDS } from '../core/actions/index'
 import { DRAFT_BATCH_LIMIT, DRAFT_STATUSES } from '../core/review/index'
+import { isHttpOrHttpsUrl } from '../core/routing/index'
 import type {
   AiDeltaPayload,
   AiDonePayload,
@@ -71,17 +72,7 @@ const degradationReasonSchema = z.enum([
 const httpOrHttpsUrlSchema = z
   .string()
   .trim()
-  .refine(
-    (value) => {
-      try {
-        const parsed = new URL(value)
-        return parsed.protocol === 'http:' || parsed.protocol === 'https:'
-      } catch {
-        return false
-      }
-    },
-    { message: '只允许 http 或 https 协议 URL' },
-  )
+  .refine(isHttpOrHttpsUrl, { message: '只允许 http 或 https 协议 URL' })
 
 export const webSourceRefSchema = z.object({
   title: z.string(),
@@ -231,7 +222,7 @@ export const contextUpdatePayloadSchema: z.ZodType<ContextUpdatePayload> = z.dis
       .object({
         selectionId: nonEmptyString,
         layer: z.literal('l0'),
-        text: z.string(),
+        text: z.string().max(200_000),
       })
       .strict(),
     z
@@ -239,8 +230,8 @@ export const contextUpdatePayloadSchema: z.ZodType<ContextUpdatePayload> = z.dis
         selectionId: nonEmptyString,
         layer: z.literal('l1'),
         enabled: z.boolean().optional(),
-        sourceApp: z.string().optional(),
-        windowTitle: z.string().optional(),
+        sourceApp: z.string().max(256).optional(),
+        windowTitle: z.string().max(1024).optional(),
       })
       .strict(),
     z
@@ -248,7 +239,7 @@ export const contextUpdatePayloadSchema: z.ZodType<ContextUpdatePayload> = z.dis
         selectionId: nonEmptyString,
         layer: z.literal('l2'),
         enabled: z.boolean().optional(),
-        surrounding: z.string().optional(),
+        surrounding: z.string().max(200_000).optional(),
       })
       .strict(),
     z
@@ -258,19 +249,10 @@ export const contextUpdatePayloadSchema: z.ZodType<ContextUpdatePayload> = z.dis
         enabled: z.boolean().optional(),
         pageUrl: z
           .string()
-          .refine(
-            (val) => {
-              const trimmed = val.trim()
-              if (!trimmed) return true
-              try {
-                const parsed = new URL(trimmed)
-                return parsed.protocol === 'http:' || parsed.protocol === 'https:'
-              } catch {
-                return false
-              }
-            },
-            { message: 'L3 pageUrl 仅允许空值或 http/https 链接' },
-          )
+          .max(4096)
+          .refine((val) => !val.trim() || isHttpOrHttpsUrl(val), {
+            message: '页面链接仅允许空值或 http/https 链接',
+          })
           .optional(),
       })
       .strict(),
@@ -279,7 +261,7 @@ export const contextUpdatePayloadSchema: z.ZodType<ContextUpdatePayload> = z.dis
         selectionId: nonEmptyString,
         layer: z.literal('l4'),
         enabled: z.boolean().optional(),
-        documentText: z.string().optional(),
+        documentText: z.string().max(2_000_000).optional(),
       })
       .strict(),
   ],
@@ -478,16 +460,18 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
   'capture:explain': z
     .object({
       sessionId: nonEmptyString,
-      ocrText: z.string().optional(),
-      instruction: z.string().optional(),
+      ocrText: z.string().max(200_000).optional(),
+      instruction: z.string().max(20_000).optional(),
       enableWebSearch: z.boolean().optional(),
     })
     .strict(),
   'capture:copyImage': z.object({ sessionId: nonEmptyString }).strict(),
-  'capture:copyText': z.object({ sessionId: nonEmptyString, text: z.string() }).strict(),
+  'capture:copyText': z
+    .object({ sessionId: nonEmptyString, text: z.string().max(500_000) })
+    .strict(),
   'search:open': z
     .object({
-      query: z.string(),
+      query: z.string().max(4096),
       engineId: nonEmptyString.optional(),
       selectionId: nonEmptyString.optional(),
     })
@@ -495,7 +479,7 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
   'search:show': voidPayloadSchema,
   'search:update': z
     .object({
-      query: z.string().optional(),
+      query: z.string().max(4096).optional(),
       engineId: nonEmptyString.optional(),
     })
     .strict(),
@@ -508,10 +492,13 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
   'search:explainPage': voidPayloadSchema,
   'search:close': voidPayloadSchema,
   'search:setPinned': z.object({ pinned: z.boolean() }).strict(),
-  'search:test': z.object({ template: z.string() }).strict(),
-  'search:testWebSearch': z.object({ query: z.string().optional() }).strict().optional(),
+  'search:test': z.object({ template: z.string().max(2048) }).strict(),
+  'search:testWebSearch': z
+    .object({ query: z.string().max(512).optional() })
+    .strict()
+    .optional(),
   'search:clearData': voidPayloadSchema,
-  'clipboard:writeText': z.object({ text: z.string() }).strict(),
+  'clipboard:writeText': z.object({ text: z.string().max(500_000) }).strict(),
   'ai:cancel': z.object({ requestId: nonEmptyString }).strict(),
   'result:ready': z.object({ requestId: nonEmptyString }).strict(),
   'result:close': z.object({ requestId: nonEmptyString }).strict(),
@@ -524,7 +511,7 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
   'result:followUp': z
     .object({
       baseRequestId: nonEmptyString,
-      instruction: z.string().optional(),
+      instruction: z.string().max(200_000).optional(),
       includeDocumentText: z.boolean().optional(),
       includeImage: z.boolean().optional(),
       enableWebSearch: z.boolean().optional(),
@@ -550,8 +537,8 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
     z
       .object({
         protocol: z.enum(['openai', 'anthropic']),
-        baseUrl: nonEmptyString,
-        apiKey: z.string().optional(),
+        baseUrl: nonEmptyString.max(2048),
+        apiKey: z.string().max(4096).optional(),
         profileId: nonEmptyString.optional(),
       })
       .strict(),
@@ -580,13 +567,15 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
   'review:close': voidPayloadSchema,
   'knowledge:approve': z.object({ draftIds: draftIdsSchema }).strict(),
   'knowledge:open': knowledgeOpenStateSchema.optional(),
-  'knowledge:search': z.object({ query: z.string(), domain: z.string().optional() }).strict(),
+  'knowledge:search': z
+    .object({ query: z.string().max(1024), domain: z.string().max(128).optional() })
+    .strict(),
   'knowledge:list': z
     .object({
-      query: z.string().optional(),
-      domain: z.string().optional(),
+      query: z.string().max(1024).optional(),
+      domain: z.string().max(128).optional(),
       limit: z.number().int().min(1).max(500),
-      offset: z.number().int().nonnegative(),
+      offset: z.number().int().nonnegative().max(100_000),
     })
     .strict(),
   'knowledge:getEntry': z.object({ entryId: nonEmptyString }).strict(),
@@ -621,7 +610,7 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
   'conversations:sendMessage': z
     .object({
       conversationId: nonEmptyString,
-      instruction: nonEmptyString,
+      instruction: nonEmptyString.max(200_000),
       enableWebSearch: z.boolean().optional(),
     })
     .strict(),
@@ -639,6 +628,34 @@ export const IPC_INVOKE_REQUEST_SCHEMAS: Readonly<Record<InvokeChannel, z.ZodTyp
 /**
  * 全部 21 个 main -> renderer send 通道的事件载荷校验 schema。
  */
+const archivedConversationSummarySchema = z.object({
+  id: nonEmptyString,
+  title: z.string(),
+  origin: z.enum(['selection', 'capture', 'link', 'page', 'chat']),
+  primaryAction: modelActionIdSchema.optional(),
+  sourceApp: z.string().optional(),
+  windowTitle: z.string().optional(),
+  pageUrl: z.string().optional(),
+  turnCount: z.number().int().nonnegative(),
+  hasCaptureImage: z.boolean(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  archivedAt: z.string().optional(),
+})
+
+const archivedConversationTurnSchema = z.object({
+  requestId: nonEmptyString,
+  requestKind: z.enum(['first', 'followUp']),
+  actionId: modelActionIdSchema,
+  promptText: z.string(),
+  answer: answerPayloadSchema.optional(),
+  error: appErrorSchema.optional(),
+  enableWebSearch: z.boolean().optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  reasoningDurationMs: z.number().int().nonnegative().optional(),
+  createdAt: z.string(),
+})
+
 export const IPC_SEND_PAYLOAD_SCHEMAS: Readonly<Record<SendChannel, z.ZodTypeAny>> = {
   'selection:changed': selectionSnapshotSchema,
   'context:changed': contextSnapshotSchema,
@@ -679,21 +696,7 @@ export const IPC_SEND_PAYLOAD_SCHEMAS: Readonly<Record<SendChannel, z.ZodTypeAny
   'knowledge:sinkStatus': sinkReportSchema,
   'knowledge:indexStatus': knowledgeStatusSchema,
   'app:runtimeConfigChanged': runtimeConfigViewSchema,
-  'conversations:changed': z.array(
-    z.object({
-      id: nonEmptyString,
-      title: z.string(),
-      origin: z.enum(['selection', 'capture', 'link', 'page', 'chat']),
-      sourceApp: z.string().optional(),
-      windowTitle: z.string().optional(),
-      pageUrl: z.string().optional(),
-      turnCount: z.number().int().nonnegative(),
-      hasCaptureImage: z.boolean(),
-      createdAt: z.string(),
-      updatedAt: z.string(),
-      archivedAt: z.string().optional(),
-    }),
-  ),
+  'conversations:changed': z.array(archivedConversationSummarySchema),
   'workspace:navigate': z
     .object({
       view: z.enum(['conversations', 'knowledge', 'review', 'settings']),
@@ -719,36 +722,14 @@ export const IPC_SEND_PAYLOAD_SCHEMAS: Readonly<Record<SendChannel, z.ZodTypeAny
     .object({
       conversationId: nonEmptyString,
       requestId: nonEmptyString,
-      turn: z.object({
-        requestId: nonEmptyString,
-        requestKind: z.enum(['first', 'followUp']),
-        actionId: modelActionIdSchema,
-        promptText: z.string(),
-        answer: answerPayloadSchema.optional(),
-        error: appErrorSchema.optional(),
-        enableWebSearch: z.boolean().optional(),
-        durationMs: z.number().int().nonnegative().optional(),
-        reasoningDurationMs: z.number().int().nonnegative().optional(),
-        createdAt: z.string(),
-      }),
-      conversation: z.object({
-        id: nonEmptyString,
-        title: z.string(),
-        origin: z.enum(['selection', 'capture', 'link', 'page', 'chat']),
-        sourceApp: z.string().optional(),
-        windowTitle: z.string().optional(),
-        pageUrl: z.string().optional(),
-        turnCount: z.number().int().nonnegative(),
-        hasCaptureImage: z.boolean(),
-        createdAt: z.string(),
-        updatedAt: z.string(),
-        archivedAt: z.string().optional(),
+      turn: archivedConversationTurnSchema,
+      conversation: archivedConversationSummarySchema.extend({
         selectionText: z.string().optional(),
         documentText: z.string().optional(),
         ocrText: z.string().optional(),
         captureImageAsset: z.string().optional(),
         captureImageDataUrl: z.string().optional(),
-        turns: z.array(z.any()),
+        turns: z.array(archivedConversationTurnSchema),
       }),
     })
     .strict(),

@@ -132,3 +132,27 @@ export class GlossaeError extends Error {
     this.appError = createAppError(code, message, options)
   }
 }
+
+/**
+ * 统一从未知异常提取可读错误消息。
+ */
+export function getErrorMessage(err: unknown, fallback = '未知错误'): string {
+  if (err instanceof Error) return err.message || fallback
+  if (typeof err === 'string') return err || fallback
+  return String(err) || fallback
+}
+
+/**
+ * 将任意异常收敛为统一 AppError；若已是 GlossaeError 则原样保留其结构化错误。
+ */
+export function toAppError(
+  err: unknown,
+  fallbackCode: ErrorCode,
+  fallbackMessage?: string,
+): AppError {
+  if (err instanceof GlossaeError) {
+    return err.appError
+  }
+  const msg = err instanceof Error && err.message ? err.message : (fallbackMessage ?? '操作失败')
+  return createAppError(fallbackCode, msg)
+}

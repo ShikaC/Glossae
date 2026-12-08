@@ -8,6 +8,7 @@ import {
   type DisplayGeometry,
 } from '@core/capture/index'
 import type { CapturePort } from '@core/ports/index'
+import { withClipboardLock } from './window'
 import type { StructuredLogger } from '../services/logger'
 
 /**
@@ -240,7 +241,9 @@ export function writeImageDataUrlToClipboard(dataUrl: string): void {
   const item = new ClipboardItem({
     'image/png': new Blob([new Uint8Array(pngBuffer)], { type: 'image/png' }),
   })
-  void clipboard.write([item]).catch(() => undefined)
+  void withClipboardLock(async () => {
+    await clipboard.write([item])
+  }).catch(() => undefined)
 }
 
 /**

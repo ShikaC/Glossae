@@ -70,10 +70,24 @@ export function ModelEditorModal({
   } | null>(null)
   const [modelFilter, setModelFilter] = useState('')
 
+  // 与主进程 mergeProfiles / model:list 策略对齐：修改既有档案协议或服务域名 origin 时旧密钥会被解绑，需提示重填
+  const endpointChanged = useMemo(() => {
+    if (mode !== 'edit') return false
+    if (draft.protocol !== initialProfile.protocol) return true
+    try {
+      return new URL(draft.baseUrl.trim()).origin !== new URL(initialProfile.baseUrl.trim()).origin
+    } catch {
+      return draft.baseUrl.trim() !== initialProfile.baseUrl.trim()
+    }
+  }, [draft.baseUrl, draft.protocol, initialProfile.baseUrl, initialProfile.protocol, mode])
+
   const availableModels = useMemo(() => {
-    const merged = new Set<string>([...localFetchedModels, ...fetchedModels])
+    const merged = new Set<string>([
+      ...localFetchedModels,
+      ...(endpointChanged ? [] : fetchedModels),
+    ])
     return Array.from(merged)
-  }, [fetchedModels, localFetchedModels])
+  }, [endpointChanged, fetchedModels, localFetchedModels])
 
   const filteredModels = useMemo(() => {
     const q = modelFilter.trim().toLowerCase()
@@ -96,7 +110,11 @@ export function ModelEditorModal({
     }
     const trimmedKey = apiKeyInput.trim()
     const canReuseStoredKey =
-      mode === 'edit' && !clearApiKey && Boolean(draft.apiKeyLastFour) && !trimmedKey
+      mode === 'edit' &&
+      !endpointChanged &&
+      !clearApiKey &&
+      Boolean(draft.apiKeyLastFour) &&
+      !trimmedKey
     if (!trimmedKey && !canReuseStoredKey) {
       setFetchFeedback({
         kind: 'error',
@@ -175,11 +193,19 @@ export function ModelEditorModal({
     const preset = PROVIDER_PRESETS.find((item) => item.id === presetId)
     if (!preset || preset.id === 'custom') return
 
+    // 切换服务商预设时立即作废在途模型发现请求并清理旧候选列表，防止跨服务商污染 model ID
+    fetchSeqRef.current += 1
+    setFetchingModels(false)
+    setLocalFetchedModels([])
+    setFetchFeedback(null)
+    setModelFilter('')
+
     setDraft((prev) => ({
       ...prev,
       name: mode === 'create' ? (isZh ? preset.labelZh : preset.labelEn) : prev.name,
       protocol: preset.protocol,
       baseUrl: preset.baseUrl,
+      ...(mode === 'create' ? { model: preset.defaultModel ?? '' } : {}),
       contextWindow: preset.contextWindow,
       maxOutputTokens: preset.maxOutputTokens,
     }))
@@ -220,7 +246,7 @@ export function ModelEditorModal({
     }
   }
 
-  const effectiveLastFour = clearApiKey ? null : draft.apiKeyLastFour
+  const effectiveLastFour = clearApiKey || endpointChanged ? null : draft.apiKeyLastFour
 
   return (
     <div className={styles.modalOverlay} role="presentation">
@@ -292,12 +318,16 @@ export function ModelEditorModal({
                   { value: 'openai', label: 'OpenAI Compatible' },
                   { value: 'anthropic', label: 'Anthropic Messages' },
                 ]}
-                onChange={(val) =>
+                onChange={(val) => {
+                  fetchSeqRef.current += 1
+                  setFetchingModels(false)
+                  setLocalFetchedModels([])
+                  setFetchFeedback(null)
                   setDraft({
                     ...draft,
                     protocol: val as ModelProfileView['protocol'],
                   })
-                }
+                }}
               />
             </div>
           </div>
@@ -309,6 +339,9 @@ export function ModelEditorModal({
               aria-label={t.model.baseUrl}
               value={draft.baseUrl}
               onChange={(e) => {
+                fetchSeqRef.current += 1
+                setFetchingModels(false)
+                setLocalFetchedModels([])
                 setDraft({ ...draft, baseUrl: e.target.value })
                 setFetchFeedback(null)
               }}
@@ -325,7 +358,11 @@ export function ModelEditorModal({
               {t.model.apiKey} —{' '}
               {effectiveLastFour
                 ? `${t.model.apiKeyStored}${effectiveLastFour}${isZh ? '）' : ')'}`
-                : t.model.apiKeyNotSet}
+                : endpointChanged && draft.apiKeyLastFour
+                  ? isZh
+                    ? '已变更协议或服务域名，请重新填写 API 密钥'
+                    : 'Protocol or host changed — please re-enter API Key'
+                  : t.model.apiKeyNotSet}
             </span>
             <div className={styles.inlineRow}>
               <input
@@ -418,9 +455,7 @@ export function ModelEditorModal({
                     />
                     <span className={styles.modelPickerCount}>
                       {modelFilter.trim()
-                        ? isZh
-                          ? `${filteredModels.length} / ${availableModels.length}`
-                          : `${filteredModels.length} / ${availableModels.length}`
+                        ? `${filteredModels.length} / ${availableModels.length}`
                         : isZh
                           ? `共 ${availableModels.length} 个`
                           : `${availableModels.length} total`}

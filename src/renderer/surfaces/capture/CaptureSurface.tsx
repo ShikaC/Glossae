@@ -6,11 +6,11 @@ import type {
   CaptureSession,
   DisplayGeometry,
   Rect,
-  RuntimeConfigView,
 } from '@contracts/types'
 import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
-import { getMessages } from '@renderer/i18n/index'
-import { useDocumentTheme } from '@renderer/theme'
+import { GlobeIcon } from '@renderer/components/Icons'
+import { useRuntimeConfig } from '@renderer/hooks/useRuntimeConfig'
+import { useToast } from '@renderer/hooks/useToast'
 import styles from './CaptureSurface.module.css'
 
 /**
@@ -45,7 +45,7 @@ function normalizeLocalDragRect(
 
 export function CaptureSurface() {
   const myDisplayId = useMemo(() => resolveDisplayIdFromQuery(), [])
-  const [config, setConfig] = useState<RuntimeConfigView | null>(null)
+  const { config, configRef, isZh } = useRuntimeConfig({ transparent: true })
   const [session, setSession] = useState<CaptureSession | null>(null)
   const [activeDisplayId, setActiveDisplayId] = useState<number | null>(null)
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null)
@@ -64,17 +64,16 @@ export function CaptureSurface() {
   >(null)
   const [ocrText, setOcrText] = useState('')
   const [ocrError, setOcrError] = useState<AppError | null>(null)
-  const [statusMessage, setStatusMessage] = useState<string | null>(null)
+  const {
+    toast: statusMessage,
+    showToast: showTempStatus,
+    clearToast: clearStatusMessage,
+  } = useToast(2800)
   const [webSearchOn, setWebSearchOn] = useState(false)
 
   const sessionRef = useRef<CaptureSession | null>(null)
   const completionRef = useRef<CaptureCompletion | null>(null)
   const askInputRef = useRef<HTMLTextAreaElement | null>(null)
-  const configRef = useRef<RuntimeConfigView | null>(null)
-
-  useEffect(() => {
-    configRef.current = config
-  }, [config])
 
   useEffect(() => {
     sessionRef.current = session
@@ -89,9 +88,6 @@ export function CaptureSurface() {
       askInputRef.current?.focus()
     }
   }, [askBoxOpen])
-
-  const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
-  const isZh = locale === 'zh-CN'
 
   const myDisplay: DisplayGeometry | null = useMemo(() => {
     if (!session) return null
@@ -110,31 +106,11 @@ export function CaptureSurface() {
   const isActiveOwner =
     session !== null && effectiveDisplayId !== null && activeDisplayId === effectiveDisplayId
 
-  const showTempStatus = useCallback((msg: string) => {
-    setStatusMessage(msg)
-    window.setTimeout(() => {
-      setStatusMessage((prev) => (prev === msg ? null : prev))
-    }, 2800)
-  }, [])
-
   useEffect(() => {
-    document.documentElement.dataset.transparent = 'true'
-    let alive = true
-
-    void window.glossae
-      .invoke('app:getRuntimeConfig')
-      .then((view) => {
-        if (alive) setConfig(view)
-      })
-      .catch(() => undefined)
-
-    const unsubConfig = window.glossae.on('app:runtimeConfigChanged', (next) => {
-      setConfig(next)
-    })
-
     const unsubStart = window.glossae.on('capture:start', ({ session: nextSession }) => {
       sessionRef.current = nextSession
       completionRef.current = null
+      setActiveDisplayId(null)
       const curCfg = configRef.current
       setWebSearchOn(
         Boolean(curCfg?.search.webSearch.enabled && curCfg.search.webSearch.trigger === 'auto'),
@@ -149,7 +125,7 @@ export function CaptureSurface() {
       setOcrPanelMode(null)
       setOcrText('')
       setOcrError(null)
-      setStatusMessage(null)
+      clearStatusMessage()
     })
 
     const unsubActivate = window.glossae.on('capture:activate', ({ sessionId, displayId }) => {
@@ -200,21 +176,12 @@ export function CaptureSurface() {
     })
 
     return () => {
-      alive = false
-      delete document.documentElement.dataset.transparent
-      unsubConfig()
       unsubStart()
       unsubActivate()
       unsubCompleted()
       unsubOcr()
     }
-  }, [setBusy])
-
-  useDocumentTheme(config?.theme)
-
-  useEffect(() => {
-    document.documentElement.lang = locale
-  }, [locale])
+  }, [clearStatusMessage, configRef, setBusy])
 
   const submitFullscreen = useCallback(
     async (targetDisplay?: DisplayGeometry) => {
@@ -288,6 +255,7 @@ export function CaptureSurface() {
   const handleExplainInitial = useCallback(async () => {
     const curSession = sessionRef.current
     if (!curSession || busyActionRef.current !== null) return
+    const capturedImageRev = completionRef.current?.imageRevision ?? null
     setAskBoxOpen(false)
     const isVision = Boolean(config?.model.activeProfileVision)
     if (!isVision) {
@@ -303,7 +271,12 @@ export function CaptureSurface() {
         enableWebSearch: webSearchOn,
       })
     } catch (err) {
-      if (sessionRef.current?.sessionId !== curSession.sessionId) return
+      if (
+        sessionRef.current?.sessionId !== curSession.sessionId ||
+        (completionRef.current?.imageRevision ?? null) !== capturedImageRev
+      ) {
+        return
+      }
       setBusy(null)
       if (!isVision) {
         setOcrPanelMode((prev) => (prev === 'confirmExplain' ? null : prev))
@@ -321,6 +294,7 @@ export function CaptureSurface() {
       setAskBoxOpen((prev) => !prev)
       return
     }
+    const capturedImageRev = completionRef.current?.imageRevision ?? null
     // 非视觉模型：立刻展示非视觉警告横幅 + 问题输入框 + 触发本地 OCR 确认流程
     setAskBoxOpen(false)
     setOcrPanelMode('askExplain')
@@ -329,7 +303,12 @@ export function CaptureSurface() {
     try {
       await window.glossae.invoke('capture:ocr', { sessionId: curSession.sessionId })
     } catch (err) {
-      if (sessionRef.current?.sessionId !== curSession.sessionId) return
+      if (
+        sessionRef.current?.sessionId !== curSession.sessionId ||
+        (completionRef.current?.imageRevision ?? null) !== capturedImageRev
+      ) {
+        return
+      }
       setBusy(null)
       const appErr = err as AppError
       setOcrError(appErr)
@@ -346,6 +325,7 @@ export function CaptureSurface() {
       )
       return
     }
+    const capturedImageRev = completionRef.current?.imageRevision ?? null
     setBusy('explaining')
     try {
       await window.glossae.invoke('capture:explain', {
@@ -354,7 +334,12 @@ export function CaptureSurface() {
         enableWebSearch: webSearchOn,
       })
     } catch (err) {
-      if (sessionRef.current?.sessionId !== curSession.sessionId) return
+      if (
+        sessionRef.current?.sessionId !== curSession.sessionId ||
+        (completionRef.current?.imageRevision ?? null) !== capturedImageRev
+      ) {
+        return
+      }
       setBusy(null)
       const appErr = err as AppError
       showTempStatus(appErr.message || (isZh ? '发送提问失败' : 'Failed to send question'))
@@ -374,6 +359,7 @@ export function CaptureSurface() {
       showTempStatus(isZh ? '请输入你想基于截图提出的问题' : 'Please enter your question')
       return
     }
+    const capturedImageRev = completionRef.current?.imageRevision ?? null
     setBusy('explaining')
     try {
       await window.glossae.invoke('capture:explain', {
@@ -383,7 +369,12 @@ export function CaptureSurface() {
         enableWebSearch: webSearchOn,
       })
     } catch (err) {
-      if (sessionRef.current?.sessionId !== curSession.sessionId) return
+      if (
+        sessionRef.current?.sessionId !== curSession.sessionId ||
+        (completionRef.current?.imageRevision ?? null) !== capturedImageRev
+      ) {
+        return
+      }
       setBusy(null)
       const appErr = err as AppError
       showTempStatus(appErr.message || (isZh ? '发起解释失败' : 'Failed to explain'))
@@ -393,12 +384,18 @@ export function CaptureSurface() {
   const handleRetryOcr = useCallback(async () => {
     const curSession = sessionRef.current
     if (!curSession || busyActionRef.current !== null) return
+    const capturedImageRev = completionRef.current?.imageRevision ?? null
     setOcrError(null)
     setBusy('ocr')
     try {
       await window.glossae.invoke('capture:ocr', { sessionId: curSession.sessionId })
     } catch (err) {
-      if (sessionRef.current?.sessionId !== curSession.sessionId) return
+      if (
+        sessionRef.current?.sessionId !== curSession.sessionId ||
+        (completionRef.current?.imageRevision ?? null) !== capturedImageRev
+      ) {
+        return
+      }
       setBusy(null)
       const appErr = err as AppError
       setOcrError(appErr)
@@ -408,6 +405,7 @@ export function CaptureSurface() {
   const handleExtractText = useCallback(async () => {
     const curSession = sessionRef.current
     if (!curSession || busyActionRef.current !== null) return
+    const capturedImageRev = completionRef.current?.imageRevision ?? null
     setAskBoxOpen(false)
     setOcrPanelMode('extract')
     setOcrError(null)
@@ -415,7 +413,12 @@ export function CaptureSurface() {
     try {
       await window.glossae.invoke('capture:ocr', { sessionId: curSession.sessionId })
     } catch (err) {
-      if (sessionRef.current?.sessionId !== curSession.sessionId) return
+      if (
+        sessionRef.current?.sessionId !== curSession.sessionId ||
+        (completionRef.current?.imageRevision ?? null) !== capturedImageRev
+      ) {
+        return
+      }
       setBusy(null)
       const appErr = err as AppError
       setOcrError(appErr)
@@ -464,6 +467,10 @@ export function CaptureSurface() {
   useEffect(() => {
     const onBlur = () => {
       setDragStart(null)
+      // 拖拽尚未提交时窗口失焦同步清除残缺选区，避免滞留镂空框被 Enter 误提交；已进入 capturing 截屏阶段则保留选区框
+      if (!completionRef.current && busyActionRef.current !== 'capturing') {
+        setSelectionRect(null)
+      }
     }
     window.addEventListener('blur', onBlur)
     return () => window.removeEventListener('blur', onBlur)
@@ -740,21 +747,7 @@ export function CaptureSurface() {
               }
               onClick={() => setWebSearchOn((prev) => !prev)}
             >
-              <svg
-                width="16"
-                height="16"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.8"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <circle cx="12" cy="12" r="9.5" />
-                <path d="M2.5 12h19" />
-                <path d="M12 2.5a14.5 14.5 0 0 1 0 19 14.5 14.5 0 0 1 0-19Z" />
-              </svg>
+              <GlobeIcon />
             </button>
             <span className={styles.divider} />
             <button

@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { DEFAULT_CONTEXT_BUDGET_TOKENS } from '../core/context/index'
 import { DEFAULT_DRAFT_RETENTION_DAYS } from '../core/review/index'
 import {
+  isCleanHttpBaseUrl,
   MIN_AVAILABLE_CONTEXT_WINDOW,
   MODEL_PROFILE_DEFAULTS,
   type ModelProfile,
@@ -16,6 +17,7 @@ import {
 } from '../core/search/index'
 import {
   CURRENT_CONFIG_VERSION,
+  DEFAULT_ANSWER_LANGUAGE,
   DEFAULT_ARCHIVE_SETTINGS,
   DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
   DEFAULT_WEB_SEARCH_SETTINGS,
@@ -55,23 +57,6 @@ export const settingsSectionSchema = z.enum([
   'about',
 ])
 
-/**
- * 校验服务基础地址：仅允许 http/https，禁止携带 userinfo、query（?）与 fragment（#），
- * 防止后续路径拼接时被 # 或 ? 截断形成任意路径 SSRF。
- */
-function isCleanHttpBaseUrl(value: string): boolean {
-  try {
-    const parsed = new URL(value)
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
-    if (parsed.username || parsed.password || parsed.search || parsed.hash) return false
-    // 裸尾随 ? 或 # 在 URL 对象中 search/hash 为空串，需同步校验原文
-    if (value.includes('?') || value.includes('#')) return false
-    return true
-  } catch {
-    return false
-  }
-}
-
 const httpOrHttpsUrlSchema = z.string().trim().max(2048).refine(isCleanHttpBaseUrl, {
   message: '服务基础地址仅允许不含凭据、查询参数与锚点的 http 或 https URL',
 })
@@ -88,61 +73,8 @@ export const modelUsageStatsSchema: z.ZodType<ModelUsageStats> = z.object({
   lastUsedAt: z.string().nullable(),
 })
 
-export const modelProfileInputSchema: z.ZodType<ModelProfileInput> = z
-  .object({
-    id: z.string().trim().min(1),
-    name: z.string().trim().min(1).max(80),
-    protocol: z.enum(['openai', 'anthropic']),
-    baseUrl: httpOrHttpsUrlSchema,
-    model: z.string().trim().min(1).max(128),
-    contextWindow: z.number().int().positive().default(MODEL_PROFILE_DEFAULTS.contextWindow),
-    maxOutputTokens: z.number().int().positive().default(MODEL_PROFILE_DEFAULTS.maxOutputTokens),
-    vision: z.boolean().default(MODEL_PROFILE_DEFAULTS.vision),
-    temperature: z.number().min(0).max(2).default(MODEL_PROFILE_DEFAULTS.temperature),
-    jsonMode: z.boolean().default(MODEL_PROFILE_DEFAULTS.jsonMode),
-  })
-  .superRefine((profile, ctx) => {
-    if (
-      profile.contextWindow <= profile.maxOutputTokens ||
-      profile.contextWindow - profile.maxOutputTokens < MIN_AVAILABLE_CONTEXT_WINDOW
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['contextWindow'],
-        message: `contextWindow 必须大于 maxOutputTokens，且差值至少为 ${MIN_AVAILABLE_CONTEXT_WINDOW}`,
-      })
-    }
-  })
-
-export const modelProfileSchema: z.ZodType<ModelProfile> = z
-  .object({
-    id: z.string().trim().min(1),
-    name: z.string().trim().min(1).max(80),
-    protocol: z.enum(['openai', 'anthropic']),
-    baseUrl: httpOrHttpsUrlSchema,
-    model: z.string().trim().min(1).max(128),
-    apiKeyRef: z.string().trim().min(1),
-    contextWindow: z.number().int().positive(),
-    maxOutputTokens: z.number().int().positive(),
-    vision: z.boolean(),
-    temperature: z.number().min(0).max(2),
-    jsonMode: z.boolean(),
-  })
-  .superRefine((profile, ctx) => {
-    if (
-      profile.contextWindow <= profile.maxOutputTokens ||
-      profile.contextWindow - profile.maxOutputTokens < MIN_AVAILABLE_CONTEXT_WINDOW
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['contextWindow'],
-        message: `contextWindow 必须大于 maxOutputTokens，且差值至少为 ${MIN_AVAILABLE_CONTEXT_WINDOW}`,
-      })
-    }
-  })
-
-export const modelProfileViewSchema: z.ZodType<ModelProfileView> = z.object({
-  id: z.string().trim().min(1),
+const modelProfileBaseFields = {
+  id: z.string().trim().min(1).max(128),
   name: z.string().trim().min(1).max(80),
   protocol: z.enum(['openai', 'anthropic']),
   baseUrl: httpOrHttpsUrlSchema,
@@ -152,6 +84,48 @@ export const modelProfileViewSchema: z.ZodType<ModelProfileView> = z.object({
   vision: z.boolean(),
   temperature: z.number().min(0).max(2),
   jsonMode: z.boolean(),
+}
+
+function refineModelContextWindow(
+  profile: { contextWindow: number; maxOutputTokens: number },
+  ctx: z.RefinementCtx,
+): void {
+  if (
+    profile.contextWindow <= profile.maxOutputTokens ||
+    profile.contextWindow - profile.maxOutputTokens < MIN_AVAILABLE_CONTEXT_WINDOW
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['contextWindow'],
+      message: `contextWindow 必须大于 maxOutputTokens，且差值至少为 ${MIN_AVAILABLE_CONTEXT_WINDOW}`,
+    })
+  }
+}
+
+export const modelProfileInputSchema: z.ZodType<ModelProfileInput> = z
+  .object({
+    ...modelProfileBaseFields,
+    contextWindow: modelProfileBaseFields.contextWindow.default(
+      MODEL_PROFILE_DEFAULTS.contextWindow,
+    ),
+    maxOutputTokens: modelProfileBaseFields.maxOutputTokens.default(
+      MODEL_PROFILE_DEFAULTS.maxOutputTokens,
+    ),
+    vision: modelProfileBaseFields.vision.default(MODEL_PROFILE_DEFAULTS.vision),
+    temperature: modelProfileBaseFields.temperature.default(MODEL_PROFILE_DEFAULTS.temperature),
+    jsonMode: modelProfileBaseFields.jsonMode.default(MODEL_PROFILE_DEFAULTS.jsonMode),
+  })
+  .superRefine(refineModelContextWindow)
+
+export const modelProfileSchema: z.ZodType<ModelProfile> = z
+  .object({
+    ...modelProfileBaseFields,
+    apiKeyRef: z.string().trim().min(1),
+  })
+  .superRefine(refineModelContextWindow)
+
+export const modelProfileViewSchema: z.ZodType<ModelProfileView> = z.object({
+  ...modelProfileBaseFields,
   apiKeyLastFour: z.string().nullable(),
 })
 
@@ -162,9 +136,9 @@ export const secretRecordSchema: z.ZodType<SecretRecord> = z.object({
 
 export const searchEngineSchema: z.ZodType<SearchEngine> = z
   .object({
-    id: z.string().trim().min(1),
+    id: z.string().trim().min(1).max(64),
     name: z.string().trim().min(1).max(24),
-    template: z.string().trim().min(1),
+    template: z.string().trim().min(1).max(2048),
     builtin: z.boolean(),
     enabled: z.boolean(),
     order: z.number().int(),
@@ -229,11 +203,184 @@ export const archiveSettingsPatchSchema = z.object({
   saveCaptureImages: z.boolean().optional(),
 })
 
-export const shortcutSettingsSchema = z.object({
-  triggerToolbar: z.string().trim().min(1),
-  capture: z.string().trim().min(1),
-  closePanel: z.string().trim().min(1),
-})
+const VALID_ACCELERATOR_MODIFIERS = new Set([
+  'Command',
+  'Cmd',
+  'Control',
+  'Ctrl',
+  'CommandOrControl',
+  'CmdOrCtrl',
+  'Alt',
+  'Option',
+  'AltGr',
+  'Shift',
+  'Super',
+  'Meta',
+])
+
+const VALID_ACCELERATOR_NAMED_KEYS = new Set([
+  'Plus',
+  'Space',
+  'Tab',
+  'Capslock',
+  'Numlock',
+  'Scrolllock',
+  'Backspace',
+  'Delete',
+  'Insert',
+  'Return',
+  'Enter',
+  'Up',
+  'Down',
+  'Left',
+  'Right',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+  'Escape',
+  'Esc',
+  'PrintScreen',
+])
+
+const VALID_ACCELERATOR_PUNCTUATION = new Set([
+  '-',
+  '=',
+  '[',
+  ']',
+  '\\',
+  ';',
+  "'",
+  ',',
+  '.',
+  '/',
+  '`',
+  '~',
+  '!',
+  '@',
+  '#',
+  '$',
+  '%',
+  '^',
+  '&',
+  '*',
+  '(',
+  ')',
+  '_',
+  '{',
+  '}',
+  '|',
+  ':',
+  '"',
+  '<',
+  '>',
+  '?',
+])
+
+const SINGLE_KEY_GLOBAL_ALLOWED_RE = /^F([1-9]|1[0-9]|2[0-4])$/
+
+function detectRuntimePlatform(): string {
+  if (typeof process !== 'undefined' && typeof process.platform === 'string') {
+    return process.platform
+  }
+  if (typeof navigator !== 'undefined' && typeof navigator.platform === 'string') {
+    return /mac/i.test(navigator.platform) ? 'darwin' : 'linux'
+  }
+  return 'linux'
+}
+
+function canonicalizeModifier(mod: string, platform?: string): string {
+  if (mod === 'Cmd' || mod === 'Command') return 'Command'
+  if (mod === 'Ctrl' || mod === 'Control') return 'Control'
+  if (mod === 'CmdOrCtrl' || mod === 'CommandOrControl') {
+    if (!platform) return 'CommandOrControl'
+    return platform === 'darwin' ? 'Command' : 'Control'
+  }
+  if (mod === 'Super' || mod === 'Meta') {
+    if (!platform) return mod
+    return platform === 'darwin' ? 'Command' : 'Super'
+  }
+  if (mod === 'Option') return 'Alt'
+  return mod
+}
+
+export function isValidElectronAccelerator(raw: string, allowSingleKey = false): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 64 || /\s/.test(trimmed)) return false
+  if (trimmed.includes('++') || trimmed.startsWith('+') || trimmed.endsWith('+')) return false
+  const parts = trimmed.split('+')
+  if (parts.length === 0) return false
+  const mainKey = parts[parts.length - 1]!
+  const modifiers = parts.slice(0, -1)
+  const isStandaloneFunctionKey =
+    SINGLE_KEY_GLOBAL_ALLOWED_RE.test(mainKey) || mainKey === 'PrintScreen'
+  if (!allowSingleKey && modifiers.length === 0 && !isStandaloneFunctionKey) return false
+
+  const seenMods = new Set<string>()
+  for (const mod of modifiers) {
+    if (!VALID_ACCELERATOR_MODIFIERS.has(mod)) return false
+    const canonical = canonicalizeModifier(mod)
+    if (seenMods.has(canonical)) return false
+    seenMods.add(canonical)
+  }
+
+  if (VALID_ACCELERATOR_MODIFIERS.has(mainKey)) return false
+  if (/^[A-Z0-9]$/.test(mainKey)) return true
+  if (SINGLE_KEY_GLOBAL_ALLOWED_RE.test(mainKey)) return true
+  if (VALID_ACCELERATOR_NAMED_KEYS.has(mainKey)) return true
+  if (VALID_ACCELERATOR_PUNCTUATION.has(mainKey)) return true
+  return false
+}
+
+export function normalizeAcceleratorForCompare(
+  raw: string,
+  platform: string = detectRuntimePlatform(),
+): string {
+  const parts = raw.trim().split('+')
+  const mainKey = parts[parts.length - 1] ?? ''
+  const mods = Array.from(
+    new Set(parts.slice(0, -1).map((mod) => canonicalizeModifier(mod, platform))),
+  ).sort()
+  const normKey = mainKey === 'Escape' ? 'Esc' : mainKey === 'Return' ? 'Enter' : mainKey
+  return [...mods, normKey].join('+').toLowerCase()
+}
+
+export const shortcutSettingsSchema = z
+  .object({
+    triggerToolbar: z
+      .string()
+      .trim()
+      .min(1)
+      .refine((v) => isValidElectronAccelerator(v, false), {
+        message: '工具栏呼出快捷键格式无效，请使用包含修饰键的合法组合键',
+      }),
+    capture: z
+      .string()
+      .trim()
+      .min(1)
+      .refine((v) => isValidElectronAccelerator(v, false), {
+        message: '截图快捷键格式无效，请使用包含修饰键的合法组合键',
+      }),
+    closePanel: z
+      .string()
+      .trim()
+      .min(1)
+      .refine((v) => isValidElectronAccelerator(v, true), {
+        message: '关闭面板快捷键格式无效',
+      }),
+  })
+  .superRefine((val, ctx) => {
+    if (
+      normalizeAcceleratorForCompare(val.triggerToolbar) ===
+      normalizeAcceleratorForCompare(val.capture)
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['capture'],
+        message: '工具栏快捷键与截图快捷键不能相同',
+      })
+    }
+  })
 
 export const webSearchModeSchema = z.enum(['off', 'builtin', 'native'])
 export const webSearchTriggerSchema = z.enum(['manual', 'auto'])
@@ -303,7 +450,7 @@ export const searchSettingsSchema = z.object({
 })
 
 export const searchSettingsInputSchema = z.object({
-  engines: z.array(searchEngineSchema),
+  engines: z.array(searchEngineSchema).max(50),
   activeEngineId: z.string().trim().min(1).nullable(),
   webSearch: webSearchSettingsPatchSchema.optional(),
 })
@@ -339,9 +486,10 @@ export const permissionStatusSchema: z.ZodType<PermissionStatus> = z.object({
   screen: permissionStateSchema,
 })
 
-export const appSettingsSchema: z.ZodType<AppSettings> = z.object({
+const commonSettingsBaseFields = {
   configVersion: z.number().int().positive(),
   language: uiLanguageSchema,
+  answerLanguage: z.string().trim().min(1).max(64).default(DEFAULT_ANSWER_LANGUAGE),
   translationTargetLanguage: z.string().trim().min(1),
   theme: themeSchema,
   launchAtLogin: z.boolean(),
@@ -350,62 +498,37 @@ export const appSettingsSchema: z.ZodType<AppSettings> = z.object({
   selectionTriggerMode: selectionTriggerModeSchema,
   streamOutput: z.boolean(),
   deepThinking: z.boolean().default(false),
-  profiles: z.array(modelProfileSchema),
   activeProfileId: z.string().trim().min(1).nullable(),
   context: contextSettingsSchema,
   knowledge: knowledgeSettingsSchema,
   archive: archiveSettingsSchema.default({ ...DEFAULT_ARCHIVE_SETTINGS }),
   shortcuts: shortcutSettingsSchema,
-  search: searchSettingsSchema,
   excludedApps: z.array(z.string().trim().min(1)),
+}
+
+export const appSettingsSchema: z.ZodType<AppSettings> = z.object({
+  ...commonSettingsBaseFields,
+  profiles: z.array(modelProfileSchema),
+  search: searchSettingsSchema,
 })
 
 export const persistedSettingsSchema: z.ZodType<PersistedSettings> = z.object({
-  configVersion: z.number().int().positive(),
-  language: uiLanguageSchema,
-  translationTargetLanguage: z.string().trim().min(1),
-  theme: themeSchema,
-  launchAtLogin: z.boolean(),
-  silentLaunch: z.boolean().default(false),
-  onboardingCompleted: z.boolean(),
-  selectionTriggerMode: selectionTriggerModeSchema,
-  streamOutput: z.boolean(),
-  deepThinking: z.boolean().default(false),
+  ...commonSettingsBaseFields,
   profiles: z.array(modelProfileSchema),
-  activeProfileId: z.string().trim().min(1).nullable(),
-  context: contextSettingsSchema,
-  knowledge: knowledgeSettingsSchema,
-  archive: archiveSettingsSchema.default({ ...DEFAULT_ARCHIVE_SETTINGS }),
-  shortcuts: shortcutSettingsSchema,
   search: searchSettingsSchema,
-  excludedApps: z.array(z.string().trim().min(1)),
   secrets: z.record(z.string(), secretRecordSchema),
 })
 
 export const appSettingsViewSchema: z.ZodType<AppSettingsView> = z.object({
-  configVersion: z.number().int().positive(),
-  language: uiLanguageSchema,
-  translationTargetLanguage: z.string().trim().min(1),
-  theme: themeSchema,
-  launchAtLogin: z.boolean(),
-  silentLaunch: z.boolean().default(false),
-  onboardingCompleted: z.boolean(),
-  selectionTriggerMode: selectionTriggerModeSchema,
-  streamOutput: z.boolean(),
-  deepThinking: z.boolean().default(false),
+  ...commonSettingsBaseFields,
   profiles: z.array(modelProfileViewSchema),
-  activeProfileId: z.string().trim().min(1).nullable(),
-  context: contextSettingsSchema,
-  knowledge: knowledgeSettingsSchema,
-  archive: archiveSettingsSchema.default({ ...DEFAULT_ARCHIVE_SETTINGS }),
-  shortcuts: shortcutSettingsSchema,
   search: searchSettingsViewSchema,
-  excludedApps: z.array(z.string().trim().min(1)),
   knowledgeStatus: knowledgeStatusSchema,
 })
 
 export const runtimeConfigViewSchema: z.ZodType<RuntimeConfigView> = z.object({
   language: uiLanguageSchema,
+  answerLanguage: z.string().trim().min(1).max(64),
   theme: themeSchema,
   translationTargetLanguage: z.string().trim().min(1),
   shortcuts: shortcutSettingsSchema,
@@ -423,8 +546,8 @@ export const runtimeConfigViewSchema: z.ZodType<RuntimeConfigView> = z.object({
 })
 
 export const apiKeyWriteSchema = z.object({
-  profileId: z.string().trim().min(1),
-  apiKey: z.string(),
+  profileId: z.string().trim().min(1).max(128),
+  apiKey: z.string().max(4096),
 })
 
 /**
@@ -433,6 +556,7 @@ export const apiKeyWriteSchema = z.object({
 export const settingsPatchSchema: z.ZodType<SettingsPatch> = z
   .object({
     language: uiLanguageSchema.optional(),
+    answerLanguage: z.string().trim().min(1).max(64).optional(),
     translationTargetLanguage: z.string().trim().min(1).optional(),
     theme: themeSchema.optional(),
     launchAtLogin: z.boolean().optional(),
@@ -461,6 +585,7 @@ export function createDefaultPersistedSettings(): PersistedSettings {
   return {
     configVersion: CURRENT_CONFIG_VERSION,
     language: 'system',
+    answerLanguage: DEFAULT_ANSWER_LANGUAGE,
     translationTargetLanguage: 'zh-CN',
     theme: 'system',
     launchAtLogin: false,
@@ -506,11 +631,4 @@ export function createDefaultPersistedSettings(): PersistedSettings {
     excludedApps: [],
     secrets: {},
   }
-}
-
-export function createDefaultAppSettings(): AppSettings {
-  const persisted = createDefaultPersistedSettings()
-  const { secrets: _secrets, ...appSettings } = persisted
-  void _secrets
-  return appSettings
 }

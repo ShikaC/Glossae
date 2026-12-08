@@ -766,6 +766,102 @@ describe('M2 截图与 OCR 全链路集成测试（AC-04/05/31/32/41/49/62/67/71
     expect(userMsg).toContain('[用户提问]')
     expect(userMsg).toContain('这个报错怎么修？')
   })
+
+  it('取消待发射解释会话可阻断延迟复活，且旧会话迟到 cancelCapture 不误关新会话覆盖层', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glossae-cap-race-'))
+    tempDirs.push(dir)
+    const settingsService = new SettingsService({
+      userDataDir: dir,
+      secretPort: new FakeSecretPort(),
+    })
+    settingsService.updateSettings({
+      profiles: [
+        {
+          id: 'vis-1',
+          name: 'Vision',
+          protocol: 'openai',
+          baseUrl: 'https://api.example.com/v1',
+          model: 'gpt-4o',
+          vision: true,
+          jsonMode: true,
+          contextWindow: 16000,
+          maxOutputTokens: 1024,
+          temperature: 0.2,
+        },
+      ],
+      activeProfileId: 'vis-1',
+      apiKeyWrites: [{ profileId: 'vis-1', apiKey: 'sk-v' }],
+    })
+
+    let closeOverlaysCount = 0
+    let explainLaunches = 0
+    const captureSvc = new CaptureService({
+      settingsService,
+      permissionPort: {
+        getStatus: () => ({ accessibility: 'granted', screen: 'granted' }),
+        request: async () => ({ accessibility: 'granted', screen: 'granted' }),
+      },
+      windowPort: { getActiveWindow: async () => null, activateWindow: async () => true },
+      capturePort: {
+        getDisplays: () => [
+          {
+            displayId: 1,
+            bounds: { x: 0, y: 0, width: 1440, height: 900 },
+            workArea: { x: 0, y: 0, width: 1440, height: 900 },
+            scaleFactor: 1,
+            isPrimary: true,
+          },
+        ],
+        captureAndCompose: async () => 'data:image/png;base64,iVBORw0KGgo=',
+      },
+      ocrPort: {
+        recognize: async () => {
+          await new Promise((r) => setTimeout(r, 80))
+          return 'late ocr text'
+        },
+      },
+      captureSettleMs: 0,
+      windowBridge: {
+        openOverlays: () => 10,
+        activateDisplay: () => 10,
+        setOverlaysVisible: async () => undefined,
+        sendCompletedToOwner: () => undefined,
+        sendOcrResultToOwner: () => undefined,
+        closeOverlays: () => {
+          closeOverlaysCount += 1
+        },
+        getCursorDisplayId: () => 1,
+      },
+      openSettingsWindow: () => undefined,
+      writeImageDataUrl: () => undefined,
+      writeClipboardText: () => undefined,
+      onExplainLaunch: () => {
+        explainLaunches += 1
+      },
+    })
+
+    const s1 = await captureSvc.startCapture()
+    await captureSvc.completeCapture(
+      {
+        sessionId: s1.sessionId,
+        mode: 'region',
+        displayRects: [
+          { displayId: 1, scaleFactor: 1, rect: { x: 10, y: 10, width: 100, height: 100 } },
+        ],
+      },
+      10,
+    )
+    const explainPromise = captureSvc.explainCapture({ sessionId: s1.sessionId }, 10)
+    captureSvc.cancelPendingExplainLaunch()
+    await explainPromise
+    expect(explainLaunches).toBe(0)
+
+    const s2 = await captureSvc.startCapture()
+    const beforeCancel = closeOverlaysCount
+    captureSvc.cancelCapture(s1.sessionId)
+    expect(closeOverlaysCount).toBe(beforeCancel)
+    expect(s2.sessionId).not.toBe(s1.sessionId)
+  })
 })
 
 async function viWaitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {

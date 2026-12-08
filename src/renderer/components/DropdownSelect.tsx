@@ -178,9 +178,16 @@ export function DropdownSelect({
     triggerRef.current?.focus()
   }
 
+  // 派生有效高亮下标，当外部 options 长度缩减或禁用状态变更时自动钳位，无需在 effect 内同步 setState
+  const effectiveHighlightIndex =
+    highlightIndex >= 0 && highlightIndex < options.length && !options[highlightIndex]?.disabled
+      ? highlightIndex
+      : options.findIndex((opt) => !opt.disabled)
+
   function moveHighlight(delta: 1 | -1): void {
     if (options.length === 0) return
-    let idx = highlightIndex === -1 ? (delta === 1 ? -1 : options.length) : highlightIndex
+    let idx =
+      effectiveHighlightIndex === -1 ? (delta === 1 ? -1 : options.length) : effectiveHighlightIndex
     for (let step = 0; step < options.length; step += 1) {
       idx = (idx + delta + options.length) % options.length
       if (!options[idx]?.disabled) {
@@ -222,8 +229,8 @@ export function DropdownSelect({
             e.preventDefault()
             if (!isOpen) {
               openMenu()
-            } else if (highlightIndex >= 0 && options[highlightIndex]) {
-              handleSelect(options[highlightIndex]!)
+            } else if (effectiveHighlightIndex >= 0 && options[effectiveHighlightIndex]) {
+              handleSelect(options[effectiveHighlightIndex]!)
             }
           }
         }}
@@ -265,7 +272,7 @@ export function DropdownSelect({
           >
             {options.map((opt, idx) => {
               const isSelected = opt.value === value
-              const isActive = idx === highlightIndex
+              const isActive = idx === effectiveHighlightIndex
               return (
                 <button
                   key={`${opt.value}-${idx}`}
@@ -278,6 +285,10 @@ export function DropdownSelect({
                   className={`${styles.option} ${isActive ? styles.optionActive : ''} ${
                     isSelected ? styles.optionSelected : ''
                   }`}
+                  onMouseDown={(e) => {
+                    // 阻止 Portal 内选项夺走 trigger 焦点，确保方向键与回车导航持续生效
+                    e.preventDefault()
+                  }}
                   onMouseEnter={() => setHighlightIndex(idx)}
                   onClick={() => handleSelect(opt)}
                 >

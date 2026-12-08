@@ -1,5 +1,11 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { formatReadableAnswerText, parseSiteTags } from '@contracts/facade'
+import {
+  formatReadableAnswerText,
+  normalizeDomain,
+  normalizeSite,
+  parseSiteTags,
+  validateDraftReview,
+} from '@contracts/facade'
 import type {
   AppError,
   DraftEntryView,
@@ -12,6 +18,8 @@ import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
 import { ConfirmDialog } from '@renderer/components/ConfirmDialog'
 import { DomainTagInput, parseDomainTags } from '@renderer/components/DomainTagInput'
 import { DropdownSelect } from '@renderer/components/DropdownSelect'
+import { useToast } from '@renderer/hooks/useToast'
+import { formatDraftStatusLabel } from '@renderer/utils/formatters'
 import styles from './KnowledgeBrowser.module.css'
 
 /**
@@ -26,6 +34,7 @@ export type KnowledgeBrowserTab = 'entries' | 'drafts' | 'history'
 type EntrySortMode = 'updated_desc' | 'occurrences_desc' | 'term_asc'
 
 export interface KnowledgeBrowserProps {
+  initVersion?: number
   initialTab?: KnowledgeBrowserTab
   initialQuery?: string
   initialDomain?: string
@@ -64,24 +73,10 @@ function renderHighlightedText(text: string, regex: RegExp | null): ReactNode {
   )
 }
 
-function statusBadgeText(status: DraftEntryView['status'], isZh: boolean): string {
-  switch (status) {
-    case 'draft':
-      return isZh ? '待审核' : 'Draft'
-    case 'approved':
-      return isZh ? '写入中' : 'Approved'
-    case 'written':
-      return isZh ? '已收录' : 'Written'
-    case 'partial':
-      return isZh ? '部分写入' : 'Partial'
-    case 'failed':
-      return isZh ? '写入失败' : 'Failed'
-    case 'rejected':
-      return isZh ? '已放弃' : 'Rejected'
-  }
-}
+const statusBadgeText = formatDraftStatusLabel
 
 export function KnowledgeBrowser({
+  initVersion = 0,
   initialTab = 'entries',
   initialQuery = '',
   initialDomain = '',
@@ -93,6 +88,15 @@ export function KnowledgeBrowser({
   const [domainFilter, setDomainFilter] = useState(initialDomain)
   const [sortBy, setSortBy] = useState<EntrySortMode>('updated_desc')
   const [entries, setEntries] = useState<GlossaryEntry[]>([])
+  const [entriesError, setEntriesError] = useState<string | null>(null)
+  const queryRef = useRef(query)
+  const domainFilterRef = useRef(domainFilter)
+  useEffect(() => {
+    queryRef.current = query
+  }, [query])
+  useEffect(() => {
+    domainFilterRef.current = domainFilter
+  }, [domainFilter])
   const [allKnownDomains, setAllKnownDomains] = useState<string[]>([])
   const [allKnownSites, setAllKnownSites] = useState<string[]>([])
   const [tagUsageCounts, setTagUsageCounts] = useState<Record<string, number>>({})
@@ -126,7 +130,7 @@ export function KnowledgeBrowser({
     confirmLabel: string
     onConfirm: () => Promise<void>
   } | null>(null)
-  const [toast, setToast] = useState<string | null>(null)
+  const { toast, showToast } = useToast(3200)
   const [manualModalOpen, setManualModalOpen] = useState(false)
   const [manualTerm, setManualTerm] = useState('')
   const [manualDomain, setManualDomain] = useState('')
@@ -138,13 +142,6 @@ export function KnowledgeBrowser({
   const manualDraftIdRef = useRef<string | null>(null)
   const entriesSeqRef = useRef(0)
   const draftsSeqRef = useRef(0)
-
-  const showToast = useCallback((msg: string) => {
-    setToast(msg)
-    window.setTimeout(() => {
-      setToast((prev) => (prev === msg ? null : prev))
-    }, 3200)
-  }, [])
 
   const syncTagPools = useCallback((list: readonly GlossaryEntry[]) => {
     const domainTags = new Set<string>()
@@ -170,6 +167,26 @@ export function KnowledgeBrowser({
   const tagPoolsSeqRef = useRef(0)
   const actionBusyRef = useRef(false)
 
+  // 响应外部 knowledge:init 而不强制卸载重建组件，保留弹窗草稿与并发互斥锁；同步清理独立窗口二次打开的瞬态浮层、旧勾选与旧报错
+  const prevInitVersionRef = useRef(initVersion)
+  useEffect(() => {
+    if (initVersion === prevInitVersionRef.current) return
+    prevInitVersionRef.current = initVersion
+    setTab(initialTab)
+    setQuery(initialQuery)
+    setDomainFilter(initialDomain)
+    setMoreTagsOpen(false)
+    setMoreTagsQuery('')
+    setBatchMessage(null)
+    setBatchInvalids([])
+    setSelectedDraftIds([])
+    setSelectedHistoryIds([])
+    setEntriesError(null)
+    if (!actionBusyRef.current) {
+      setPendingConfirm(null)
+    }
+  }, [initVersion, initialDomain, initialQuery, initialTab])
+
   const loadTagPools = useCallback(async () => {
     const seq = ++tagPoolsSeqRef.current
     try {
@@ -192,20 +209,25 @@ export function KnowledgeBrowser({
           offset: 0,
         })
         if (entriesSeqRef.current !== seq) return
+        setEntriesError(null)
         setEntries(list)
         if (!q.trim() && !dom.trim()) {
+          tagPoolsSeqRef.current += 1
           syncTagPools(list)
         }
         setSelectedEntryId((prev) =>
           prev && list.some((e) => e.id === prev) ? prev : (list[0]?.id ?? null),
         )
-      } catch {
+      } catch (err) {
         if (entriesSeqRef.current === seq) {
-          setEntries([])
+          const appErr = err as AppError
+          setEntriesError(
+            appErr?.message || (isZh ? '加载词条列表失败，请重试' : 'Failed to load glossary'),
+          )
         }
       }
     },
-    [syncTagPools],
+    [isZh, syncTagPools],
   )
 
   const loadDrafts = useCallback(async () => {
@@ -257,19 +279,22 @@ export function KnowledgeBrowser({
   }, [])
 
   const refreshAll = useCallback(async () => {
+    const q = queryRef.current
+    const dom = domainFilterRef.current
     await Promise.all([
-      loadEntries(query, domainFilter),
+      loadEntries(q, dom),
       loadDrafts(),
-      query.trim() || domainFilter.trim() ? loadTagPools() : Promise.resolve(),
+      q.trim() || dom.trim() ? loadTagPools() : Promise.resolve(),
     ])
-  }, [domainFilter, loadDrafts, loadEntries, loadTagPools, query])
+  }, [loadDrafts, loadEntries, loadTagPools])
 
   useEffect(() => {
+    const delay = query.trim() ? 150 : 0
     const timer = window.setTimeout(() => {
       void loadEntries(query, domainFilter)
-    }, 0)
+    }, delay)
     return () => window.clearTimeout(timer)
-  }, [domainFilter, loadEntries, query])
+  }, [domainFilter, initVersion, loadEntries, query])
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -279,7 +304,22 @@ export function KnowledgeBrowser({
       }
     }, 0)
     return () => window.clearTimeout(timer)
-  }, [initialDomain, initialQuery, loadDrafts, loadTagPools])
+  }, [initVersion, initialDomain, initialQuery, loadDrafts, loadTagPools])
+
+  function cleanupOrphanManualDraft(): void {
+    const orphanId = manualDraftIdRef.current
+    manualDraftIdRef.current = null
+    if (!orphanId) return
+    void window.glossae
+      .invoke('knowledge:reject', { draftIds: [orphanId] })
+      .then((res) => {
+        if (res.rejected > 0) {
+          return window.glossae.invoke('draft:purge', { draftIds: [orphanId] })
+        }
+        return undefined
+      })
+      .catch(() => undefined)
+  }
 
   useEffect(() => {
     if (!manualModalOpen) return
@@ -287,7 +327,7 @@ export function KnowledgeBrowser({
       if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape' && !busy) {
         e.preventDefault()
-        manualDraftIdRef.current = null
+        cleanupOrphanManualDraft()
         setManualModalOpen(false)
       }
     }
@@ -381,19 +421,18 @@ export function KnowledgeBrowser({
 
     // 使用瞬时离屏探针在同一渲染帧内精确测量实际像素宽度并立即销毁，避免在 DOM 留下重复隐藏文本节点
     const probe = document.createElement('div')
-    probe.className = styles.tagMeasureGhost ?? ''
+    probe.className = styles.tagMeasureGhost!
     probe.setAttribute('aria-hidden', 'true')
 
     const makeChip = (label: string, count?: number, active?: boolean): HTMLSpanElement => {
       const chip = document.createElement('span')
-      chip.className =
-        `${styles.tagChip ?? ''} ${active ? (styles.tagChipActive ?? '') : ''}`.trim()
+      chip.className = `${styles.tagChip!} ${active ? styles.tagChipActive! : ''}`.trim()
       const textSpan = document.createElement('span')
       textSpan.textContent = label
       chip.appendChild(textSpan)
       if (count && count > 0) {
         const countSpan = document.createElement('span')
-        countSpan.className = styles.tagChipCount ?? ''
+        countSpan.className = styles.tagChipCount!
         countSpan.textContent = String(count)
         chip.appendChild(countSpan)
       }
@@ -578,20 +617,49 @@ export function KnowledgeBrowser({
 
   function closeManualModal(): void {
     if (busy) return
-    manualDraftIdRef.current = null
+    cleanupOrphanManualDraft()
     setManualModalOpen(false)
+  }
+
+  async function handleOpenDraftReview(draftId: string): Promise<void> {
+    try {
+      await window.glossae.invoke('draft:open', { draftId })
+    } catch (err) {
+      const appErr = err as AppError
+      showToast(appErr?.message || (isZh ? '打开审核窗口失败' : 'Failed to open review window'))
+      void loadDrafts()
+    }
   }
 
   async function handleSubmitManualEntry(approveImmediately: boolean): Promise<void> {
     if (actionBusyRef.current) return
     const trimmedTerm = manualTerm.trim()
     const trimmedMeaning = manualMeaning.trim()
-    if (!trimmedTerm) {
-      setManualError(isZh ? '请输入术语或标题' : 'Term is required')
-      return
-    }
-    if (!trimmedMeaning) {
-      setManualError(isZh ? '请输入核心含义' : 'Core meaning is required')
+    const keyPoints = manualKeyPoints
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+    const normalizedDomain = normalizeDomain(manualDomain)
+    const normalizedSite = normalizeSite(manualSite)
+    const trimmedEvidence = manualEvidence.trim()
+
+    // 复用 ADR 0002 单一校验表，在发往主进程前完整校验字段长度与要点数量上限（绝不静默截断 >12 条要点）
+    const localValidationErr = validateDraftReview({
+      draftId: '__manual__',
+      review: {
+        term: trimmedTerm,
+        domain: normalizedDomain,
+        ...(normalizedSite ? { site: normalizedSite } : {}),
+        coreMeaning: trimmedMeaning,
+        keyPoints,
+        evidenceQuote: trimmedEvidence,
+      },
+      mergeMode: 'create',
+      duplicateOf: null,
+      duplicateEntryDomain: null,
+    })
+    if (localValidationErr) {
+      setManualError(localValidationErr.message)
       return
     }
 
@@ -599,16 +667,6 @@ export function KnowledgeBrowser({
     setBusy(true)
     setManualError(null)
     try {
-      const keyPoints = manualKeyPoints
-        .split('\n')
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .slice(0, 12)
-      const normalizedDomain = manualDomain.trim() ? manualDomain.trim() : null
-      const normalizedSite = manualSite.trim() ? manualSite.trim() : null
-      // 遵守 AC-57（非审核窗不调用 draft:update）：若前一次提交因校验失败已留下手动草稿，
-      // 先尝试将其移出待审核队列；仅当确实放弃了该待审核草稿（rejected > 0）时才执行 purge，
-      // 避免误删已在独立审核窗收录（written）的历史记录，且在放弃失败时中止提交以免产生重复孤儿草稿
       const prevDraftId = manualDraftIdRef.current
       if (prevDraftId) {
         const rejectRes = await window.glossae.invoke('knowledge:reject', {
@@ -627,9 +685,10 @@ export function KnowledgeBrowser({
         site: normalizedSite,
         coreMeaning: trimmedMeaning,
         keyPoints,
-        evidenceQuote: manualEvidence.trim(),
+        evidenceQuote: trimmedEvidence,
       })
       const draftId = created.draftId
+      const isMergingExisting = Boolean(created.draft.duplicateOf)
       manualDraftIdRef.current = draftId
 
       if (approveImmediately) {
@@ -639,14 +698,64 @@ export function KnowledgeBrowser({
           await refreshAll()
           return
         }
+        const report = res.reports[0]
+        if (report) {
+          setSinkReportsByDraftId((prev) => ({ ...prev, [report.draftId]: report }))
+        }
+        const jsonlResult = report?.results.find((r) => r.sink === 'jsonl')
+        const allOk = Boolean(
+          report && report.results.length > 0 && report.results.every((r) => r.status === 'ok'),
+        )
+
         manualDraftIdRef.current = null
         setManualModalOpen(false)
-        setTab('entries')
-        await refreshAll()
-        if (res.reports[0]?.entryId) {
-          setSelectedEntryId(res.reports[0].entryId)
+
+        if (!report || (jsonlResult && jsonlResult.status !== 'ok')) {
+          setTab('drafts')
+          await refreshAll()
+          setSelectedDraftIds([draftId])
+          showToast(
+            isZh
+              ? `词条「${trimmedTerm}」写入知识库失败，已保留在待审核队列供重试`
+              : `Failed to save "${trimmedTerm}"; kept in Drafts for retry`,
+          )
+          return
         }
-        showToast(isZh ? `已手动收录词条「${trimmedTerm}」` : `Added "${trimmedTerm}" to glossary`)
+
+        if (!allOk) {
+          const okCount = report.results.filter((r) => r.status === 'ok').length
+          setTab('drafts')
+          await refreshAll()
+          setSelectedDraftIds([draftId])
+          showToast(
+            isZh
+              ? `词条「${trimmedTerm}」已写入主库，但部分目标同步失败（${okCount}/${report.results.length}），可在待审核队列重试`
+              : `Saved "${trimmedTerm}" locally, but ${report.results.length - okCount} sink(s) failed; retry in Drafts`,
+          )
+          return
+        }
+
+        setTab('entries')
+        // 若当前存在检索/领域筛选，重置筛选确保新收录词条可见并可被选中
+        if (queryRef.current.trim() || domainFilterRef.current.trim()) {
+          queryRef.current = ''
+          domainFilterRef.current = ''
+          setQuery('')
+          setDomainFilter('')
+        }
+        await refreshAll()
+        if (report.entryId) {
+          setSelectedEntryId(report.entryId)
+        }
+        showToast(
+          isMergingExisting
+            ? isZh
+              ? `已将释义合并更新至已有词条「${trimmedTerm}」`
+              : `Merged into existing entry "${trimmedTerm}"`
+            : isZh
+              ? `已手动收录词条「${trimmedTerm}」`
+              : `Added "${trimmedTerm}" to glossary`,
+        )
       } else {
         manualDraftIdRef.current = null
         setManualModalOpen(false)
@@ -1019,7 +1128,19 @@ export function KnowledgeBrowser({
             </div>
           )}
 
-          {displayedEntries.length === 0 ? (
+          {entriesError ? (
+            <div className={styles.emptyState} role="alert">
+              <div>{entriesError}</div>
+              <button
+                type="button"
+                className={`${styles.btn} ${styles.btnPrimary}`}
+                style={{ marginTop: 10 }}
+                onClick={() => void loadEntries(query, domainFilter)}
+              >
+                {isZh ? '重新加载' : 'Retry'}
+              </button>
+            </div>
+          ) : displayedEntries.length === 0 ? (
             <div className={styles.emptyState}>
               <div>
                 {query || domainFilter
@@ -1395,9 +1516,7 @@ export function KnowledgeBrowser({
                       <button
                         type="button"
                         className={styles.btn}
-                        onClick={() =>
-                          void window.glossae.invoke('draft:open', { draftId: draft.id })
-                        }
+                        onClick={() => void handleOpenDraftReview(draft.id)}
                       >
                         {isZh ? '审核编辑' : 'Review'}
                       </button>
@@ -1525,9 +1644,7 @@ export function KnowledgeBrowser({
                     <button
                       type="button"
                       className={styles.btn}
-                      onClick={() =>
-                        void window.glossae.invoke('draft:open', { draftId: draft.id })
-                      }
+                      onClick={() => void handleOpenDraftReview(draft.id)}
                     >
                       {isZh ? '查看详情' : 'Inspect'}
                     </button>

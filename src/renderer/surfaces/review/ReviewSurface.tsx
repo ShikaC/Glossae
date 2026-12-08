@@ -8,6 +8,7 @@ import {
   parseSiteTags,
   renderNewObsidianNote,
   renderObsidianSubfolder,
+  validateDraftReview,
 } from '@contracts/facade'
 import type {
   AppError,
@@ -15,15 +16,16 @@ import type {
   GlossaryEntry,
   MergeMode,
   ReviewFieldError,
-  RuntimeConfigView,
   SinkReport,
   SinkTarget,
 } from '@contracts/types'
 import { AutoGrowTextarea } from '@renderer/components/AutoGrowTextarea'
 import { ConfirmDialog } from '@renderer/components/ConfirmDialog'
 import { DomainTagInput, parseDomainTags } from '@renderer/components/DomainTagInput'
-import { getMessages } from '@renderer/i18n/index'
-import { useDocumentTheme } from '@renderer/theme'
+import { useRuntimeConfig } from '@renderer/hooks/useRuntimeConfig'
+import { useToast } from '@renderer/hooks/useToast'
+import { formatDraftStatusLabel } from '@renderer/utils/formatters'
+import { isImeComposing } from '@renderer/utils/keyboard'
 import styles from './ReviewSurface.module.css'
 
 /**
@@ -34,22 +36,7 @@ import styles from './ReviewSurface.module.css'
  * - 展示冻结的写入目标状态（JSONL / Obsidian / SQLite）以及重试 / 停止重试 / 结束处理操作
  */
 
-function statusLabel(status: DraftEntryView['status'], isZh: boolean): string {
-  switch (status) {
-    case 'draft':
-      return isZh ? '待审核' : 'Pending Review'
-    case 'approved':
-      return isZh ? '写入中' : 'Approved'
-    case 'written':
-      return isZh ? '已收录' : 'Written'
-    case 'partial':
-      return isZh ? '部分写入（待处理）' : 'Partial'
-    case 'failed':
-      return isZh ? '写入失败' : 'Failed'
-    case 'rejected':
-      return isZh ? '已放弃' : 'Rejected'
-  }
-}
+const statusLabel = formatDraftStatusLabel
 
 function sinkStatusLabel(status: SinkReport['results'][number]['status'], isZh: boolean): string {
   switch (status) {
@@ -76,7 +63,7 @@ function sinkLabel(sink: SinkTarget): string {
 }
 
 export function ReviewSurface() {
-  const [config, setConfig] = useState<RuntimeConfigView | null>(null)
+  const { config, isZh } = useRuntimeConfig()
   const [draft, setDraft] = useState<DraftEntryView | null>(null)
   const [duplicateEntry, setDuplicateEntry] = useState<GlossaryEntry | null>(null)
   const [sinkReport, setSinkReport] = useState<SinkReport | null>(null)
@@ -85,7 +72,7 @@ export function ReviewSurface() {
   const [confirmRejectOpen, setConfirmRejectOpen] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [fieldError, setFieldError] = useState<ReviewFieldError | null>(null)
-  const [toast, setToast] = useState<string | null>(null)
+  const { toast, showToast } = useToast(3200)
   const [existingDomainTags, setExistingDomainTags] = useState<string[]>([])
   const [existingSiteTags, setExistingSiteTags] = useState<string[]>([])
 
@@ -113,9 +100,6 @@ export function ReviewSurface() {
     setDirty(true)
   }, [])
 
-  const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
-  const isZh = locale === 'zh-CN'
-
   const clearAutoCloseTimer = useCallback(() => {
     if (autoCloseTimerRef.current !== null) {
       window.clearTimeout(autoCloseTimerRef.current)
@@ -134,14 +118,38 @@ export function ReviewSurface() {
     [clearAutoCloseTimer],
   )
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg)
-    window.setTimeout(() => {
-      setToast((prev) => (prev === msg ? null : prev))
-    }, 3200)
-  }, [])
+  const formRef = useRef<{
+    term: string
+    domain: string
+    site: string
+    coreMeaning: string
+    keyPointsText: string
+    evidenceQuote: string
+    mergeMode: MergeMode
+  }>({
+    term: '',
+    domain: '',
+    site: '',
+    coreMeaning: '',
+    keyPointsText: '',
+    evidenceQuote: '',
+    mergeMode: 'create',
+  })
+  const mergeModeEditSeqRef = useRef(0)
+  const duplicateLoadSeqRef = useRef(0)
+  const sinkRefreshSeqRef = useRef(0)
+  const closingRef = useRef(false)
 
   const applyDraftToForm = useCallback((next: DraftEntryView) => {
+    formRef.current = {
+      term: next.review.term,
+      domain: next.review.domain ?? '',
+      site: next.review.site ?? '',
+      coreMeaning: next.review.coreMeaning,
+      keyPointsText: next.review.keyPoints.join('\n'),
+      evidenceQuote: next.review.evidenceQuote,
+      mergeMode: next.mergeMode,
+    }
     setDraft(next)
     setTerm(next.review.term)
     setDomain(next.review.domain ?? '')
@@ -160,6 +168,7 @@ export function ReviewSurface() {
 
   const loadDuplicateEntry = useCallback(
     async (entryId: string | null, expectedDraftId: string) => {
+      const dupSeq = ++duplicateLoadSeqRef.current
       if (!entryId) {
         if (activeDraftIdRef.current === expectedDraftId) {
           setDuplicateEntry(null)
@@ -168,10 +177,20 @@ export function ReviewSurface() {
       }
       try {
         const entry = await window.glossae.invoke('knowledge:getEntry', { entryId })
-        if (activeDraftIdRef.current !== expectedDraftId) return
+        if (
+          activeDraftIdRef.current !== expectedDraftId ||
+          duplicateLoadSeqRef.current !== dupSeq
+        ) {
+          return
+        }
         setDuplicateEntry(entry)
       } catch {
-        if (activeDraftIdRef.current !== expectedDraftId) return
+        if (
+          activeDraftIdRef.current !== expectedDraftId ||
+          duplicateLoadSeqRef.current !== dupSeq
+        ) {
+          return
+        }
         setDuplicateEntry(null)
       }
     },
@@ -197,6 +216,24 @@ export function ReviewSurface() {
       if (loadSeqRef.current !== seq) return
       activeDraftIdRef.current = draftId
       saveSeqRef.current += 1
+      duplicateLoadSeqRef.current += 1
+      sinkRefreshSeqRef.current += 1
+      // 切草稿瞬间清空旧草稿表单与状态，防止新草稿加载失败时界面混排旧草稿或误批旧草稿
+      formRef.current = {
+        term: '',
+        domain: '',
+        site: '',
+        coreMeaning: '',
+        keyPointsText: '',
+        evidenceQuote: '',
+        mergeMode: 'create',
+      }
+      setDraft(null)
+      setDuplicateEntry(null)
+      setSinkReport(null)
+      setFieldError(null)
+      setDirty(false)
+      dirtyRef.current = false
       setLoading(true)
       setLoadError(null)
       try {
@@ -224,13 +261,6 @@ export function ReviewSurface() {
   useEffect(() => {
     let alive = true
     void window.glossae
-      .invoke('app:getRuntimeConfig')
-      .then((cfg) => {
-        if (alive) setConfig(cfg)
-      })
-      .catch(() => undefined)
-
-    void window.glossae
       .invoke('knowledge:list', { limit: 200, offset: 0 })
       .then((entries) => {
         if (!alive) return
@@ -249,10 +279,6 @@ export function ReviewSurface() {
       })
       .catch(() => undefined)
 
-    const unsubCfg = window.glossae.on('app:runtimeConfigChanged', (next) => {
-      setConfig(next)
-    })
-
     const unsubInit = window.glossae.on('draft:init', ({ draftId }) => {
       void loadDraft(draftId)
     })
@@ -260,10 +286,14 @@ export function ReviewSurface() {
     const unsubSink = window.glossae.on('knowledge:sinkStatus', (report) => {
       if (activeDraftIdRef.current && report.draftId === activeDraftIdRef.current) {
         setSinkReport(report)
+        const refreshSeq = ++sinkRefreshSeqRef.current
         void window.glossae
           .invoke('draft:get', { draftId: report.draftId })
           .then((latest) => {
-            if (activeDraftIdRef.current === report.draftId) {
+            if (
+              activeDraftIdRef.current === report.draftId &&
+              sinkRefreshSeqRef.current === refreshSeq
+            ) {
               setDraft(latest)
             }
           })
@@ -274,26 +304,28 @@ export function ReviewSurface() {
     return () => {
       alive = false
       clearAutoCloseTimer()
-      unsubCfg()
       unsubInit()
       unsubSink()
     }
   }, [clearAutoCloseTimer, loadDraft])
 
-  useDocumentTheme(config?.theme)
-
-  useEffect(() => {
-    document.documentElement.lang = locale
-  }, [locale])
-
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return
-      if (e.key === 'Escape' && !busy && !actionBusyRef.current) {
+      if (isImeComposing(e)) return
+      if (e.key === 'Escape' && !busy && !actionBusyRef.current && !closingRef.current) {
+        const closingSeq = loadSeqRef.current
         if (dirtyRef.current && persistDraftEditsRef.current) {
-          void persistDraftEditsRef.current().finally(() => {
-            void window.glossae.invoke('review:close').catch(() => undefined)
-          })
+          closingRef.current = true
+          void persistDraftEditsRef
+            .current()
+            .catch(() => null)
+            .finally(() => {
+              closingRef.current = false
+              // 若刷盘期间主进程推送了新草稿 draft:init，或用户已发起确认写入/放弃动作，中止关闭防止误关或遮蔽写入结果
+              if (loadSeqRef.current === closingSeq && !actionBusyRef.current) {
+                void window.glossae.invoke('review:close').catch(() => undefined)
+              }
+            })
         } else {
           void window.glossae.invoke('review:close').catch(() => undefined)
         }
@@ -319,41 +351,92 @@ export function ReviewSurface() {
       site?: string
     }): Promise<DraftEntryView | null> => {
       if (!draft || draft.status !== 'draft') return draft
+      if (activeDraftIdRef.current !== draft.id) return null
       const targetDraftId = draft.id
-      const effectiveDomain = override?.domain !== undefined ? override.domain : domain
-      const effectiveSite = override?.site !== undefined ? override.site : site
+      if (override?.domain !== undefined) formRef.current.domain = override.domain
+      if (override?.site !== undefined) formRef.current.site = override.site
+      if (override?.mergeMode !== undefined) {
+        formRef.current.mergeMode = override.mergeMode
+        mergeModeEditSeqRef.current += 1
+      }
       const mySeq = ++saveSeqRef.current
-      const capturedEditSeq = editSeqRef.current
       const previous = pendingSaveRef.current
 
       const task = (async (): Promise<DraftEntryView | null> => {
-        // 串行排队，保证失焦保存与随后点击“确认写入”按顺序落盘
+        // 串行排队，轮到执行时从同步 formRef 现取最新各字段值，杜绝陈旧渲染闭包互相覆盖并先做 trim 对齐单一校验表
         if (previous) {
           await previous.catch(() => null)
         }
         if (activeDraftIdRef.current !== targetDraftId) return null
+        const capturedEditSeq = editSeqRef.current
+        const capturedMergeSeq = mergeModeEditSeqRef.current
+        const snap = formRef.current
+        const trimmedTerm = snap.term.trim()
+        const trimmedDomain = snap.domain.trim()
+        const trimmedSite = snap.site.trim()
+        const trimmedMeaning = snap.coreMeaning.trim()
+        const trimmedEvidence = snap.evidenceQuote.trim()
+        const currentKeyPoints = snap.keyPointsText
+          .split('\n')
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0)
+
+        // 先走本地单一校验表，超限时直接标红对应字段并返回中文提示，不向 draft:update 发送超限载荷
+        const localErr = validateDraftReview({
+          draftId: targetDraftId,
+          review: {
+            term: trimmedTerm,
+            domain: trimmedDomain ? trimmedDomain : null,
+            ...(trimmedSite ? { site: trimmedSite } : {}),
+            coreMeaning: trimmedMeaning,
+            keyPoints: currentKeyPoints,
+            evidenceQuote: trimmedEvidence,
+          },
+          mergeMode: snap.mergeMode,
+          duplicateOf: draft.duplicateOf,
+          duplicateEntryDomain: duplicateEntry?.domain ?? null,
+        })
+        if (
+          localErr &&
+          (localErr.field === 'term' ||
+            localErr.field === 'coreMeaning' ||
+            localErr.field === 'keyPoints' ||
+            localErr.field === 'evidenceQuote')
+        ) {
+          setFieldError(localErr)
+          showToast(localErr.message)
+          return null
+        }
+
         try {
           const updated = await window.glossae.invoke('draft:update', {
             draftId: targetDraftId,
             patch: {
-              term,
-              domain: effectiveDomain.trim() ? effectiveDomain.trim() : null,
-              site: effectiveSite.trim() ? effectiveSite.trim() : null,
-              coreMeaning,
-              keyPoints: parsedKeyPoints,
-              evidenceQuote,
-              mergeMode: override?.mergeMode ?? mergeMode,
+              term: trimmedTerm,
+              domain: trimmedDomain ? trimmedDomain : null,
+              site: trimmedSite ? trimmedSite : null,
+              coreMeaning: trimmedMeaning,
+              keyPoints: currentKeyPoints,
+              evidenceQuote: trimmedEvidence,
+              mergeMode: snap.mergeMode,
             },
           })
           if (activeDraftIdRef.current !== targetDraftId || saveSeqRef.current !== mySeq) {
             return updated
           }
           setDraft(updated)
-          // 仅当保存期间用户未继续键入新内容时才回写服务端字段并清除脏标记，防止在途失焦保存吞掉后续编辑
+          setFieldError(null)
+          // 仅当用户未手动修改 mergeMode 时始终同步服务端查重判定的 mergeMode，避免持续打字吞掉 merge 回写
+          if (mergeModeEditSeqRef.current === capturedMergeSeq) {
+            formRef.current.mergeMode = updated.mergeMode
+            setMergeMode(updated.mergeMode)
+          }
+          // 仅当保存期间用户未继续键入新内容时才回写服务端规范化字段并清除脏标记
           if (editSeqRef.current === capturedEditSeq) {
+            formRef.current.domain = updated.review.domain ?? ''
+            formRef.current.site = updated.review.site ?? ''
             setDomain(updated.review.domain ?? '')
             setSite(updated.review.site ?? '')
-            setMergeMode(updated.mergeMode)
             setDirty(false)
             dirtyRef.current = false
           }
@@ -379,19 +462,7 @@ export function ReviewSurface() {
         }
       }
     },
-    [
-      coreMeaning,
-      domain,
-      draft,
-      evidenceQuote,
-      isZh,
-      loadDuplicateEntry,
-      mergeMode,
-      parsedKeyPoints,
-      showToast,
-      site,
-      term,
-    ],
+    [draft, duplicateEntry?.domain, isZh, loadDuplicateEntry, showToast],
   )
 
   useEffect(() => {
@@ -403,18 +474,27 @@ export function ReviewSurface() {
   }, [dirty])
 
   async function handleApprove(): Promise<void> {
-    if (!draft || draft.status !== 'draft' || actionBusyRef.current) return
+    if (
+      !draft ||
+      draft.status !== 'draft' ||
+      actionBusyRef.current ||
+      closingRef.current ||
+      activeDraftIdRef.current !== draft.id
+    ) {
+      return
+    }
     const targetDraftId = draft.id
     actionBusyRef.current = true
     setBusy(true)
     setFieldError(null)
     try {
-      // 等待在途失焦保存完成，若仍有未落盘修改则先强制提交
+      // 等待在途失焦保存完成；若在途保存因校验失败返回 null，直接中止避免重复提交两次
       let latest: DraftEntryView | null = draft
       if (pendingSaveRef.current) {
         const awaited = await pendingSaveRef.current
         if (activeDraftIdRef.current !== targetDraftId) return
-        if (awaited) latest = awaited
+        if (!awaited) return
+        latest = awaited
       }
       if (dirtyRef.current) {
         latest = await (persistDraftEditsRef.current
@@ -422,7 +502,7 @@ export function ReviewSurface() {
           : persistDraftEdits())
         if (activeDraftIdRef.current !== targetDraftId) return
       }
-      if (!latest) return
+      if (!latest || activeDraftIdRef.current !== targetDraftId) return
       const res = await window.glossae.invoke('knowledge:approve', { draftIds: [latest.id] })
       if (activeDraftIdRef.current !== targetDraftId) return
       if (res.invalid.length > 0) {
@@ -475,7 +555,13 @@ export function ReviewSurface() {
   }
 
   async function handleReject(): Promise<void> {
-    if (!draft || actionBusyRef.current) return
+    if (
+      !draft ||
+      actionBusyRef.current ||
+      closingRef.current ||
+      activeDraftIdRef.current !== draft.id
+    )
+      return
     const targetDraftId = draft.id
     const wasEditingExisting = Boolean(draft.editingEntryId)
     actionBusyRef.current = true
@@ -506,7 +592,9 @@ export function ReviewSurface() {
   }
 
   async function handleRetrySink(): Promise<void> {
-    if (!sinkReport || !draft || actionBusyRef.current) return
+    if (!sinkReport || !draft || actionBusyRef.current || activeDraftIdRef.current !== draft.id) {
+      return
+    }
     const targetDraftId = draft.id
     actionBusyRef.current = true
     setBusy(true)
@@ -543,7 +631,9 @@ export function ReviewSurface() {
   }
 
   async function handleStopRetry(): Promise<void> {
-    if (!sinkReport || !draft || actionBusyRef.current) return
+    if (!sinkReport || !draft || actionBusyRef.current || activeDraftIdRef.current !== draft.id) {
+      return
+    }
     const targetDraftId = draft.id
     actionBusyRef.current = true
     setBusy(true)
@@ -738,7 +828,7 @@ export function ReviewSurface() {
         </div>
       )}
 
-      {!loading && draft && (
+      {!loading && !loadError && draft && (
         <>
           <main className={styles.body}>
             {showDuplicateBanner && duplicateEntry && (
@@ -763,6 +853,8 @@ export function ReviewSurface() {
                         name="mergeMode"
                         checked={mergeMode === 'merge'}
                         onChange={() => {
+                          formRef.current.mergeMode = 'merge'
+                          mergeModeEditSeqRef.current += 1
                           setMergeMode('merge')
                           markDirty()
                           void persistDraftEdits({ mergeMode: 'merge' })
@@ -778,6 +870,8 @@ export function ReviewSurface() {
                         name="mergeMode"
                         checked={mergeMode === 'create'}
                         onChange={() => {
+                          formRef.current.mergeMode = 'create'
+                          mergeModeEditSeqRef.current += 1
                           setMergeMode('create')
                           markDirty()
                           void persistDraftEdits({ mergeMode: 'create' })
@@ -807,6 +901,7 @@ export function ReviewSurface() {
                   disabled={!isEditable}
                   value={term}
                   onChange={(e) => {
+                    formRef.current.term = e.target.value
                     setTerm(e.target.value)
                     markDirty()
                   }}
@@ -831,10 +926,12 @@ export function ReviewSurface() {
                   suggestions={existingDomainTags}
                   isZh={isZh}
                   onChange={(nextDomain) => {
+                    formRef.current.domain = nextDomain
                     setDomain(nextDomain)
                     markDirty()
                   }}
                   onCommit={(nextDomain) => {
+                    formRef.current.domain = nextDomain
                     setDomain(nextDomain)
                     markDirty()
                     void persistDraftEdits({ domain: nextDomain })
@@ -859,10 +956,12 @@ export function ReviewSurface() {
                   suggestions={siteSuggestions}
                   isZh={isZh}
                   onChange={(nextSite) => {
+                    formRef.current.site = nextSite
                     setSite(nextSite)
                     markDirty()
                   }}
                   onCommit={(nextSite) => {
+                    formRef.current.site = nextSite
                     setSite(nextSite)
                     markDirty()
                     void persistDraftEdits({ site: nextSite })
@@ -881,6 +980,7 @@ export function ReviewSurface() {
                   disabled={!isEditable}
                   value={coreMeaning}
                   onChange={(e) => {
+                    formRef.current.coreMeaning = e.target.value
                     setCoreMeaning(e.target.value)
                     markDirty()
                   }}
@@ -901,6 +1001,7 @@ export function ReviewSurface() {
                   disabled={!isEditable}
                   value={keyPointsText}
                   onChange={(e) => {
+                    formRef.current.keyPointsText = e.target.value
                     setKeyPointsText(e.target.value)
                     markDirty()
                   }}
@@ -919,6 +1020,7 @@ export function ReviewSurface() {
                   disabled={!isEditable}
                   value={evidenceQuote}
                   onChange={(e) => {
+                    formRef.current.evidenceQuote = e.target.value
                     setEvidenceQuote(e.target.value)
                     markDirty()
                   }}

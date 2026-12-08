@@ -9,7 +9,6 @@ import {
 import type {
   AppError,
   AppSettingsView,
-  ArchivedConversationOrigin,
   ArchivedConversationSummary,
   InstalledAppInfo,
   ModelProfileInput,
@@ -22,10 +21,14 @@ import type {
 } from '@contracts/types'
 import { ConfirmDialog } from '@renderer/components/ConfirmDialog'
 import { DropdownSelect } from '@renderer/components/DropdownSelect'
+import { normalizeAcceleratorForCompare } from '@contracts/settings'
 import { getMessages } from '@renderer/i18n/index'
 import { applyDocumentTheme, getSystemPrefersDark, useDocumentTheme } from '@renderer/theme'
+import { getUiErrorMessage } from '@renderer/utils/errors'
+import { formatArchiveCategoryLabel } from '@renderer/utils/formatters'
 import { ModelEditorModal } from './ModelEditorModal'
 import {
+  ANSWER_LANGUAGE_PRESETS,
   CONTEXT_BUDGET_PRESETS,
   DRAFT_RETENTION_PRESETS,
   formatAcceleratorForDisplay,
@@ -86,50 +89,33 @@ function formatPermissionBadge(
     case 'granted':
       return {
         label: isZh ? '已授权' : 'Granted',
-        dotClass: styles.dotOk ?? '',
-        badgeClass: styles.badgeOk ?? '',
+        dotClass: styles.dotOk!,
+        badgeClass: styles.badgeOk!,
       }
     case 'denied':
       return {
         label: isZh ? '未授权' : 'Not Granted',
-        dotClass: styles.dotWarn ?? '',
-        badgeClass: styles.badgeWarn ?? '',
+        dotClass: styles.dotWarn!,
+        badgeClass: styles.badgeWarn!,
       }
     case 'notRequired':
       return {
         label: isZh ? '无需授权' : 'Not Required',
-        dotClass: styles.dotOk ?? '',
+        dotClass: styles.dotOk!,
         badgeClass: '',
       }
     default:
       return {
         label: isZh ? '未知' : 'Unknown',
-        dotClass: styles.dotNeutral ?? '',
+        dotClass: styles.dotNeutral!,
         badgeClass: '',
       }
-  }
-}
-
-function formatArchiveOriginLabel(origin: ArchivedConversationOrigin, isZh: boolean): string {
-  switch (origin) {
-    case 'capture':
-      return isZh ? '截图' : 'Capture'
-    case 'link':
-      return isZh ? '链接' : 'Link'
-    case 'page':
-      return isZh ? '页面' : 'Page'
-    case 'chat':
-      return isZh ? '对话' : 'Chat'
-    case 'selection':
-    default:
-      return isZh ? '划词' : 'Selection'
   }
 }
 
 type ShortcutField = 'triggerToolbar' | 'capture' | 'closePanel'
 
 export interface SettingsSurfaceProps {
-  embedded?: boolean
   requestedSection?: SettingsSection
   externalTheme?: AppSettingsView['theme']
   onSectionChange?: (section: SettingsSection) => void
@@ -137,7 +123,6 @@ export interface SettingsSurfaceProps {
 }
 
 export function SettingsSurface({
-  embedded = false,
   requestedSection,
   externalTheme,
   onSectionChange,
@@ -166,7 +151,18 @@ export function SettingsSurface({
   } | null>(null)
   const [saving, setSaving] = useState(false)
   const savingCountRef = useRef(0)
+  const syncEpochRef = useRef(0)
+  const testSeqRef = useRef(0)
+  const usageSeqRef = useRef(0)
+  const archivedSeqRef = useRef(0)
+  const mountedRef = useRef(true)
   const saveQueueRef = useRef<Promise<unknown>>(Promise.resolve())
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   /** 仅保存最后一份经服务端确认持久化的设置快照，确保失败回滚与串行补丁不受未保存草稿或乐观态污染 */
   const settingsRef = useRef<AppSettingsView | null>(null)
   const onSettingsChangedRef = useRef(onSettingsChanged)
@@ -196,6 +192,7 @@ export function SettingsSurface({
   )
 
   // 低频自定义输入与本机已安装应用筛选状态
+  const [customAnswerLangMode, setCustomAnswerLangMode] = useState(false)
   const [customTargetLangMode, setCustomTargetLangMode] = useState(false)
   const [installedApps, setInstalledApps] = useState<InstalledAppInfo[]>([])
   const [loadingInstalledApps, setLoadingInstalledApps] = useState(false)
@@ -225,8 +222,10 @@ export function SettingsSurface({
   }, [statusMessage])
 
   const refreshModelUsage = useCallback(async () => {
+    const seq = ++usageSeqRef.current
     try {
       const res = await window.glossae.invoke('model:getUsage')
+      if (!mountedRef.current || usageSeqRef.current !== seq) return
       setModelUsage(res.byProfile)
     } catch {
       // 忽略用量读取瞬时异常
@@ -234,8 +233,10 @@ export function SettingsSurface({
   }, [])
 
   const refreshArchivedConversations = useCallback(async () => {
+    const seq = ++archivedSeqRef.current
     try {
       const list = await window.glossae.invoke('conversations:list', { archived: true })
+      if (!mountedRef.current || archivedSeqRef.current !== seq) return
       setArchivedConversations(list)
     } catch {
       // 忽略归档列表瞬时读取异常
@@ -258,6 +259,9 @@ export function SettingsSurface({
         setPermissions(perm)
         setModelUsage(usageRes.byProfile)
         setArchivedConversations(archivedList)
+        setCustomAnswerLangMode(
+          !ANSWER_LANGUAGE_PRESETS.some((p) => p.value === view.answerLanguage),
+        )
         setCustomTargetLangMode(
           !TRANSLATION_LANGUAGE_PRESETS.some((p) => p.value === view.translationTargetLanguage),
         )
@@ -285,15 +289,23 @@ export function SettingsSurface({
       void refreshArchivedConversations()
     })
 
-    // 跨窗口运行时配置变更时（如搜索窗首次选定默认引擎、侧边栏切换主题）刷新最新设置快照，防止整组提交覆写外部变更
+    // 跨窗口运行时配置变更时（如搜索窗首次选定默认引擎、侧边栏切换主题）刷新最新设置快照，
+    // 通过单调 syncEpochRef 与同步队列深度 savingCountRef 防止慢返回的旧快照回滚刚落盘的设置
     const unsubscribeRuntimeConfig = window.glossae.on('app:runtimeConfigChanged', () => {
       if (savingCountRef.current > 0) return
+      const reqEpoch = ++syncEpochRef.current
       void window.glossae
         .invoke('settings:get')
         .then((fresh) => {
-          if (!active || savingCountRef.current > 0) return
+          if (!active || savingCountRef.current > 0 || syncEpochRef.current !== reqEpoch) return
           settingsRef.current = fresh
           setSettings(fresh)
+          setCustomAnswerLangMode(
+            !ANSWER_LANGUAGE_PRESETS.some((p) => p.value === fresh.answerLanguage),
+          )
+          setCustomTargetLangMode(
+            !TRANSLATION_LANGUAGE_PRESETS.some((p) => p.value === fresh.translationTargetLanguage),
+          )
           onSettingsChangedRef.current?.(fresh)
         })
         .catch(() => undefined)
@@ -317,10 +329,11 @@ export function SettingsSurface({
   useEffect(() => {
     let active = true
     if (section === 'conversations') {
+      const seq = ++archivedSeqRef.current
       void window.glossae
         .invoke('conversations:list', { archived: true })
         .then((list) => {
-          if (active) setArchivedConversations(list)
+          if (active && archivedSeqRef.current === seq) setArchivedConversations(list)
         })
         .catch(() => undefined)
       return () => {
@@ -328,10 +341,11 @@ export function SettingsSurface({
       }
     }
     if (section !== 'model') return
+    const seq = ++usageSeqRef.current
     void window.glossae
       .invoke('model:getUsage')
       .then((res) => {
-        if (active) setModelUsage(res.byProfile)
+        if (active && usageSeqRef.current === seq) setModelUsage(res.byProfile)
       })
       .catch(() => undefined)
     return () => {
@@ -391,19 +405,23 @@ export function SettingsSurface({
       patchOrBuilder: SettingsPatch | ((latest: AppSettingsView) => SettingsPatch | null),
       successMessage?: string,
     ): Promise<boolean> => {
+      // 入队时立即递增队列深度与同步纪元，彻底消除连续 patch 间隙 savingCountRef 归零及在途 settings:get 回滚窗口
+      savingCountRef.current += 1
+      syncEpochRef.current += 1
+      setSaving(true)
+
       const run = async (): Promise<boolean> => {
-        const latest = settingsRef.current
-        const patch =
-          typeof patchOrBuilder === 'function'
-            ? latest
-              ? patchOrBuilder(latest)
-              : null
-            : patchOrBuilder
-        if (!patch) return false
-        savingCountRef.current += 1
-        setSaving(true)
         try {
+          const latest = settingsRef.current
+          const patch =
+            typeof patchOrBuilder === 'function'
+              ? latest
+                ? patchOrBuilder(latest)
+                : null
+              : patchOrBuilder
+          if (!patch) return false
           const updated = await window.glossae.invoke('settings:update', patch)
+          syncEpochRef.current += 1
           settingsRef.current = updated
           setSettings(updated)
           onSettingsChangedRef.current?.(updated)
@@ -469,8 +487,27 @@ export function SettingsSurface({
 
       const accel = formatKeyboardEventToAccelerator(e, {
         allowSingleKey: field === 'closePanel',
+        isMac,
       })
       if (!accel) return
+
+      // 前置检测全局快捷键冲突（triggerToolbar 与 capture 必须互异），阻止落盘后互相覆盖
+      const latestShortcuts = settingsRef.current?.shortcuts
+      if (latestShortcuts && (field === 'triggerToolbar' || field === 'capture')) {
+        const otherField = field === 'triggerToolbar' ? 'capture' : 'triggerToolbar'
+        if (
+          normalizeAcceleratorForCompare(accel) ===
+          normalizeAcceleratorForCompare(latestShortcuts[otherField])
+        ) {
+          showToast(
+            'error',
+            isZh
+              ? '该组合键已被另一项全局快捷键占用，请更换其他组合键'
+              : 'This shortcut conflicts with another global shortcut',
+          )
+          return
+        }
+      }
 
       setRecordingShortcut(null)
       void savePatch((latest) => ({ shortcuts: { ...latest.shortcuts, [field]: accel } }))
@@ -478,7 +515,7 @@ export function SettingsSurface({
 
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [activeRecordingShortcut, savePatch])
+  }, [activeRecordingShortcut, isMac, isZh, savePatch, showToast])
 
   function handleOpenCreateModel(): void {
     const fresh: ModelProfileView = {
@@ -557,15 +594,18 @@ export function SettingsSurface({
   }
 
   async function handleTestProfile(profileId: string): Promise<void> {
+    const seq = ++testSeqRef.current
     setStatusMessage(null)
     try {
       const result = await window.glossae.invoke('model:test', { profileId })
+      if (!mountedRef.current || testSeqRef.current !== seq) return
       if (result.ok) {
         const models = result.models ?? []
         if (models.length > 0) {
           setFetchedModels((prev) => ({ ...prev, [profileId]: models }))
         }
-        const currentModel = settings?.profiles.find((p) => p.id === profileId)?.model.trim() ?? ''
+        const currentModel =
+          settingsRef.current?.profiles.find((p) => p.id === profileId)?.model.trim() ?? ''
         const modelMatched =
           models.length === 0 || (currentModel.length > 0 && models.includes(currentModel))
 
@@ -589,6 +629,7 @@ export function SettingsSurface({
         showToast('error', result.error?.message ?? '测试连接失败')
       }
     } catch (err) {
+      if (!mountedRef.current || testSeqRef.current !== seq) return
       const appErr = err as AppError
       showToast('error', appErr.message ?? '测试连接失败')
     }
@@ -688,8 +729,11 @@ export function SettingsSurface({
           ? '已刷新系统权限状态（若刚勾选辅助功能未立即生效，重启应用即可）'
           : 'Permission status refreshed',
       )
-    } catch {
-      // ignore refresh errors
+    } catch (err) {
+      showToast(
+        'error',
+        getUiErrorMessage(err, isZh ? '刷新系统权限状态失败' : 'Failed to refresh permissions'),
+      )
     }
   }
 
@@ -705,8 +749,8 @@ export function SettingsSurface({
           },
         }))
       }
-    } catch {
-      // ignore directory picker errors
+    } catch (err) {
+      showToast('error', getUiErrorMessage(err, isZh ? '选择目录失败' : 'Failed to pick directory'))
     }
   }
 
@@ -771,44 +815,41 @@ export function SettingsSurface({
   const accBadge = permissions ? formatPermissionBadge(permissions.accessibility, isZh) : null
   const screenBadge = permissions ? formatPermissionBadge(permissions.screen, isZh) : null
 
+  const saveWebSearchPatch = (
+    patch: Partial<Omit<AppSettingsView['search']['webSearch'], 'apiKeyLastFour'>>,
+  ) => {
+    void savePatch((latest) => {
+      const { apiKeyLastFour: _last, ...restWs } = latest.search.webSearch
+      void _last
+      return {
+        search: {
+          engines: latest.search.engines,
+          activeEngineId: latest.search.activeEngineId,
+          webSearch: { ...restWs, ...patch },
+        },
+      }
+    })
+  }
+
   return (
-    <div className={embedded ? styles.embeddedShell : styles.shell}>
-      {embedded ? (
-        <header className={styles.embeddedHeader} aria-label="Settings Navigation">
-          <div className={styles.embeddedTitleRow}>
-            <h1 className={styles.embeddedTitle}>{isZh ? '应用设置' : 'Settings'}</h1>
-          </div>
-          <nav className={styles.embeddedTabs}>
-            {SECTIONS.map((item) => (
-              <button
-                key={item}
-                type="button"
-                className={`${styles.embeddedTabBtn} ${section === item ? styles.embeddedTabBtnActive : ''}`}
-                onClick={() => selectSection(item)}
-              >
-                {t.nav[item]}
-              </button>
-            ))}
-          </nav>
-        </header>
-      ) : (
-        <aside className={styles.sidebar} aria-label="Settings Navigation">
-          <div className={styles.brand}>
-            <div className={styles.brandTitle}>{t.app.name}</div>
-            <div className={styles.brandSub}>{t.app.tagline}</div>
-          </div>
+    <div className={styles.embeddedShell}>
+      <header className={styles.embeddedHeader} aria-label="Settings Navigation">
+        <div className={styles.embeddedTitleRow}>
+          <h1 className={styles.embeddedTitle}>{isZh ? '应用设置' : 'Settings'}</h1>
+        </div>
+        <nav className={styles.embeddedTabs}>
           {SECTIONS.map((item) => (
             <button
               key={item}
               type="button"
-              className={`${styles.navButton} ${section === item ? styles.navButtonActive : ''}`}
+              className={`${styles.embeddedTabBtn} ${section === item ? styles.embeddedTabBtnActive : ''}`}
               onClick={() => selectSection(item)}
             >
               {t.nav[item]}
             </button>
           ))}
-        </aside>
-      )}
+        </nav>
+      </header>
 
       <main className={styles.content}>
         {!settings.onboardingCompleted && (
@@ -886,8 +927,8 @@ export function SettingsSurface({
                 </div>
                 <span className={styles.hint}>
                   {isZh
-                    ? 'macOS 全局划词需要辅助功能权限；截图取字（M2）与前后文 OCR（M3）需要屏幕录制权限。'
-                    : 'macOS global text selection requires Accessibility; screenshot OCR requires Screen Recording.'}
+                    ? 'macOS 全局划词需要辅助功能权限；截图识字与选区前后文识别需要屏幕录制权限。'
+                    : 'macOS global text selection requires Accessibility; screenshot and surrounding context OCR require Screen Recording.'}
                 </span>
                 <div className={styles.actions}>
                   <span className={`${styles.badge} ${accBadge.badgeClass}`}>
@@ -898,7 +939,7 @@ export function SettingsSurface({
                     permissions.accessibility !== 'notRequired' && (
                       <button
                         type="button"
-                        className={`${styles.btn} ${styles.btnSm} ${styles.btnPrimary}`}
+                        className={`${styles.btn} ${styles.btnSm}`}
                         onClick={() => void handleRequestPermission('accessibility')}
                       >
                         {t.onboarding.requestPermission}
@@ -943,6 +984,59 @@ export function SettingsSurface({
                   />
                 </div>
 
+                <div className={styles.field}>
+                  <span className={styles.label}>{t.general.answerLanguage}</span>
+                  <DropdownSelect
+                    ariaLabel={t.general.answerLanguage}
+                    value={customAnswerLangMode ? 'custom' : settings.answerLanguage}
+                    options={[
+                      ...ANSWER_LANGUAGE_PRESETS.map((opt) => ({
+                        value: opt.value,
+                        label: isZh ? opt.labelZh : opt.labelEn,
+                      })),
+                      {
+                        value: 'custom',
+                        label: isZh ? '其他语言代码…' : 'Custom language code…',
+                      },
+                    ]}
+                    onChange={(val) => {
+                      if (val === 'custom') {
+                        setCustomAnswerLangMode(true)
+                      } else {
+                        setCustomAnswerLangMode(false)
+                        setSettings({ ...settings, answerLanguage: val })
+                        void savePatch({ answerLanguage: val })
+                      }
+                    }}
+                  />
+                  {customAnswerLangMode && (
+                    <div className={styles.inlineRow}>
+                      <input
+                        className={styles.input}
+                        placeholder="e.g. pt-BR"
+                        value={settings.answerLanguage}
+                        onChange={(e) =>
+                          setSettings({ ...settings, answerLanguage: e.target.value })
+                        }
+                      />
+                      <button
+                        type="button"
+                        className={`${styles.btn} ${styles.btnSm}`}
+                        disabled={saving}
+                        onClick={() =>
+                          void savePatch({
+                            answerLanguage: settings.answerLanguage.trim() || 'auto',
+                          })
+                        }
+                      >
+                        {t.app.save}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className={styles.fieldRow}>
                 <div className={styles.field}>
                   <span className={styles.label}>{t.general.translationTarget}</span>
                   <DropdownSelect
@@ -1351,6 +1445,7 @@ export function SettingsSurface({
                             confirmLabel: isZh ? '确认清零' : 'Confirm Reset',
                             onConfirm: async () => {
                               try {
+                                usageSeqRef.current += 1
                                 await window.glossae.invoke('model:resetUsage', {})
                                 setModelUsage({})
                                 showToast(
@@ -1497,20 +1592,27 @@ export function SettingsSurface({
                           profiles: nextOrdered,
                           activeProfileId: nextActiveId,
                         })
-                        void savePatch((latest) => {
-                          const latestOrdered = [...latest.profiles]
-                          const lFromIdx = latestOrdered.findIndex((p) => p.id === fromId)
-                          const lToIdx = latestOrdered.findIndex((p) => p.id === toId)
-                          if (lFromIdx < 0 || lToIdx < 0 || lFromIdx === lToIdx) return null
-                          const [lMoved] = latestOrdered.splice(lFromIdx, 1)
-                          if (!lMoved) return null
-                          latestOrdered.splice(lToIdx, 0, lMoved)
-                          const latestInputs: ModelProfileInput[] = latestOrdered.map(toProfileInput)
-                          return {
-                            profiles: latestInputs,
-                            activeProfileId: latestInputs[0]?.id ?? null,
-                          }
-                        }, isZh ? '已更新模型调用顺序' : 'Model order updated')
+                        void savePatch(
+                          (latest) => {
+                            const latestOrdered = buildOrderedModelFailoverChain(
+                              latest.profiles,
+                              latest.activeProfileId,
+                            )
+                            const lFromIdx = latestOrdered.findIndex((p) => p.id === fromId)
+                            const lToIdx = latestOrdered.findIndex((p) => p.id === toId)
+                            if (lFromIdx < 0 || lToIdx < 0 || lFromIdx === lToIdx) return null
+                            const [lMoved] = latestOrdered.splice(lFromIdx, 1)
+                            if (!lMoved) return null
+                            latestOrdered.splice(lToIdx, 0, lMoved)
+                            const latestInputs: ModelProfileInput[] =
+                              latestOrdered.map(toProfileInput)
+                            return {
+                              profiles: latestInputs,
+                              activeProfileId: latestInputs[0]?.id ?? null,
+                            }
+                          },
+                          isZh ? '已更新模型调用顺序' : 'Model order updated',
+                        )
                       }
 
                       return (
@@ -1749,7 +1851,6 @@ export function SettingsSurface({
                 }}
               />
               <span>{t.context.enableSurrounding}</span>
-              <span className={styles.badge}>M3</span>
             </label>
 
             <label className={styles.checkboxRow}>
@@ -1768,7 +1869,6 @@ export function SettingsSurface({
                 }}
               />
               <span>{t.context.enableUrl}</span>
-              <span className={styles.badge}>M3</span>
             </label>
 
             <label className={styles.checkboxRow}>
@@ -1787,7 +1887,6 @@ export function SettingsSurface({
                 }}
               />
               <span>{t.context.enableDocument}</span>
-              <span className={styles.badge}>M3</span>
             </label>
 
             <div className={styles.field}>
@@ -1827,6 +1926,8 @@ export function SettingsSurface({
                   onClick={async () => {
                     setTestingWebSearch(true)
                     try {
+                      // 先等待在途设置补丁落盘（如刚修改的 SearXNG 地址 onBlur），避免按旧地址测试联网搜索
+                      await saveQueueRef.current.catch(() => undefined)
                       const res = await window.glossae.invoke('search:testWebSearch', {})
                       if (res.ok) {
                         showToast(
@@ -1889,18 +1990,7 @@ export function SettingsSurface({
                       },
                     ]}
                     onChange={(val) => {
-                      const mode = val as 'off' | 'builtin' | 'native'
-                      void savePatch((latest) => {
-                        const { apiKeyLastFour: _last, ...restWs } = latest.search.webSearch
-                        void _last
-                        return {
-                          search: {
-                            engines: latest.search.engines,
-                            activeEngineId: latest.search.activeEngineId,
-                            webSearch: { ...restWs, mode },
-                          },
-                        }
-                      })
+                      saveWebSearchPatch({ mode: val as 'off' | 'builtin' | 'native' })
                     }}
                   />
                 </div>
@@ -1924,18 +2014,7 @@ export function SettingsSurface({
                       },
                     ]}
                     onChange={(val) => {
-                      const trigger = val as 'manual' | 'auto'
-                      void savePatch((latest) => {
-                        const { apiKeyLastFour: _last, ...restWs } = latest.search.webSearch
-                        void _last
-                        return {
-                          search: {
-                            engines: latest.search.engines,
-                            activeEngineId: latest.search.activeEngineId,
-                            webSearch: { ...restWs, trigger },
-                          },
-                        }
-                      })
+                      saveWebSearchPatch({ trigger: val as 'manual' | 'auto' })
                     }}
                   />
                 </div>
@@ -1947,18 +2026,7 @@ export function SettingsSurface({
                     type="checkbox"
                     checked={settings.search.webSearch.fallbackToBuiltin}
                     onChange={(e) => {
-                      const checked = e.target.checked
-                      void savePatch((latest) => {
-                        const { apiKeyLastFour: _last, ...restWs } = latest.search.webSearch
-                        void _last
-                        return {
-                          search: {
-                            engines: latest.search.engines,
-                            activeEngineId: latest.search.activeEngineId,
-                            webSearch: { ...restWs, fallbackToBuiltin: checked },
-                          },
-                        }
-                      })
+                      saveWebSearchPatch({ fallbackToBuiltin: e.target.checked })
                     }}
                   />
                   <span>
@@ -2006,17 +2074,8 @@ export function SettingsSurface({
                           },
                         ]}
                         onChange={(val) => {
-                          const provider = val as 'duckduckgo' | 'searxng' | 'tavily' | 'brave'
-                          void savePatch((latest) => {
-                            const { apiKeyLastFour: _last, ...restWs } = latest.search.webSearch
-                            void _last
-                            return {
-                              search: {
-                                engines: latest.search.engines,
-                                activeEngineId: latest.search.activeEngineId,
-                                webSearch: { ...restWs, provider },
-                              },
-                            }
+                          saveWebSearchPatch({
+                            provider: val as 'duckduckgo' | 'searxng' | 'tavily' | 'brave',
                           })
                         }}
                       />
@@ -2033,18 +2092,7 @@ export function SettingsSurface({
                           { value: '8', label: '8' },
                         ]}
                         onChange={(val) => {
-                          const maxResults = Number(val)
-                          void savePatch((latest) => {
-                            const { apiKeyLastFour: _last, ...restWs } = latest.search.webSearch
-                            void _last
-                            return {
-                              search: {
-                                engines: latest.search.engines,
-                                activeEngineId: latest.search.activeEngineId,
-                                webSearch: { ...restWs, maxResults },
-                              },
-                            }
-                          })
+                          saveWebSearchPatch({ maxResults: Number(val) })
                         }}
                       />
                     </div>
@@ -2072,18 +2120,7 @@ export function SettingsSurface({
                           })
                         }}
                         onBlur={(e) => {
-                          const nextUrl = e.target.value.trim()
-                          void savePatch((latest) => {
-                            const { apiKeyLastFour: _last, ...restWs } = latest.search.webSearch
-                            void _last
-                            return {
-                              search: {
-                                engines: latest.search.engines,
-                                activeEngineId: latest.search.activeEngineId,
-                                webSearch: { ...restWs, searxngBaseUrl: nextUrl },
-                              },
-                            }
-                          })
+                          saveWebSearchPatch({ searxngBaseUrl: e.target.value.trim() })
                         }}
                       />
                     </label>
@@ -2426,6 +2463,12 @@ export function SettingsSurface({
                   onClick={async () => {
                     try {
                       const rebuilt = await window.glossae.invoke('knowledge:rebuild')
+                      if (settingsRef.current) {
+                        settingsRef.current = {
+                          ...settingsRef.current,
+                          knowledgeStatus: rebuilt,
+                        }
+                      }
                       setSettings((prev) => (prev ? { ...prev, knowledgeStatus: rebuilt } : prev))
                       showToast(
                         'success',
@@ -2765,6 +2808,7 @@ export function SettingsSurface({
                       confirmLabel: isZh ? '确认全部删除' : 'Delete All Archived',
                       onConfirm: async () => {
                         try {
+                          archivedSeqRef.current += 1
                           await window.glossae.invoke('conversations:clear', {
                             scope: 'archived',
                           })
@@ -2846,7 +2890,7 @@ export function SettingsSurface({
                             <div className={styles.archivedTitleRow}>
                               <span className={styles.archivedTitle}>{item.title}</span>
                               <span className={styles.badge}>
-                                {formatArchiveOriginLabel(item.origin, isZh)}
+                                {formatArchiveCategoryLabel(item, isZh)}
                               </span>
                             </div>
                             <div className={styles.archivedMeta}>
@@ -3032,9 +3076,13 @@ export function SettingsSurface({
                         onClick={() => setRecordingShortcut(isRecording ? null : field)}
                       >
                         {isRecording
-                          ? isZh
-                            ? '请直接按下组合键…（按 Esc 取消）'
-                            : 'Press key combination… (Esc to cancel)'
+                          ? field === 'closePanel'
+                            ? isZh
+                              ? '请按下按键录制…（点击右侧取消）'
+                              : 'Press a key to record… (click Cancel to abort)'
+                            : isZh
+                              ? '请直接按下组合键…（按 Esc 取消）'
+                              : 'Press key combination… (Esc to cancel)'
                           : formatAcceleratorForDisplay(currentValue, isMac)}
                       </button>
                       {isRecording && (
@@ -3062,7 +3110,6 @@ export function SettingsSurface({
                 {t.about.version}: {window.glossae.getMeta().appVersion}
               </span>
               <span className={styles.badge}>{t.about.license}: MIT</span>
-              <span className={styles.badge}>Config v{settings.configVersion}</span>
               <span className={styles.badge}>
                 {t.general.singleInstance}: {t.general.singleInstanceAlwaysOn}
               </span>

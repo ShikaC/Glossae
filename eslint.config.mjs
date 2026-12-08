@@ -51,7 +51,6 @@ const nodeBuiltins = [
 export default tseslint.config(
   {
     ignores: [
-      'dist/**',
       'out/**',
       'release/**',
       'coverage/**',
@@ -59,7 +58,6 @@ export default tseslint.config(
       'playwright-report/**',
       'test-results/**',
       '.local/**',
-      '.omo/**',
     ],
   },
   js.configs.recommended,
@@ -101,20 +99,17 @@ export default tseslint.config(
             { group: ['node:*'], message: 'src/core 严禁依赖 Node 内置模块。' },
             { group: ['zod', 'zod/*'], message: 'src/core 严禁引入第三方运行时包 (zod)。' },
             {
-              group: ['react', 'react/*', 'react-dom', 'zustand', 'zustand/*'],
-              message: 'src/core 严禁引入 UI 或状态库。',
+              group: ['react', 'react/*', 'react-dom'],
+              message: 'src/core 严禁引入 UI 库。',
             },
             {
               group: [
-                '@radix-ui/*',
                 'better-sqlite3',
                 'selection-hook',
                 'active-win',
                 '@gutenye/*',
                 'linkedom',
                 '@mozilla/*',
-                'yaml',
-                '@electron-toolkit/*',
               ],
               message: 'src/core 严禁引入第三方平台或运行时依赖。',
             },
@@ -154,9 +149,9 @@ export default tseslint.config(
       ],
     },
   },
-  // 架构边界：renderer 与 preload 严禁直接导入 src/core，须通过 contracts 消费
+  // 架构边界：preload 严禁直接导入 src/core 与 src/main
   {
-    files: ['src/renderer/**/*.{ts,tsx}', 'src/preload/**/*.ts'],
+    files: ['src/preload/**/*.ts'],
     rules: {
       'no-restricted-imports': [
         'error',
@@ -164,17 +159,18 @@ export default tseslint.config(
           patterns: [
             {
               group: ['@core/*', '**/core/**', '../core/**', '../../core/**', '../../../core/**'],
-              message: 'renderer 与 preload 严禁直接导入 src/core，请通过 src/contracts 引入。',
+              message: 'preload 严禁直接导入 src/core，请通过 src/contracts 引入。',
             },
             {
               group: ['@main/*', '**/main/**'],
-              message: 'renderer 与 preload 严禁导入 src/main。',
+              message: 'preload 严禁导入 src/main。',
             },
           ],
         },
       ],
     },
   },
+  // 架构边界：renderer 启用 sandbox，严禁直接导入 electron、Node 内置模块、src/core 与 src/main
   {
     files: ['src/renderer/**/*.{ts,tsx}'],
     rules: {

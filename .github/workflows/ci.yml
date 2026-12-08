@@ -76,7 +76,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - run: pnpm exec electron-builder --mac dmg zip --arm64 --publish never
+      - run: pnpm exec electron-builder --config config/electron-builder.yml --mac dmg zip --arm64 --publish never
       - run: pnpm verify:packaged
 
   build-win:
@@ -94,10 +94,12 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - run: pnpm exec electron-builder --win nsis portable --x64 --publish never
+      - run: pnpm exec electron-builder --config config/electron-builder.yml --win nsis portable --x64 --publish never
       - run: pnpm verify:packaged
+      # 仅在发版 tag 或手动触发工作流时打包上传 Windows 验收产物，并将保留期缩短至 7 天，避免日常推送占满 Actions 存储配额
       - name: Prepare Windows acceptance artifact
         id: meta
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           $pkg = Get-Content package.json | ConvertFrom-Json
@@ -134,7 +136,7 @@ jobs:
           1. 校验 `SHA256SUMS.txt` 与安装包、便携版一致。
           2. 安装包安装至 `install\` 目录，或运行便携版。
           3. 逐项验证：启动、单实例、托盘、Notepad/Edge/VS Code 划词、工具栏、结果面板、搜索窗口、设置持久化（M1-W），及截图、OCR、模型流式输出、知识库写入与回灌、重启恢复、卸载残留（M5）。
-          4. 将结论摘要回填至仓库 `docs/verification/windows/$version-$sha7.md`。
+          4. 将结论摘要记录至验收清单（参考 `docs/verification.md`）。
           "@
           $smoke | Set-Content -Encoding UTF8 "$stage/windows-smoke.md"
 
@@ -147,10 +149,11 @@ jobs:
           $hashes | Set-Content -Encoding ASCII "SHA256SUMS.txt"
           Pop-Location
       - uses: actions/upload-artifact@v7
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           name: ${{ steps.meta.outputs.artifact_name }}
           path: release/artifact/
-          retention-days: 30
+          retention-days: 7
 
   e2e:
     name: E2E (macOS)

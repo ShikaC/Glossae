@@ -1,3 +1,4 @@
+import { getPromptLocaleBundle } from '../actions/prompt-locales'
 import type { AnswerPayload } from '../answer/index'
 import {
   extractSiteTagFromUrl,
@@ -10,6 +11,7 @@ import {
   type Occurrence,
   type Revision,
 } from '../glossary/index'
+import { resolvePromptLocale } from '../settings/index'
 import type { DraftEntry, DraftEntryView, DraftReview } from './index'
 
 /**
@@ -38,6 +40,16 @@ export function sanitizeTermTextForGlossary(raw: string, domain: string | null):
   // 3. 句首“此处指 / 这里指 / 本文中指” -> “指”
   text = text.replace(
     /(^|[。；;\n])\s*(?:此处|这里|文中|本文中)\s*(?=指|表示|用于|通常|主要)/g,
+    '$1',
+  )
+
+  // 4. 多语言句首模糊语境指代清理（En / Ja / Ko / Fr / De / Es）
+  text = text.replace(
+    /(^|[.;!?\n])\s*(?:In\s+(?:this|the\s+current)\s+(?:context|article|post|thread)\s*,\s*|Dans\s+(?:ce|le)\s+contexte(?:\s+actuel)?\s*,\s*|Im\s+(?:aktuellen|vorliegenden)\s+Kontext\s*,?\s*|En\s+(?:este|el)\s+contexto(?:\s+actual)?\s*,\s*)/gi,
+    '$1',
+  )
+  text = text.replace(
+    /(^|[。！？\n])\s*(?:(?:現在|本|この)(?:の)?(?:文脈|記事|投稿)では[、,]?\s*|현재\s*맥락에서는?\s*,?\s*|이\s*(?:글|문맥)에서는?\s*,?\s*)/g,
     '$1',
   )
 
@@ -277,7 +289,10 @@ export function buildGlossaryEntryFromDraft(params: {
  * - 仅取高、中置信度条目，最多 3 条
  * - 包含词、领域、核心含义与证据，严格排除来源应用的完整窗口标题（sourceTitle）
  */
-export function formatGlossaryFeedbackBlock(entries: readonly GlossaryEntry[]): string {
+export function formatGlossaryFeedbackBlock(
+  entries: readonly GlossaryEntry[],
+  answerLanguage?: string,
+): string {
   const eligible = entries
     .filter((item) => item.confidence === 'high' || item.confidence === 'medium')
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
@@ -285,11 +300,16 @@ export function formatGlossaryFeedbackBlock(entries: readonly GlossaryEntry[]): 
 
   if (eligible.length === 0) return ''
 
-  const lines = eligible.map((item, idx) => {
-    const domainText = item.domain ?? 'general'
-    const evidenceLine = item.evidenceQuote.trim() ? `\n   证据：${item.evidenceQuote.trim()}` : ''
-    return `${idx + 1}. 术语：${item.term}（领域：${domainText}）\n   核心含义：${item.coreMeaning.trim()}${evidenceLine}`
-  })
+  const bundle = getPromptLocaleBundle(resolvePromptLocale(answerLanguage))
+  const lines = eligible.map((item, idx) =>
+    bundle.formatGlossaryLine({
+      index: idx + 1,
+      term: item.term,
+      domainText: item.domain ?? 'general',
+      coreMeaning: item.coreMeaning.trim(),
+      evidenceQuote: item.evidenceQuote.trim(),
+    }),
+  )
 
-  return `[用户术语表]\n${lines.join('\n')}`
+  return `${bundle.blockGlossaryHeader}\n${lines.join('\n')}`
 }

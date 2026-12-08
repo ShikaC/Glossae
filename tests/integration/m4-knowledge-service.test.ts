@@ -1,14 +1,24 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
-import type { AnswerPayload, ContextSnapshot, ProviderRequest, SinkReport } from '@contracts/types'
+import Database from 'better-sqlite3'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type {
+  AnswerPayload,
+  GlossaryEntry,
+  ObsidianSettings,
+  ProviderRequest,
+  SinkReport,
+} from '@contracts/types'
 import type { PermissionPort, ProviderPort, SecretPort, WindowPort } from '@core/ports/index'
 import { createAppIpcRouter } from '@main/ipc/handlers'
 import { KnowledgeService } from '@main/services/knowledge'
 import { RequestPipelineService } from '@main/services/requests'
 import { SelectionContextService } from '@main/services/selection'
 import { SettingsService } from '@main/services/settings'
+import { appendJsonlLineSync, readJsonlLatestWinsSync } from '@main/storage/jsonl-store'
+import { ObsidianSinkAdapter } from '@main/storage/obsidian-sink'
+import { SqliteGlossaryIndex } from '@main/storage/sqlite-index'
 
 class FakeSecretPort implements SecretPort {
   isAvailable(): boolean {
@@ -723,8 +733,6 @@ describe('M4 集成测试：草稿生命周期、多目标持久化、崩溃恢�
     if (!afterCloseRev.ok) {
       expect(afterCloseRev.error.code).toBe('E_REQUEST_NOT_FOUND')
     }
-
-    void ({} as ContextSnapshot)
   })
 
   it('开启 autoApproveHighConfidence 后，high 置信度自动入库，medium 与未核验证据保留在待审核队列', async () => {
@@ -796,6 +804,17 @@ describe('M4 集成测试：草稿生命周期、多目标持久化、崩溃恢�
         coreMeaning: 'Phantom 是一段未在原文中出现的幻觉释义。',
         keyPoints: [],
         evidenceSpan: '完全不存在于原文中的捏造证据片段',
+        confidence: 'high',
+        alternatives: [],
+        domain: 'AI',
+      },
+      // 证据校验失败后触发的 1 次修复请求仍返回伪造证据，确保 req3 保持 evidenceUnverified 且不消费 req4 的回复
+      {
+        title: 'Phantom',
+        kind: 'term',
+        coreMeaning: 'Phantom 是一段未在原文中出现的幻觉释义。',
+        keyPoints: [],
+        evidenceSpan: '依然不存在于原文中的捏造证据片段',
         confidence: 'high',
         alternatives: [],
         domain: 'AI',
@@ -937,7 +956,7 @@ describe('M4 集成测试：草稿生命周期、多目标持久化、崩溃恢�
     expect(kb.getDraft(createdDrafts[2]!).status).toBe('draft')
     expect(kb.searchEntries('Phantom')).toHaveLength(0)
 
-    // 4. 非 explain 动作（如 translate）即使 high 置信度也保留待审核，不自动写入知识库
+    // 4. 非 explain 动作（如 translate）即使 high 置信度既不自动写入知识库，也不进入待审核草稿队列
     selectionService.handleSelectionDetected({
       id: 'sel-translate',
       text: 'TranslatedTerm',
@@ -954,8 +973,7 @@ describe('M4 集成测试：草稿生命周期、多目标持久化、崩溃恢�
     await wait4
     await new Promise((r) => setTimeout(r, 30))
 
-    expect(createdDrafts).toHaveLength(4)
-    expect(kb.getDraft(createdDrafts[3]!).status).toBe('draft')
+    expect(createdDrafts).toHaveLength(3)
     expect(kb.searchEntries('TranslatedTerm')).toHaveLength(0)
 
     // 5. 修订草稿二阶段查重：既有条目 domain="GitHub" + site="github.com" 且追问无 site 时保持 dedupeKey 一致并可正常合并入库
@@ -994,5 +1012,416 @@ describe('M4 集成测试：草稿生命周期、多目标持久化、崩溃恢�
     const revApprove = kb.approveDrafts([revRes.draftId])
     expect(revApprove.invalid).toHaveLength(0)
     expect(revApprove.reports).toHaveLength(1)
+  })
+
+  it('原地编辑撞键阻断、同毫秒单调 updatedAt、按 draftId 隔离重试记录与停止重试', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-06T08:00:00.000Z'))
+
+    try {
+      const userDataDir = makeTempDir('glossae-kb-integrity-')
+      const vaultDir = makeTempDir('glossae-kb-vault-')
+      const settingsService = new SettingsService({
+        userDataDir,
+        secretPort: new FakeSecretPort(),
+      })
+      const kb = new KnowledgeService({ userDataDir, settingsService })
+      servicesToClose.push(kb)
+      kb.initializeAndRecover()
+
+      const makeAuto = (term: string, domain: string, meaning: string, reqId: string) =>
+        kb.createAutoDraft({
+          action: 'explain',
+          answer: {
+            title: term,
+            kind: 'term',
+            coreMeaning: meaning,
+            keyPoints: ['要点'],
+            evidenceSpan: term,
+            confidence: 'high',
+            alternatives: [],
+            domain,
+          },
+          selectionFallbackTerm: term,
+          baseRequestId: reqId,
+          sourceRequestId: reqId,
+          sourceApp: 'Safari',
+          sourceTitle: 'Test',
+          sourceUrl: null,
+          capturedAt: new Date().toISOString(),
+          model: 'gpt-4o-mini',
+        })
+
+      // 1. 原地编辑撞键阻止覆盖其他词条
+      const dA = makeAuto('Alpha', 'Tech', 'Alpha 原含义', 'req-a')
+      const dB = makeAuto('Beta', 'Tech', 'Beta 原含义（不可被覆盖）', 'req-b')
+      const entryAId = kb.approveDrafts([dA.id]).reports[0]!.entryId
+      const entryBId = kb.approveDrafts([dB.id]).reports[0]!.entryId
+
+      const { draftId: editDraftId } = kb.createDraftFromEntry(entryAId)
+      const updatedEdit = kb.updateDraft(editDraftId, { term: 'Beta', domain: 'Tech' })
+      expect(updatedEdit.duplicateOf).toBe(entryAId)
+
+      const collision = kb.approveDrafts([editDraftId])
+      expect(collision.reports).toHaveLength(0)
+      expect(collision.invalid[0]?.code).toBe('E_REVIEW_INVALID')
+      expect(kb.getEntry(entryBId).coreMeaning).toBe('Beta 原含义（不可被覆盖）')
+
+      // 2. 冻结时钟同毫秒连续合并保持 updatedAt 严格递增
+      const r1 = kb.approveDrafts([makeAuto('Raft', 'Tech', '释义一', 'req-1').id])
+      const raftId = r1.reports[0]!.entryId
+      const t1 = kb.getEntry(raftId).updatedAt
+      kb.approveDrafts([makeAuto('Raft', 'Tech', '释义二', 'req-2').id])
+      const t2 = kb.getEntry(raftId).updatedAt
+      kb.approveDrafts([makeAuto('Raft', 'Tech', '释义三', 'req-3').id])
+      const t3 = kb.getEntry(raftId).updatedAt
+      expect(t2 > t1).toBe(true)
+      expect(t3 > t2).toBe(true)
+
+      // 3. retryRecords 按 draftId 独立追踪，后续禁用 Obsidian 的成功合并与 stopRetry 行为准确
+      settingsService.updateSettings({
+        knowledge: {
+          ...settingsService.getSettingsView().knowledge,
+          obsidian: {
+            enabled: true,
+            vaultPath: path.join(vaultDir, 'missing-vault'),
+            folder: 'Glossae/{{domain}}',
+            fileNameTemplate: '{{term}}.md',
+          },
+        },
+      })
+      const dFail = makeAuto('Raft', 'Tech', '释义四', 'req-4')
+      const resFail = kb.approveDrafts([dFail.id])
+      expect(resFail.reports[0]?.results.find((r) => r.sink === 'obsidian')?.retryQueued).toBe(true)
+
+      settingsService.updateSettings({
+        knowledge: {
+          ...settingsService.getSettingsView().knowledge,
+          obsidian: {
+            enabled: false,
+            vaultPath: path.join(vaultDir, 'missing-vault'),
+            folder: 'Glossae/{{domain}}',
+            fileNameTemplate: '{{term}}.md',
+          },
+        },
+      })
+      const dNoObs = makeAuto('Raft', 'Tech', '释义五', 'req-5')
+      kb.approveDrafts([dNoObs.id])
+      expect(
+        kb.getSinkStatus(dFail.id)?.results.find((r) => r.sink === 'obsidian')?.retryQueued,
+      ).toBe(true)
+      expect(kb.getSinkStatus(dNoObs.id)?.results.every((r) => !r.retryQueued)).toBe(true)
+
+      kb.stopRetry(raftId)
+      expect(kb.getSinkStatus(dFail.id)?.results.find((r) => r.sink === 'obsidian')?.status).toBe(
+        'blocked',
+      )
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('retrySink 收敛旧失败合并、去重复验阻断重复创建/改域、重启叠加恢复且终止草稿在 .bak 损坏下不复活', () => {
+    const dir = makeTempDir('glossae-kb-retry-')
+    let clockMs = Date.parse('2026-12-06T08:00:00.000Z')
+    const nextNow = () => {
+      clockMs += 1000
+      return new Date(clockMs)
+    }
+    const settingsService = new SettingsService({
+      userDataDir: dir,
+      secretPort: new FakeSecretPort(),
+    })
+    settingsService.updateSettings({
+      knowledge: {
+        draftRetentionDays: 30,
+        autoApproveHighConfidence: false,
+        obsidian: {
+          enabled: false,
+          vaultPath: null,
+          folder: 'Glossae',
+          fileNameTemplate: '{{term}}.md',
+        },
+        sqlite: { enabled: false },
+      },
+    })
+
+    let failJsonl = false
+    const svc = new KnowledgeService({
+      userDataDir: dir,
+      settingsService,
+      now: nextNow,
+      appendGlossaryEntry: (entry) => {
+        if (failJsonl) throw new Error('disk full')
+        fs.appendFileSync(path.join(dir, 'glossary.jsonl'), `${JSON.stringify(entry)}\n`, 'utf8')
+      },
+    })
+    servicesToClose.push(svc)
+    svc.initializeAndRecover()
+
+    // 1. 连续合并失败后 retrySink 收敛旧版本，防真相源倒退
+    const base = svc.createManualDraft({ term: 'RAG', domain: 'AI', coreMeaning: 'V0' })
+    const ragId = svc.approveDrafts([base.draftId]).reports[0]!.entryId
+    failJsonl = true
+    const makeMerge = (meaning: string, reqId: string) => {
+      const d = svc.createAutoDraft({
+        action: 'explain',
+        answer: {
+          title: 'RAG',
+          kind: 'term',
+          coreMeaning: meaning,
+          keyPoints: ['要点'],
+          evidenceSpan: 'RAG',
+          confidence: 'high',
+          alternatives: [],
+          domain: 'AI',
+        },
+        selectionFallbackTerm: 'RAG',
+        baseRequestId: reqId,
+        sourceRequestId: reqId,
+        model: 'gpt-4o-mini',
+        sourceApp: 'Browser',
+        sourceTitle: 'Doc',
+        sourceUrl: 'https://example.com',
+        capturedAt: nextNow().toISOString(),
+      })
+      svc.updateDraft(d.id, { coreMeaning: meaning, mergeMode: 'merge' })
+      return d
+    }
+    const d1 = makeMerge('V1 较早修订', 'req-m1')
+    const d2 = makeMerge('V2 最新修订', 'req-m2')
+    svc.approveDrafts([d1.id])
+    svc.approveDrafts([d2.id])
+
+    failJsonl = false
+    expect(svc.retrySink(ragId).results.every((r) => r.status === 'ok')).toBe(true)
+    expect(svc.getEntry(ragId).coreMeaning).toBe('V2 最新修订')
+    expect(() => svc.retrySink(ragId)).toThrow()
+
+    // 2. 冲突新建草稿被永久终止（retryTerminated=true），即使后续原词条改域且 sink-retry 损坏回退 .bak 也不复活
+    failJsonl = true
+    const c1 = svc.createManualDraft({ term: 'MCP', domain: 'Agent', coreMeaning: '旧冲突草稿' })
+    const c1EntryId = svc.approveDrafts([c1.draftId]).reports[0]!.entryId
+
+    failJsonl = false
+    const c2 = svc.createManualDraft({ term: 'MCP', domain: 'Agent', coreMeaning: '权威词条' })
+    const c2EntryId = svc.approveDrafts([c2.draftId]).reports[0]!.entryId
+    const c1Retry = svc.retrySink(c1EntryId)
+    expect(c1Retry.results.find((r) => r.sink === 'jsonl')?.status).toBe('failed')
+    expect(svc.getDraft(c1.draftId).retryTerminated).toBe(true)
+
+    const editC2 = svc.createDraftFromEntry(c2EntryId)
+    svc.updateDraft(editC2.draftId, { domain: 'Protocol' })
+    svc.approveDrafts([editC2.draftId])
+
+    // 原地编辑改域失败后被其他词条抢占，重试时同样被唯一键复验阻断
+    const loraBase = svc.createManualDraft({ term: 'LoRA', domain: 'AI', coreMeaning: '低秩微调' })
+    const loraId = svc.approveDrafts([loraBase.draftId]).reports[0]!.entryId
+    const loraEdit = svc.createDraftFromEntry(loraId)
+    svc.updateDraft(loraEdit.draftId, { domain: 'ML', coreMeaning: '改域版' })
+    failJsonl = true
+    svc.approveDrafts([loraEdit.draftId])
+    failJsonl = false
+    const loraOther = svc.createManualDraft({
+      term: 'LoRA',
+      domain: 'ML',
+      coreMeaning: '另一条 ML',
+    })
+    svc.approveDrafts([loraOther.draftId])
+    expect(svc.retrySink(loraId).results.find((r) => r.sink === 'jsonl')?.status).toBe('failed')
+    expect(svc.listEntries({ query: 'LoRA', domain: 'ML', limit: 20, offset: 0 })).toHaveLength(1)
+
+    // 注入损坏 sink-retry.json + 过期 .bak（残留 c1），验证重启不复活 c1
+    const sinkRetryPath = path.join(dir, 'sink-retry.json')
+    fs.writeFileSync(
+      `${sinkRetryPath}.bak`,
+      JSON.stringify([
+        {
+          entryId: c1EntryId,
+          draftId: c1.draftId,
+          snapshot: {
+            ...svc.getEntry(c2EntryId),
+            id: c1EntryId,
+            term: 'MCP',
+            normalizedTerm: 'mcp',
+            domain: 'Agent',
+            coreMeaning: '旧冲突草稿',
+            draftId: c1.draftId,
+          },
+          targets: [{ sink: 'jsonl', status: 'failed', attempts: 1 }],
+          createdAt: nextNow().toISOString(),
+          updatedAt: nextNow().toISOString(),
+        },
+      ]),
+      'utf8',
+    )
+    fs.writeFileSync(sinkRetryPath, '{broken json', 'utf8')
+    svc.close()
+
+    const svcReopened = new KnowledgeService({ userDataDir: dir, settingsService, now: nextNow })
+    servicesToClose.push(svcReopened)
+    svcReopened.initializeAndRecover()
+    expect(svcReopened.getDraft(c1.draftId).retryTerminated).toBe(true)
+    expect(
+      svcReopened.listEntries({ query: 'MCP', limit: 10, offset: 0 }).map((e) => e.domain),
+    ).toEqual(['Protocol'])
+  })
+
+  it('SQLite 版本升级延迟提交、损坏自愈、中文多词查询、分页越界保护、JSONL 尾换行补齐与 Obsidian 目录碰撞回退', () => {
+    const dir = makeTempDir('glossae-storage-edge-')
+    const dbPath = path.join(dir, 'glossary.db')
+
+    // 1. user_version 在 rebuild() 提交前不提前递增
+    const rawDb = new Database(dbPath)
+    rawDb.pragma('user_version = 1')
+    rawDb.close()
+    const idx1 = new SqliteGlossaryIndex(dbPath)
+    expect(idx1.open()).toEqual({ ok: true, needsRebuild: true })
+    idx1.close()
+    const idx2 = new SqliteGlossaryIndex(dbPath)
+    expect(idx2.open()).toEqual({ ok: true, needsRebuild: true })
+    idx2.rebuild([])
+    idx2.close()
+    const idx3 = new SqliteGlossaryIndex(dbPath)
+    expect(idx3.open()).toEqual({ ok: true, needsRebuild: false })
+    idx3.close()
+
+    // 2. 损坏库头自愈、中文多词命中、分页越界不穿透 LIKE、指纹检测同条数更新
+    fs.writeFileSync(dbPath, 'NOT A VALID SQLITE DATABASE HEADER')
+    const healIdx = new SqliteGlossaryIndex(dbPath)
+    expect(healIdx.open().ok).toBe(false)
+    expect(healIdx.resetCorruptDatabase().ok).toBe(true)
+
+    const baseEntry: GlossaryEntry = {
+      id: 'e-cjk',
+      term: 'B+树数据库索引',
+      normalizedTerm: 'b+树数据库索引',
+      domain: '系统架构',
+      action: 'explain',
+      kind: 'term',
+      coreMeaning: '用于数据库高效范围查询与索引维护的数据结构',
+      keyPoints: [],
+      evidenceQuote: '数据库索引',
+      alternatives: [],
+      confidence: 'high',
+      sourceApp: null,
+      sourceTitle: null,
+      sourceUrl: null,
+      capturedAt: '2026-12-06T01:00:00.000Z',
+      createdAt: '2026-12-06T01:00:00.000Z',
+      reviewedAt: '2026-12-06T01:00:00.000Z',
+      updatedAt: '2026-12-06T01:00:00.000Z',
+      model: 'gpt-4o',
+      draftId: 'd-cjk',
+      revisions: [],
+      occurrences: [],
+    }
+    const makeItem = (id: string, term: string): GlossaryEntry => ({
+      ...baseEntry,
+      id,
+      term,
+      normalizedTerm: term.toLowerCase(),
+      coreMeaning: `${term} 核心定义`,
+      evidenceQuote: term,
+      draftId: `d-${id}`,
+    })
+    healIdx.rebuild([
+      baseEntry,
+      makeItem('e-alpha', 'alpha'),
+      makeItem('e-pre-1', 'prealpha1'),
+      makeItem('e-pre-2', 'prealpha2'),
+    ])
+    expect(healIdx.search({ query: '数据库 索引', limit: 10, offset: 0 }).map((e) => e.id)).toEqual(
+      ['e-cjk'],
+    )
+    expect(
+      healIdx.search({ query: 'alpha', domain: '系统架构', limit: 10, offset: 0 }).map((e) => e.id),
+    ).toEqual(['e-alpha'])
+    expect(healIdx.search({ query: 'alpha', domain: '系统架构', limit: 10, offset: 1 })).toEqual([])
+    const fp1 = healIdx.getSyncFingerprint()
+    healIdx.upsert({ ...baseEntry, updatedAt: '2026-12-06T02:00:00.000Z' })
+    expect(healIdx.getSyncFingerprint().maxUpdatedAt).not.toBe(fp1.maxUpdatedAt)
+    healIdx.close()
+
+    // 3. JSONL 尾部半行无换行时自动补齐 \n 避免粘连
+    const jsonlPath = path.join(dir, 'entries.jsonl')
+    fs.writeFileSync(jsonlPath, '{"id":"broken-half-line"', 'utf8')
+    appendJsonlLineSync(jsonlPath, { id: 'ok-1', value: 'good' })
+    const read = readJsonlLatestWinsSync<{ id: string; value: string }>(jsonlPath, (raw) => {
+      if (!raw || typeof raw !== 'object') return null
+      const obj = raw as Record<string, unknown>
+      return typeof obj.id === 'string' && typeof obj.value === 'string'
+        ? { id: obj.id, value: obj.value }
+        : null
+    })
+    expect(read.items.get('ok-1')).toEqual({ id: 'ok-1', value: 'good' })
+
+    // 4. syncSqliteSetting 损坏库自愈重建
+    const kbDir = makeTempDir('glossae-sync-sqlite-')
+    const settingsService = new SettingsService({
+      userDataDir: kbDir,
+      secretPort: new FakeSecretPort(),
+    })
+    settingsService.updateSettings({
+      knowledge: { ...settingsService.getKnowledgeSettings(), sqlite: { enabled: false } },
+    })
+    const kb = new KnowledgeService({ userDataDir: kbDir, settingsService })
+    servicesToClose.push(kb)
+    kb.initializeAndRecover()
+    const acidDraft = kb.createManualDraft({
+      term: 'ACID',
+      domain: '数据库',
+      coreMeaning: '数据库事务四大特性',
+    })
+    kb.approveDrafts([acidDraft.draftId])
+    const dbFile = kb.getStatus().sqlitePath
+    fs.mkdirSync(path.dirname(dbFile), { recursive: true })
+    fs.writeFileSync(dbFile, 'CORRUPT_HEADER_BYTES')
+    settingsService.updateSettings({
+      knowledge: { ...settingsService.getKnowledgeSettings(), sqlite: { enabled: true } },
+    })
+    const syncStatus = kb.syncSqliteSetting(true)
+    expect(syncStatus.sqliteEnabled).toBe(true)
+    expect(syncStatus.lastRebuiltAt).not.toBeNull()
+    expect(kb.searchEntries('ACID').map((e) => e.term)).toContain('ACID')
+
+    // 5. Obsidian 同名目录碰撞回退 + 带前缀 {{domain}} 托管文件复用
+    const vaultDir = makeTempDir('glossae-obs-edge-')
+    const sink = new ObsidianSinkAdapter()
+    const targetFolder = path.join(vaultDir, 'Glossae')
+    fs.mkdirSync(path.join(targetFolder, 'dirterm.md'), { recursive: true })
+    const dirObs: ObsidianSettings = {
+      enabled: true,
+      vaultPath: vaultDir,
+      folder: 'Glossae',
+      fileNameTemplate: '{{term}}.md',
+    }
+    const dirRes = sink.writeEntry({ ...baseEntry, id: 'obs-dir', term: 'DirTerm' }, dirObs)
+    expect(dirRes.avoidedUnmanagedCollision).toBe(true)
+    expect(fs.statSync(dirRes.filePath).isFile()).toBe(true)
+    expect(path.basename(dirRes.filePath)).not.toBe('dirterm.md')
+
+    const prefixObs: ObsidianSettings = {
+      enabled: true,
+      vaultPath: vaultDir,
+      folder: 'Glossae/domain-{{domain}}',
+      fileNameTemplate: '{{term}}.md',
+    }
+    const firstWrite = sink.writeEntry(
+      { ...baseEntry, id: 'obs-pref', term: 'Transformer', domain: 'NLP' },
+      prefixObs,
+    )
+    const rawNote = fs.readFileSync(firstWrite.filePath, 'utf8')
+    fs.writeFileSync(
+      firstWrite.filePath,
+      rawNote.replace('<!-- glossae:begin -->', '```foo```\n\n<!-- glossae:begin -->'),
+      'utf8',
+    )
+    const secondWrite = sink.writeEntry(
+      { ...baseEntry, id: 'obs-pref', term: 'Transformer', domain: 'AI', coreMeaning: '二次合并' },
+      prefixObs,
+    )
+    expect(secondWrite.reusedManagedFile).toBe(true)
+    expect(secondWrite.filePath).toBe(firstWrite.filePath)
   })
 })

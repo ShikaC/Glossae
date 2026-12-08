@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import Database from 'better-sqlite3'
-import { parseDomainTags, parseSiteTags } from '@core/glossary/index'
+import { matchesGlossaryTagFilter, parseGlossaryTagFilter } from '@core/glossary/index'
 import type { GlossaryEntry } from '@contracts/types'
 
 /**
@@ -12,6 +12,13 @@ import type { GlossaryEntry } from '@contracts/types'
  */
 
 export const SQLITE_INDEX_VERSION = 2
+
+const DROP_FTS_SQL = `
+  DROP TRIGGER IF EXISTS entries_ai;
+  DROP TRIGGER IF EXISTS entries_ad;
+  DROP TRIGGER IF EXISTS entries_au;
+  DROP TABLE IF EXISTS entries_fts;
+`
 
 const BASE_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS entries (
@@ -83,6 +90,7 @@ export class SqliteGlossaryIndex {
   private db: Database.Database | null = null
   private available = false
   private indexVersion = 0
+  private needsFtsRebuild = false
 
   constructor(dbPath: string) {
     this.dbPath = dbPath
@@ -105,11 +113,12 @@ export class SqliteGlossaryIndex {
    */
   open(): { ok: boolean; needsRebuild: boolean } {
     if (this.db && this.available) {
-      return { ok: true, needsRebuild: false }
+      return { ok: true, needsRebuild: this.needsFtsRebuild }
     }
+    let db: Database.Database | null = null
     try {
       fs.mkdirSync(path.dirname(this.dbPath), { recursive: true })
-      const db = new Database(this.dbPath)
+      db = new Database(this.dbPath)
       db.pragma('busy_timeout = 3000')
       db.pragma('journal_mode = WAL')
       db.exec(BASE_TABLE_SQL)
@@ -124,12 +133,7 @@ export class SqliteGlossaryIndex {
 
       if (currentVersion !== SQLITE_INDEX_VERSION) {
         // 6.7.7：索引版本升级时先删除并重建 entries_fts 及触发器，保留原 user_version 直到 rebuild() 事务提交
-        db.exec(`
-          DROP TRIGGER IF EXISTS entries_ai;
-          DROP TRIGGER IF EXISTS entries_ad;
-          DROP TRIGGER IF EXISTS entries_au;
-          DROP TABLE IF EXISTS entries_fts;
-        `)
+        db.exec(DROP_FTS_SQL)
         db.exec(FTS_SCHEMA_SQL)
         needsRebuild = true
       } else {
@@ -139,8 +143,16 @@ export class SqliteGlossaryIndex {
       this.db = db
       this.available = true
       this.indexVersion = currentVersion
+      this.needsFtsRebuild = needsRebuild
       return { ok: true, needsRebuild }
     } catch {
+      if (db && db !== this.db) {
+        try {
+          db.close()
+        } catch {
+          // ignore close error on corrupt database
+        }
+      }
       this.close()
       return { ok: false, needsRebuild: false }
     }
@@ -156,6 +168,7 @@ export class SqliteGlossaryIndex {
       this.db = null
     }
     this.available = false
+    this.needsFtsRebuild = false
   }
 
   /**
@@ -167,12 +180,13 @@ export class SqliteGlossaryIndex {
       if (!opened.ok || !this.db) {
         throw new Error('SQLite 索引不可用')
       }
-      // 懒打开旧版本数据库时若刚重建空 entries_fts 虚表，先同步回填历史行防止触发器更新旧行报 SQLITE_CORRUPT_VTAB
-      if (opened.needsRebuild) {
-        this.db.exec("INSERT INTO entries_fts(entries_fts) VALUES('rebuild');")
-        this.db.pragma(`user_version = ${SQLITE_INDEX_VERSION}`)
-        this.indexVersion = SQLITE_INDEX_VERSION
-      }
+    }
+    // 索引版本升级后若尚未完成 rebuild() 即收到 upsert，先同步回填历史行防止触发器更新旧行报 SQLITE_CORRUPT_VTAB
+    if (this.needsFtsRebuild) {
+      this.db.exec("INSERT INTO entries_fts(entries_fts) VALUES('rebuild');")
+      this.db.pragma(`user_version = ${SQLITE_INDEX_VERSION}`)
+      this.indexVersion = SQLITE_INDEX_VERSION
+      this.needsFtsRebuild = false
     }
 
     const stmt = this.db.prepare(`
@@ -266,12 +280,7 @@ export class SqliteGlossaryIndex {
     `)
 
     const runTx = db.transaction((items: readonly GlossaryEntry[]) => {
-      db.exec(`
-        DROP TRIGGER IF EXISTS entries_ai;
-        DROP TRIGGER IF EXISTS entries_ad;
-        DROP TRIGGER IF EXISTS entries_au;
-        DROP TABLE IF EXISTS entries_fts;
-      `)
+      db.exec(DROP_FTS_SQL)
       db.exec('DELETE FROM entries;')
       for (const item of items) {
         insertStmt.run(this.toRowParams(item))
@@ -283,6 +292,7 @@ export class SqliteGlossaryIndex {
 
     runTx(entries)
     this.indexVersion = SQLITE_INDEX_VERSION
+    this.needsFtsRebuild = false
   }
 
   /**
@@ -299,40 +309,20 @@ export class SqliteGlossaryIndex {
     }
 
     const trimmedQuery = params.query?.trim() ?? ''
-    const trimmedDomain = params.domain?.trim() ?? ''
+    const tagFilter = parseGlossaryTagFilter(params.domain)
     const limit = params.limit ?? 200
     const offset = params.offset ?? 0
 
     // 支持领域标签、站点标签及带类型前缀（domain:xxx / site:xxx）的精确筛选，
     // 并在 SQL 层先做预过滤以避免词库超过 500 条时被提前截断。
-    const domainPrefixMatch = /^(domain|site):(.*)$/i.exec(trimmedDomain)
-    const filterKind = domainPrefixMatch ? domainPrefixMatch[1]!.toLowerCase() : 'any'
-    const filterTag = (domainPrefixMatch ? domainPrefixMatch[2]! : trimmedDomain)
-      .trim()
-      .toLowerCase()
-
-    const matchesDomainFilter = (entry: GlossaryEntry): boolean => {
-      if (!filterTag) return true
-      const rawDomain = entry.domain?.trim() ?? ''
-      const rawSite = entry.site?.trim() ?? ''
-      const matchDomain =
-        rawDomain.toLowerCase() === filterTag ||
-        parseDomainTags(rawDomain)
-          .map((t) => t.toLowerCase())
-          .includes(filterTag)
-      const matchSite =
-        rawSite.toLowerCase() === filterTag ||
-        parseSiteTags(rawSite)
-          .map((t) => t.toLowerCase())
-          .includes(filterTag)
-      if (filterKind === 'domain') return matchDomain
-      if (filterKind === 'site') return matchSite
-      return matchDomain || matchSite
-    }
+    const filterKind = tagFilter?.mode ?? 'any'
+    const filterTag = tagFilter?.lower ?? ''
 
     const applyDomainSlice = (items: GlossaryEntry[]): GlossaryEntry[] => {
-      if (!filterTag) return items
-      return items.filter(matchesDomainFilter).slice(offset, offset + limit)
+      if (!tagFilter) return items
+      return items
+        .filter((entry) => matchesGlossaryTagFilter(entry, tagFilter))
+        .slice(offset, offset + limit)
     }
 
     const escapeLike = (raw: string): string => raw.replace(/[\\%_]/g, '\\$&')

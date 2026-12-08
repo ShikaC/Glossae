@@ -21,10 +21,6 @@
   -webkit-app-region: drag;
 }
 
-.noDrag {
-  -webkit-app-region: no-drag;
-}
-
 .navGroup {
   display: inline-flex;
   align-items: center;

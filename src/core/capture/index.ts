@@ -41,15 +41,6 @@ export interface CaptureSelection {
   mode: CaptureMode
 }
 
-export interface CaptureResult {
-  sessionId: string
-  pngDataUrl: string
-  displayRects: CaptureDisplayRect[]
-  mode: CaptureMode
-  imageRevision: number
-  ocrRevision: number
-}
-
 export interface CaptureCompletion {
   selection: CaptureSelection
   imageRevision: number

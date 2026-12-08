@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: 安全漏洞
-    url: https://github.com/ShikaC/Glossae
-    about: 公开后使用 GitHub Security Advisories；私有阶段请通过维护者私密渠道报告，详见 SECURITY.md。
+    url: https://github.com/ShikaC/Glossae/security/advisories/new
+    about: 请通过 GitHub Security Advisories 私密报告安全漏洞，详见 .github/SECURITY.md。

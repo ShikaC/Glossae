@@ -9,10 +9,22 @@ import type {
   TextSelectionData,
 } from 'selection-hook'
 import type { Rect, SelectionSnapshot } from '@contracts/types'
+import {
+  isSelectAllKeyEvent,
+  normalizeSelectionParagraphs,
+  pickStructurePreservingSelectionText,
+  shouldAttemptStructurePreservingClipboardRead,
+} from '@core/context/index'
 import { resolveSelectionBoundsFromPoints, type Point2D } from '@core/context/placement'
 import type { SelectionPort, WindowInfo, WindowPort } from '@core/ports/index'
 import type { StructuredLogger } from '../services/logger'
-import { OSASCRIPT_BIN, POWERSHELL_BIN, withClipboardLock } from './window'
+import {
+  OSASCRIPT_BIN,
+  POWERSHELL_BIN,
+  captureClipboardSnapshot,
+  restoreClipboardSnapshot,
+  withClipboardLock,
+} from './window'
 
 const require = createRequire(import.meta.url)
 const execFileAsync = promisify(execFile)
@@ -26,6 +38,13 @@ const execFileAsync = promisify(execFile)
  */
 
 const INVALID_COORD = -99999
+/** selection-hook 中 SelectionHook.SelectionMethod.CLIPBOARD 的常量值 */
+const SELECTION_METHOD_CLIPBOARD = 99
+/** 全选快捷键（Command+A / Ctrl+A）防抖延迟：若用户在 220ms 内紧跟删除/复制/输入则取消弹窗 */
+const SELECT_ALL_DEBOUNCE_MS = 220
+/** 剪贴板补读轮询间隔与上限：短选区 25–50ms 即返回，万字长文富文本页面可稳定等待至 500ms */
+const CLIPBOARD_POLL_INTERVAL_MS = 25
+const CLIPBOARD_POLL_MAX_MS = 500
 
 export interface ElectronSelectionAdapterOptions {
   windowPort: WindowPort
@@ -66,6 +85,8 @@ export class ElectronSelectionAdapter implements SelectionPort {
   private trustedAtStart = false
   private selectionSeq = 0
   private clipboardFallbackInFlight = false
+  private selectAllTimer: ReturnType<typeof setTimeout> | null = null
+  private activeModifiers = { ctrl: false, alt: false, shift: false, meta: false }
 
   constructor(options: ElectronSelectionAdapterOptions) {
     this.windowPort = options.windowPort
@@ -149,10 +170,14 @@ export class ElectronSelectionAdapter implements SelectionPort {
       })
 
       instance.on('mouse-wheel', () => {
+        this.clearSelectAllTimer()
         this.onExternalScroll?.()
       })
 
       instance.on('mouse-down', (data) => {
+        this.clearSelectAllTimer()
+        // 新的外部点击意味着用户已开始下一次交互，作废在途的异步选区/剪贴板补读，防止过时悬浮条弹出
+        this.selectionSeq += 1
         const pt = toDipPoint({ x: data.x, y: data.y })
         if (pt) {
           this.onExternalMouseDown?.(pt)
@@ -161,10 +186,33 @@ export class ElectronSelectionAdapter implements SelectionPort {
 
       instance.on('key-down', (data) => {
         const key = data.uniKey ?? ''
+        this.updateModifierState(key, true)
+        const isModifier = MODIFIER_UNI_KEYS.has(key)
+
+        if (
+          isSelectAllKeyEvent({
+            platform: process.platform,
+            uniKey: data.uniKey,
+            vkCode: data.vkCode,
+            flags: data.flags,
+            sys: data.sys,
+            activeModifiers: this.activeModifiers,
+          })
+        ) {
+          this.scheduleSelectAllCapture(onSelection)
+        } else if (!isModifier) {
+          // 用户在全选后紧跟按键（如退格、复制、粘贴或输入字符）时立即取消全选弹窗，不打扰正常编辑
+          this.clearSelectAllTimer()
+        }
+
         this.onExternalKeyDown?.({
           key,
-          isModifier: MODIFIER_UNI_KEYS.has(key),
+          isModifier,
         })
+      })
+
+      instance.on('key-up', (data) => {
+        this.updateModifierState(data.uniKey ?? '', false)
       })
 
       instance.on('error', (err: Error) => {
@@ -207,6 +255,8 @@ export class ElectronSelectionAdapter implements SelectionPort {
   }
 
   stop(): void {
+    this.clearSelectAllTimer()
+    this.activeModifiers = { ctrl: false, alt: false, shift: false, meta: false }
     this.running = false
     this.trustedAtStart = false
     if (!this.hook) return
@@ -220,19 +270,59 @@ export class ElectronSelectionAdapter implements SelectionPort {
     }
   }
 
+  private clearSelectAllTimer(): void {
+    if (this.selectAllTimer !== null) {
+      clearTimeout(this.selectAllTimer)
+      this.selectAllTimer = null
+    }
+  }
+
+  private updateModifierState(key: string, pressed: boolean): void {
+    if (key === 'Control') this.activeModifiers.ctrl = pressed
+    else if (key === 'Alt') this.activeModifiers.alt = pressed
+    else if (key === 'Shift') this.activeModifiers.shift = pressed
+    else if (key === 'Meta' || key === 'Super' || key === 'OS') this.activeModifiers.meta = pressed
+  }
+
+  private scheduleSelectAllCapture(
+    onSelection: (snapshot: SelectionSnapshot, handle?: unknown) => void,
+  ): void {
+    this.clearSelectAllTimer()
+    this.selectAllTimer = setTimeout(() => {
+      this.selectAllTimer = null
+      void this.captureCurrentSelectionNow({
+        preferCursorBounds: true,
+        skipOwnProcess: true,
+      })
+        .then((captured) => {
+          if (captured) {
+            onSelection(captured.snapshot, captured.handle)
+          }
+        })
+        .catch(() => undefined)
+    }, SELECT_ALL_DEBOUNCE_MS)
+  }
+
   /**
-   * 快捷键主动呼出悬浮工具栏时的即时取词：
-   * 1. 优先读取 selection-hook.getCurrentSelection()
+   * 快捷键或全选（Command+A / Ctrl+A）触发时的即时取词：
+   * 1. 优先读取 selection-hook.getCurrentSelection()，若无换行且为长段则按需走剪贴板结构补读
    * 2. 读取为空时尝试通过模拟复制读取当前选区，并立即恢复原剪贴板内容（不记原文）
-   * 3. 仍为空时，若剪贴板本身有文本则不强行误读，返回 null（或在安全限制时记录提示）
+   * 3. 仍为空时返回 null
    */
-  async captureCurrentSelectionNow(): Promise<{
+  async captureCurrentSelectionNow(options?: {
+    preferCursorBounds?: boolean
+    skipOwnProcess?: boolean
+  }): Promise<{
     snapshot: SelectionSnapshot
     handle?: unknown
   } | null> {
+    const seq = ++this.selectionSeq
     // 先读取前台窗口并检查隐私黑名单，杜绝在密码管理器中执行剪贴板模拟复制；
     // 当已配置排除列表且前台窗口识别失败（如 AppleEvents 未授权或 Windows 提权进程）时保守采取 Fail-Closed
     const activeWin = await this.windowPort.getActiveWindow()
+    if (seq !== this.selectionSeq) {
+      return null
+    }
     if (!activeWin && this.excludedApps.length > 0) {
       this.logger?.warn('selection', {
         message: '已配置隐私排除列表但无法识别当前前台窗口，保守跳过快捷键模拟复制',
@@ -248,22 +338,58 @@ export class ElectronSelectionAdapter implements SelectionPort {
 
     let text = ''
     let bounds: Rect | undefined
+    let nativeCurrentMethod: number | undefined
+    let nativeVerticalDragSpan: number | undefined
+
+    const activePid =
+      typeof activeWin?.handle === 'object' && activeWin.handle !== null
+        ? (activeWin.handle as { pid?: number }).pid
+        : undefined
+    const isOwnProcess = activePid === process.pid
+    if (options?.skipOwnProcess && isOwnProcess) {
+      return null
+    }
 
     try {
       const nativeCurrent = this.hook?.getCurrentSelection()
       if (nativeCurrent?.text?.trim()) {
         text = nativeCurrent.text
         bounds = extractSelectionDipBounds(nativeCurrent)
+        nativeCurrentMethod = nativeCurrent.method
+        nativeVerticalDragSpan = computeVerticalDragSpan(nativeCurrent)
       }
     } catch {
       // 转入剪贴板兜底读取
     }
 
     if (!text.trim()) {
-      const copied = await this.readSelectionViaClipboardFallback()
-      if (copied) {
-        text = copied
+      if (!this.enableClipboardFallback || isOwnProcess) {
+        return null
       }
+      const copied = await this.readSelectionViaClipboardFallback()
+      if (seq !== this.selectionSeq) {
+        return null
+      }
+      if (copied) {
+        text = normalizeSelectionParagraphs(copied)
+      }
+    } else if (
+      this.enableClipboardFallback &&
+      !isOwnProcess &&
+      shouldAttemptStructurePreservingClipboardRead({
+        text,
+        fromClipboard: nativeCurrentMethod === SELECTION_METHOD_CLIPBOARD,
+        bounds,
+        verticalDragSpan: nativeVerticalDragSpan,
+      })
+    ) {
+      const copied = await this.readSelectionViaClipboardFallback()
+      if (seq !== this.selectionSeq) {
+        return null
+      }
+      text = pickStructurePreservingSelectionText(text, copied)
+    } else if (nativeCurrentMethod === SELECTION_METHOD_CLIPBOARD) {
+      text = normalizeSelectionParagraphs(text)
     }
 
     if (!text.trim()) {
@@ -271,13 +397,7 @@ export class ElectronSelectionAdapter implements SelectionPort {
       return null
     }
 
-    const activePid =
-      typeof activeWin?.handle === 'object' && activeWin.handle !== null
-        ? (activeWin.handle as { pid?: number }).pid
-        : undefined
-    const isOwnProcess = activePid === process.pid
-
-    if (!bounds) {
+    if (!bounds || options?.preferCursorBounds) {
       const cursor = screen.getCursorScreenPoint()
       bounds = { x: cursor.x, y: cursor.y, width: 12, height: 18 }
     }
@@ -310,66 +430,76 @@ export class ElectronSelectionAdapter implements SelectionPort {
       return null
     }
     this.clipboardFallbackInFlight = true
-    return withClipboardLock(async () => {
-      const previousItems = await clipboard.read().catch(() => [])
-      const previousText = await clipboard.readText().catch(() => '')
-      const sentinel = `__glossae_clip_sentinel_${randomUUID()}__`
+    try {
+      return await withClipboardLock(async () => {
+        const snapshot = await captureClipboardSnapshot()
+        const sentinel = `__glossae_clip_sentinel_${randomUUID()}__`
+        let capturedAfterText: string | null = null
+        let execTimedOut = false
 
-      try {
-        await clipboard.writeText(sentinel)
-
-        if (process.platform === 'darwin') {
-          await execFileAsync(
-            OSASCRIPT_BIN,
-            ['-e', 'tell application "System Events" to keystroke "c" using command down'],
-            { timeout: 1500 },
-          )
-        } else if (process.platform === 'win32') {
-          await execFileAsync(
-            POWERSHELL_BIN,
-            [
-              '-NoProfile',
-              '-NonInteractive',
-              '-WindowStyle',
-              'Hidden',
-              '-Command',
-              'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait("^c")',
-            ],
-            { timeout: 2500, windowsHide: true },
-          )
-        } else {
-          return null
-        }
-
-        await new Promise((resolve) => setTimeout(resolve, 140))
-        const afterText = await clipboard.readText()
-        if (afterText && afterText !== sentinel) {
-          return afterText
-        }
-        return null
-      } catch {
-        return null
-      } finally {
         try {
-          if (previousItems.length > 0) {
-            await clipboard.write(previousItems)
+          await clipboard.writeText(sentinel)
+
+          if (process.platform === 'darwin') {
+            await execFileAsync(
+              OSASCRIPT_BIN,
+              ['-e', 'tell application "System Events" to keystroke "c" using command down'],
+              { timeout: 1500 },
+            )
+          } else if (process.platform === 'win32') {
+            await execFileAsync(
+              POWERSHELL_BIN,
+              [
+                '-NoProfile',
+                '-NonInteractive',
+                '-WindowStyle',
+                'Hidden',
+                '-Command',
+                'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait("^c")',
+              ],
+              { timeout: 2500, windowsHide: true },
+            )
           } else {
-            await clipboard.writeText(previousText)
+            return null
           }
-        } catch {
-          try {
-            await clipboard.writeText(previousText)
-          } catch {
-            this.logger?.warn('selection', {
-              code: 'E_CLIPBOARD_RESTORE',
-              message: '剪贴板兜底后恢复原内容失败',
-            })
+
+          const pollDeadline = Date.now() + CLIPBOARD_POLL_MAX_MS
+          while (Date.now() < pollDeadline) {
+            await new Promise((resolve) => setTimeout(resolve, CLIPBOARD_POLL_INTERVAL_MS))
+            const afterText = await clipboard.readText()
+            if (afterText && afterText !== sentinel) {
+              capturedAfterText = afterText
+              return afterText
+            }
           }
+          return null
+        } catch (err) {
+          const e = err as { killed?: boolean; signal?: string | null; code?: string | number }
+          if (e?.killed || e?.signal || e?.code === 'ETIMEDOUT') {
+            execTimedOut = true
+          }
+          return null
         } finally {
-          this.clipboardFallbackInFlight = false
+          // 仅当剪贴板内容仍为哨兵、本次模拟复制结果或模拟按键超时后的瞬时写入时执行还原，防止覆写用户主动复制的新内容
+          const currentClipText = await clipboard.readText().catch(() => null)
+          const shouldRestore =
+            currentClipText === sentinel ||
+            (capturedAfterText !== null && currentClipText === capturedAfterText) ||
+            (execTimedOut && currentClipText !== null)
+          if (shouldRestore) {
+            const restored = await restoreClipboardSnapshot(snapshot)
+            if (!restored) {
+              this.logger?.warn('selection', {
+                code: 'E_CLIPBOARD_RESTORE',
+                message: '剪贴板兜底后恢复原内容失败',
+              })
+            }
+          }
         }
-      }
-    })
+      })
+    } finally {
+      this.clipboardFallbackInFlight = false
+    }
   }
 
   private async handleNativeSelection(
@@ -403,10 +533,44 @@ export class ElectronSelectionAdapter implements SelectionPort {
     ) {
       return
     }
+    if (this.isExcludedWindow?.(activeWin)) {
+      return
+    }
+
+    // 浏览器（Chromium / Electron 等）通过 macOS AXAPI 返回多段选区时常会剥离段落换行，
+    // 在满足隐私排除与非自身进程守卫的前提下按需静默执行剪贴板结构补读，恢复原始分段换行
+    let finalText = data.text
+    let upgradedNewlines = false
+    const canSafeClipboardUpgrade =
+      this.enableClipboardFallback &&
+      !isOwnProcess &&
+      (Boolean(activeWin) || this.excludedApps.length === 0)
+    if (
+      canSafeClipboardUpgrade &&
+      shouldAttemptStructurePreservingClipboardRead({
+        text: data.text,
+        fromClipboard: data.method === SELECTION_METHOD_CLIPBOARD,
+        bounds,
+        verticalDragSpan: computeVerticalDragSpan(data),
+      })
+    ) {
+      const copied = await this.readSelectionViaClipboardFallback()
+      if (seq !== this.selectionSeq) {
+        return
+      }
+      const upgraded = pickStructurePreservingSelectionText(data.text, copied)
+      if (upgraded !== data.text) {
+        finalText = upgraded
+        upgradedNewlines = true
+      }
+    } else if (data.method === SELECTION_METHOD_CLIPBOARD && /[\r\n]/.test(data.text)) {
+      finalText = normalizeSelectionParagraphs(data.text)
+    }
+
     const sourceExecutable = nativeProgramName || activeWin?.executableName || undefined
     const snapshot: SelectionSnapshot = {
       id: randomUUID(),
-      text: data.text,
+      text: finalText,
       sourceApp: activeWin?.appName || data.programName || 'Unknown',
       ...(isOwnProcess
         ? { sourceAppId: 'com.glossae.app' }
@@ -421,7 +585,7 @@ export class ElectronSelectionAdapter implements SelectionPort {
     }
 
     this.logger?.info('selection', {
-      message: `captured app=${snapshot.sourceApp} len=${text.length} hasTitle=${String(Boolean(snapshot.windowTitle))} posLevel=${String(data.posLevel)} bounds=${bounds.x},${bounds.y},${bounds.width},${bounds.height}`,
+      message: `captured app=${snapshot.sourceApp} len=${finalText.trim().length} hasTitle=${String(Boolean(snapshot.windowTitle))} posLevel=${String(data.posLevel)} upgradedNewlines=${String(upgradedNewlines)} bounds=${bounds.x},${bounds.y},${bounds.width},${bounds.height}`,
     })
     onSelection(snapshot, activeWin?.handle)
   }
@@ -441,6 +605,13 @@ function toDipPoint(pt?: Point2D): Point2D | undefined {
     return screen.screenToDipPoint({ x: Math.round(pt.x), y: Math.round(pt.y) })
   }
   return { x: Math.round(pt.x), y: Math.round(pt.y) }
+}
+
+function computeVerticalDragSpan(data: TextSelectionData): number | undefined {
+  const start = toDipPoint(data.mousePosStart)
+  const end = toDipPoint(data.mousePosEnd)
+  if (!start || !end) return undefined
+  return Math.abs(end.y - start.y)
 }
 
 function extractSelectionDipBounds(data: TextSelectionData): Rect {

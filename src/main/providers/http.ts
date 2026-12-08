@@ -1,7 +1,13 @@
-import { GlossaeError } from '@contracts/errors'
-import { sliceByCodePoints } from '@core/context/index'
+import { GlossaeError, toAppError } from '@contracts/errors'
+import { truncateByCodePoints } from '@core/context/index'
+import type { ProviderTestResult } from '@core/ports/index'
+import {
+  PROVIDER_FIRST_TOKEN_TIMEOUT_MS,
+  PROVIDER_TIMEOUT_MS,
+  type ModelProfile,
+} from '@core/routing/index'
+import { assertSafeServiceBaseUrlAsync } from '../platform/page-fetch'
 import { sanitizeLogMessage } from '../services/logger'
-import { PROVIDER_FIRST_TOKEN_TIMEOUT_MS, PROVIDER_TIMEOUT_MS } from '@core/routing/index'
 
 /**
  * Provider HTTP 工具：总超时、首 token 超时、429/网络重试（最多 2 次，支持 Retry-After）与错误码映射。
@@ -114,8 +120,7 @@ function extractSafeErrorDetail(bodyText: string): string | null {
   if (!candidate) return null
   const normalized = sanitizeLogMessage(candidate.replace(/\s+/g, ' ').trim())
   if (!normalized) return null
-  const chars = Array.from(normalized)
-  return chars.length > 180 ? `${sliceByCodePoints(normalized, 180)}…` : normalized
+  return truncateByCodePoints(normalized, 180)
 }
 
 export function mapHttpStatusToGlossaeError(status: number, bodyText: string): GlossaeError {
@@ -158,8 +163,139 @@ export function mapHttpStatusToGlossaeError(status: number, bodyText: string): G
   })
 }
 
+export function createAbortError(): Error {
+  return new DOMException('Aborted', 'AbortError')
+}
+
 export function isAbortError(err: unknown): boolean {
   return err instanceof Error && (err.name === 'AbortError' || err.message === 'Aborted')
+}
+
+/**
+ * 组合超时与外部 AbortSignal 的统一控制器。
+ */
+export function createTimeoutAbortController(
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): {
+  controller: AbortController
+  isTimedOut: () => boolean
+  cleanup: () => void
+} {
+  const controller = new AbortController()
+  let timedOut = false
+  const onExternalAbort = () => controller.abort()
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort()
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+
+  return {
+    controller,
+    isTimedOut: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer)
+      externalSignal?.removeEventListener('abort', onExternalAbort)
+    },
+  }
+}
+
+/**
+ * 解析 Base64 data URL（用于多模态图片传递与会话截图落盘）。
+ */
+export function parseBase64DataUrl(dataUrl: string): { mediaType: string; data: string } | null {
+  const match = /^data:([^;]+);base64,([\s\S]+)$/i.exec(dataUrl.trim())
+  if (!match || !match[1] || !match[2]) return null
+  const normalizedData = match[2].replace(/\s+/g, '')
+  if (!normalizedData) return null
+  return { mediaType: match[1].trim().toLowerCase(), data: normalizedData }
+}
+
+/**
+ * 共享 Provider 辅助函数：API Key 校验、Base URL 安全检查、模型连接测试与错误体映射。
+ */
+export function requireProfileApiKey(
+  getApiKey: (profileId: string) => string | null,
+  profile: ModelProfile,
+): string {
+  const key = getApiKey(profile.id)
+  if (!key) {
+    throw new GlossaeError('E_PROVIDER_AUTH', '当前模型档案尚未配置 API 密钥')
+  }
+  return key
+}
+
+export async function assertSafeProviderUrl(
+  baseUrl: string,
+  httpOptions?: ProviderHttpOptions,
+): Promise<void> {
+  const isCustomFetch = Boolean(
+    httpOptions?.fetchImpl && httpOptions.fetchImpl !== globalThis.fetch,
+  )
+  await assertSafeServiceBaseUrlAsync(baseUrl, 'E_MODEL_PROFILE_INVALID', {
+    skipDnsLookup: isCustomFetch,
+  })
+}
+
+export async function runProviderConnectionTest(
+  listModels: (profile: ModelProfile) => Promise<string[]>,
+  profile: ModelProfile,
+): Promise<ProviderTestResult> {
+  const startedAt = Date.now()
+  try {
+    const models = await listModels(profile)
+    return { ok: true, latencyMs: Date.now() - startedAt, models }
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      error: toAppError(err, 'E_PROVIDER_TIMEOUT', '连接测试失败'),
+    }
+  }
+}
+
+export function mapProviderBodyError(
+  rawErr: { message?: string; type?: string; code?: string | number } | string,
+  defaultMessage = '模型响应返回错误',
+): GlossaeError {
+  if (typeof rawErr === 'string') {
+    const msg = sanitizeLogMessage(rawErr.trim() || defaultMessage).slice(0, 180)
+    return new GlossaeError('E_PROVIDER_BAD_REQUEST', msg, { retryable: false })
+  }
+  const msg = sanitizeLogMessage(rawErr.message?.trim() || defaultMessage).slice(0, 180)
+  const codeStr = String(rawErr.code ?? '').toLowerCase()
+  const typeStr = String(rawErr.type ?? '').toLowerCase()
+  if (
+    typeStr === 'rate_limit_error' ||
+    typeStr === 'overloaded_error' ||
+    codeStr === '429' ||
+    codeStr === 'rate_limit_exceeded'
+  ) {
+    return new GlossaeError('E_PROVIDER_RATE_LIMIT', msg, { retryable: true })
+  }
+  if (
+    codeStr === 'context_length_exceeded' ||
+    typeStr === 'context_length_exceeded' ||
+    isContextTooLargeBody(msg)
+  ) {
+    return new GlossaeError('E_CONTEXT_TOO_LARGE', msg, { retryable: false })
+  }
+  if (
+    codeStr === '401' ||
+    codeStr === '403' ||
+    typeStr === 'authentication_error' ||
+    typeStr === 'permission_error'
+  ) {
+    return new GlossaeError('E_PROVIDER_AUTH', msg, { retryable: false })
+  }
+  return new GlossaeError('E_PROVIDER_BAD_REQUEST', msg, { retryable: false })
 }
 
 /**
@@ -172,12 +308,17 @@ export const MAX_PROVIDER_ERROR_BYTES = 64 * 1024
 export const MAX_PROVIDER_JSON_BYTES = 4 * 1024 * 1024
 
 /**
- * 限长读取响应体文本，避免异常或恶意上游返回超大载荷触发主进程 OOM。
+ * 限长读取响应体文本（支持可选 AbortSignal），避免异常或恶意上游返回超大载荷触发主进程 OOM。
  */
 export async function readBoundedResponseText(
   response: Response,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<string> {
+  if (signal?.aborted) {
+    await response.body?.cancel().catch(() => undefined)
+    throw createAbortError()
+  }
   if (!response.body) {
     const text = await response.text()
     return text.length > maxBytes ? text.slice(0, maxBytes) : text
@@ -186,9 +327,15 @@ export async function readBoundedResponseText(
   const decoder = new TextDecoder('utf-8')
   let totalBytes = 0
   const chunks: string[] = []
+  const onAbort = () => {
+    void reader.cancel().catch(() => undefined)
+  }
+  signal?.addEventListener('abort', onAbort, { once: true })
   try {
     while (true) {
+      if (signal?.aborted) throw createAbortError()
       const { value, done } = await reader.read()
+      if (signal?.aborted) throw createAbortError()
       if (done) break
       if (!value) continue
       const remaining = maxBytes - totalBytes
@@ -208,6 +355,8 @@ export async function readBoundedResponseText(
     chunks.push(decoder.decode())
     return chunks.join('')
   } finally {
+    signal?.removeEventListener('abort', onAbort)
+    await reader.cancel().catch(() => undefined)
     reader.releaseLock()
   }
 }
@@ -245,27 +394,11 @@ export async function fetchWithRetryAndTimeout(params: {
         details: { reason: 'totalTimeout', totalTimeoutMs },
       })
     }
-    const controller = new AbortController()
-    let timedOut = false
-
-    const onExternalAbort = () => controller.abort()
-    if (params.signal) {
-      if (params.signal.aborted) {
-        controller.abort()
-      } else {
-        params.signal.addEventListener('abort', onExternalAbort, { once: true })
-      }
-    }
-
-    const timeoutHandle = setTimeout(() => {
-      timedOut = true
-      controller.abort()
-    }, remainingBudgetMs)
-
-    const clearTotalTimeout = () => {
-      clearTimeout(timeoutHandle)
-      params.signal?.removeEventListener('abort', onExternalAbort)
-    }
+    const {
+      controller,
+      isTimedOut,
+      cleanup: clearTotalTimeout,
+    } = createTimeoutAbortController(remainingBudgetMs, params.signal)
 
     try {
       const response = await fetchFn(params.url, {
@@ -281,7 +414,7 @@ export async function fetchWithRetryAndTimeout(params: {
         const remainingForRetry = overallDeadline - Date.now()
         // 剩余预算不足以完成退避等待与下一轮请求时直接返回 429，避免突破总超时预算并在睡满后报超时
         if (remainingForRetry <= 0 || desiredWaitMs >= remainingForRetry) {
-          return { response, clearTotalTimeout, controller, isTimedOut: () => timedOut }
+          return { response, clearTotalTimeout, controller, isTimedOut }
         }
         const waitMs = Math.min(desiredWaitMs, remainingForRetry)
         await response.body?.cancel().catch(() => undefined)
@@ -291,16 +424,16 @@ export async function fetchWithRetryAndTimeout(params: {
         continue
       }
 
-      return { response, clearTotalTimeout, controller, isTimedOut: () => timedOut }
+      return { response, clearTotalTimeout, controller, isTimedOut }
     } catch (fetchErr) {
       clearTotalTimeout()
-      if (timedOut) {
+      if (isTimedOut()) {
         throw new GlossaeError('E_PROVIDER_TIMEOUT', '模型请求超时', {
           details: { reason: 'totalTimeout', totalTimeoutMs },
         })
       }
       if (params.signal?.aborted) {
-        throw new DOMException('Aborted', 'AbortError')
+        throw createAbortError()
       }
       // 命中 redirect: 'error' 属于策略阻断重定向（Node/Undici 将原因放在 fetchErr.cause 中），
       // 立即失败避免向目标重复发送带认证头请求

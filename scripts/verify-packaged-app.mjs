@@ -11,7 +11,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 
 const repoRoot = process.cwd()
 const releaseDir = path.join(repoRoot, 'release')
@@ -95,6 +95,31 @@ if (target.platform === 'darwin') {
   ]) {
     assert(plistText.includes(requiredKey), `macOS Info.plist 缺少键: ${requiredKey}`)
   }
+
+  // 校验 macOS 应用包已完成签名并绑定 com.glossae.app 与 Info.plist（防止残留未重签的 Electron linker-signed 导致 TCC 辅助功能无法授权）
+  const codesignRes = spawnSync('codesign', ['-dvvv', target.appPath], {
+    encoding: 'utf8',
+  })
+  const codesignInfo = `${codesignRes.stdout ?? ''}\n${codesignRes.stderr ?? ''}`
+  assert(
+    codesignRes.status === 0,
+    `codesign 检查失败（exit=${codesignRes.status}）:\n${codesignInfo}`,
+  )
+  assert(
+    codesignInfo.includes('Identifier=com.glossae.app'),
+    `macOS 包签名 Identifier 异常（未绑定 com.glossae.app）:\n${codesignInfo}`,
+  )
+  assert(
+    !codesignInfo.includes('Info.plist=not bound'),
+    `macOS 包签名未绑定 Info.plist，将导致系统辅助功能权限无法正常授权:\n${codesignInfo}`,
+  )
+  const verifyRes = spawnSync('codesign', ['--verify', '--deep', '--strict', target.appPath], {
+    encoding: 'utf8',
+  })
+  assert(
+    verifyRes.status === 0,
+    `macOS 包 codesign 严格校验失败:\n${verifyRes.stdout ?? ''}\n${verifyRes.stderr ?? ''}`,
+  )
 } else if (target.platform === 'win32') {
   assert(ortOsEntries.includes('win32'), `onnxruntime-node 缺少 win32 二进制: ${ortOsEntries}`)
   assert(!ortOsEntries.includes('darwin'), `Windows 包中残留 darwin onnxruntime 二进制`)

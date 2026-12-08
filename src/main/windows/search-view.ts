@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import dns from 'node:dns/promises'
 import net from 'node:net'
 import { BrowserWindow, session, WebContentsView, type WebContents } from 'electron'
 import type { Rect, SearchState, SelectionSnapshot } from '@contracts/types'
-import { isBlockedIpAddress, isBlockedPrivateHost } from '../platform/page-fetch'
+import { isBlockedPrivateHost, normalizeHostname } from '../platform/page-fetch'
 import type { StructuredLogger } from '../services/logger'
 import { isSafeExternalUrl } from './manager'
+import { createSearchDnsHostGuard } from './search-dns-guard'
 
 /**
  * 搜索窗口内置 WebContentsView 控制器（M1b）：
@@ -57,18 +57,21 @@ export class SearchViewController {
     this.logger = options.logger
   }
 
+  private isAllowedHost(parsed: URL): boolean {
+    const host = normalizeHostname(parsed.hostname)
+    if (
+      this.allowLoopbackForTest &&
+      (host === '127.0.0.1' || host === 'localhost' || host === '::1')
+    ) {
+      return true
+    }
+    return !isBlockedPrivateHost(host)
+  }
+
   private isAllowedNavigationUrl(rawUrl: string): boolean {
     if (!isSafeExternalUrl(rawUrl)) return false
     try {
-      const parsed = new URL(rawUrl)
-      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-      if (
-        this.allowLoopbackForTest &&
-        (host === '127.0.0.1' || host === 'localhost' || host === '::1')
-      ) {
-        return true
-      }
-      return !isBlockedPrivateHost(host)
+      return this.isAllowedHost(new URL(rawUrl))
     } catch {
       return false
     }
@@ -92,14 +95,7 @@ export class SearchViewController {
       ) {
         return false
       }
-      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-      if (
-        this.allowLoopbackForTest &&
-        (host === '127.0.0.1' || host === 'localhost' || host === '::1')
-      ) {
-        return true
-      }
-      return !isBlockedPrivateHost(host)
+      return this.isAllowedHost(parsed)
     } catch {
       return false
     }
@@ -120,9 +116,9 @@ export class SearchViewController {
     })
     searchSession.setPermissionCheckHandler(() => false)
     // 阻断搜索视图内任意公网网页发起的本机/内网/云元数据子资源（fetch/XHR/WebSocket/img/script）与 DNS 解析绕过
-    // 仅缓存受限拦截结果，放行域名每次实时核验，且 DNS 失败采取保守阻断（fail-closed）
-    const blockedDnsCache = new Map<string, number>()
-    const BLOCKED_DNS_TTL_MS = 30_000
+    // 使用双栈三态 c-ares Resolver 守卫：任一协议栈超时或异常均 fail-closed 并触发切网自愈，且仅缓存明确受限 IP
+    const dnsGuard = createSearchDnsHostGuard()
+
     searchSession.webRequest.onBeforeRequest((details, callback) => {
       const delegate = activePolicyDelegate
       if (!delegate || !delegate.isAllowedSubresourceUrl(details.url)) {
@@ -133,7 +129,7 @@ export class SearchViewController {
         callback({ cancel: false })
         return
       }
-      let hostname = ''
+      let hostname: string
       try {
         const parsed = new URL(details.url)
         if (
@@ -145,10 +141,7 @@ export class SearchViewController {
           callback({ cancel: false })
           return
         }
-        hostname = parsed.hostname
-          .toLowerCase()
-          .replace(/^\[|\]$/g, '')
-          .replace(/\.+$/, '')
+        hostname = normalizeHostname(parsed.hostname)
       } catch {
         callback({ cancel: true })
         return
@@ -157,23 +150,13 @@ export class SearchViewController {
         callback({ cancel: false })
         return
       }
-      const now = Date.now()
-      const blockedUntil = blockedDnsCache.get(hostname)
-      if (blockedUntil !== undefined && blockedUntil > now) {
+      if (dnsGuard.isCachedBlocked(hostname)) {
         callback({ cancel: true })
         return
       }
-      void dns
-        .lookup(hostname, { all: true })
-        .then((records) => {
-          const blocked =
-            records.length === 0 || records.some((rec) => isBlockedIpAddress(rec.address))
-          if (blocked) {
-            if (blockedDnsCache.size > 512) blockedDnsCache.clear()
-            blockedDnsCache.set(hostname, Date.now() + BLOCKED_DNS_TTL_MS)
-          } else {
-            blockedDnsCache.delete(hostname)
-          }
+      void dnsGuard
+        .isHostBlocked(hostname)
+        .then((blocked) => {
           callback({ cancel: blocked })
         })
         .catch(() => {
@@ -223,8 +206,10 @@ export class SearchViewController {
   async loadUrl(win: BrowserWindow, url: string): Promise<void> {
     if (!this.isAllowedNavigationUrl(url)) {
       this.overlayMode = true
+      this.bottomInset = 0
       this.syncBounds()
-      this.onStatePatch({ loading: false, failed: true, reason: 'load', url, lastUrl: url })
+      // 拒绝受限或非法地址时保留上一次合法 lastUrl，避免污染外部打开或重试目标
+      this.onStatePatch({ loading: false, failed: true, reason: 'load' })
       return
     }
     const view = this.attachToWindow(win)
@@ -263,6 +248,7 @@ export class SearchViewController {
       case 'back':
         if (wc.navigationHistory.canGoBack()) {
           this.overlayMode = false
+          this.bottomInset = 0
           this.syncBounds()
           wc.navigationHistory.goBack()
         }
@@ -270,12 +256,14 @@ export class SearchViewController {
       case 'forward':
         if (wc.navigationHistory.canGoForward()) {
           this.overlayMode = false
+          this.bottomInset = 0
           this.syncBounds()
           wc.navigationHistory.goForward()
         }
         break
       case 'reload': {
         this.overlayMode = false
+        this.bottomInset = 0
         this.syncBounds()
         const currentUrl = wc.getURL()
         if (!isSafeExternalUrl(currentUrl) && this.lastAttemptedUrl && this.attachedWindow) {
@@ -409,10 +397,18 @@ export class SearchViewController {
     })
 
     wc.on('did-navigate', () => {
+      if (this.bottomInset !== 0) {
+        this.bottomInset = 0
+        this.syncBounds()
+      }
       syncNavigationMeta()
     })
 
-    wc.on('did-navigate-in-page', () => {
+    wc.on('did-navigate-in-page', (_event, _url, isMainFrame) => {
+      if (isMainFrame && this.bottomInset !== 0) {
+        this.bottomInset = 0
+        this.syncBounds()
+      }
       syncNavigationMeta()
     })
 
@@ -423,12 +419,15 @@ export class SearchViewController {
     wc.on('did-fail-load', (_event, errorCode, _errorDesc, validatedUrl, isMainFrame) => {
       if (this.view?.webContents !== wc || !isMainFrame || errorCode === -3) return
       this.overlayMode = true
+      this.bottomInset = 0
       this.syncBounds()
+      const safeFailedUrl =
+        validatedUrl && this.isAllowedNavigationUrl(validatedUrl) ? validatedUrl : ''
       this.onStatePatch({
         loading: false,
         failed: true,
         reason: 'load',
-        ...(validatedUrl ? { url: validatedUrl, lastUrl: validatedUrl } : {}),
+        ...(safeFailedUrl ? { url: safeFailedUrl, lastUrl: safeFailedUrl } : {}),
       })
       this.logger?.warn('search', {
         code: 'E_NETWORK_UNAVAILABLE',
@@ -439,6 +438,7 @@ export class SearchViewController {
     wc.on('render-process-gone', () => {
       if (this.view?.webContents !== wc) return
       this.overlayMode = true
+      this.bottomInset = 0
       this.syncBounds()
       this.onStatePatch({
         loading: false,
@@ -479,14 +479,17 @@ export class SearchViewController {
             code: `(() => {
           const sel = window.getSelection();
           if (!sel || sel.isCollapsed) return null;
-          const text = sel.toString().trim();
-          if (!text) return null;
+          const rawText = sel.toString().trim();
+          if (!rawText) return null;
+          // 隔离世界内截断超长选区与标题，防止恶意外部页面制造千万级字符引发主进程内存尖峰
+          const text = rawText.length > 100000 ? rawText.slice(0, 100000) : rawText;
           const range = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
           const rect = range ? range.getBoundingClientRect() : null;
+          const rawTitle = document.title || '';
           return {
             text,
             rect: rect ? { x: rect.left, y: rect.top, width: rect.width, height: rect.height } : null,
-            title: document.title || '',
+            title: rawTitle.length > 512 ? rawTitle.slice(0, 512) : rawTitle,
             url: location.href || '',
           };
         })()`,

@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { GlossaeError, getErrorMessage } from '@contracts/errors'
 import type { ModelUsageStats } from '@contracts/types'
 import {
   applyUsageFailure,
@@ -7,7 +8,7 @@ import {
   createEmptyModelUsageStats,
 } from '@core/routing/index'
 import type { StructuredLogger } from './logger'
-import { atomicWriteFileSync } from '../storage/jsonl-store'
+import { atomicWriteFileSync, backupCorruptFileSync } from '../storage/jsonl-store'
 
 /**
  * 模型使用量统计持久化单一权威（<userData>/model-usage.json）：
@@ -60,14 +61,11 @@ function isSafeProfileKey(id: string): boolean {
   return id.length > 0 && id.length <= 128 && !FORBIDDEN_PROTO_KEYS.has(id)
 }
 
-function createNullProtoMap(): Record<string, ModelUsageStats> {
-  return Object.create(null) as Record<string, ModelUsageStats>
-}
-
 export class ModelUsageService {
   private readonly filePath: string
   private readonly logger?: StructuredLogger
-  private byProfile: Record<string, ModelUsageStats> = createNullProtoMap()
+  private byProfile = new Map<string, ModelUsageStats>()
+  private loadReadOnly = false
 
   constructor(options: ModelUsageServiceOptions) {
     this.filePath = path.join(options.userDataDir, USAGE_FILE_NAME)
@@ -77,18 +75,14 @@ export class ModelUsageService {
 
   getAll(): Record<string, ModelUsageStats> {
     const copy: Record<string, ModelUsageStats> = {}
-    for (const [id, stats] of Object.entries(this.byProfile)) {
-      if (!isSafeProfileKey(id)) continue
+    for (const [id, stats] of this.byProfile.entries()) {
       copy[id] = { ...stats }
     }
     return copy
   }
 
   getForProfile(profileId: string): ModelUsageStats {
-    if (!isSafeProfileKey(profileId)) {
-      return createEmptyModelUsageStats(profileId)
-    }
-    const existing = this.byProfile[profileId]
+    const existing = this.byProfile.get(profileId)
     return existing ? { ...existing } : createEmptyModelUsageStats(profileId)
   }
 
@@ -99,23 +93,14 @@ export class ModelUsageService {
     totalTokens?: number
     estimated: boolean
   }): ModelUsageStats {
-    if (!isSafeProfileKey(params.profileId)) {
-      return createEmptyModelUsageStats(params.profileId)
-    }
-    const prev = this.byProfile[params.profileId]
-    const next = applyUsageSuccess(prev, params.profileId, {
-      promptTokens: params.promptTokens,
-      completionTokens: params.completionTokens,
-      ...(params.totalTokens !== undefined ? { totalTokens: params.totalTokens } : {}),
-      estimated: params.estimated,
-    })
-    this.byProfile[params.profileId] = next
-    if (!this.saveToDisk()) {
-      if (prev) this.byProfile[params.profileId] = prev
-      else delete this.byProfile[params.profileId]
-      return prev ? { ...prev } : createEmptyModelUsageStats(params.profileId)
-    }
-    return { ...next }
+    return this.mutateProfile(params.profileId, (prev) =>
+      applyUsageSuccess(prev, params.profileId, {
+        promptTokens: params.promptTokens,
+        completionTokens: params.completionTokens,
+        ...(params.totalTokens !== undefined ? { totalTokens: params.totalTokens } : {}),
+        estimated: params.estimated,
+      }),
+    )
   }
 
   recordFailure(params: {
@@ -125,97 +110,95 @@ export class ModelUsageService {
     totalTokens?: number
     estimated?: boolean
   }): ModelUsageStats {
-    if (!isSafeProfileKey(params.profileId)) {
-      return createEmptyModelUsageStats(params.profileId)
-    }
-    const prev = this.byProfile[params.profileId]
-    const next = applyUsageFailure(prev, params.profileId, {
-      ...(params.promptTokens !== undefined ? { promptTokens: params.promptTokens } : {}),
-      ...(params.completionTokens !== undefined
-        ? { completionTokens: params.completionTokens }
-        : {}),
-      ...(params.totalTokens !== undefined ? { totalTokens: params.totalTokens } : {}),
-      ...(params.estimated !== undefined ? { estimated: params.estimated } : {}),
-    })
-    this.byProfile[params.profileId] = next
-    if (!this.saveToDisk()) {
-      if (prev) this.byProfile[params.profileId] = prev
-      else delete this.byProfile[params.profileId]
-      return prev ? { ...prev } : createEmptyModelUsageStats(params.profileId)
-    }
-    return { ...next }
+    return this.mutateProfile(params.profileId, (prev) =>
+      applyUsageFailure(prev, params.profileId, {
+        ...(params.promptTokens !== undefined ? { promptTokens: params.promptTokens } : {}),
+        ...(params.completionTokens !== undefined
+          ? { completionTokens: params.completionTokens }
+          : {}),
+        ...(params.totalTokens !== undefined ? { totalTokens: params.totalTokens } : {}),
+        ...(params.estimated !== undefined ? { estimated: params.estimated } : {}),
+      }),
+    )
   }
 
   resetProfile(profileId: string): ModelUsageStats {
-    if (!isSafeProfileKey(profileId)) {
-      return createEmptyModelUsageStats(profileId)
-    }
-    const prev = this.byProfile[profileId]
-    const empty = createEmptyModelUsageStats(profileId)
-    this.byProfile[profileId] = empty
-    if (!this.saveToDisk()) {
-      if (prev) this.byProfile[profileId] = prev
-      else delete this.byProfile[profileId]
-      return prev ? { ...prev } : createEmptyModelUsageStats(profileId)
-    }
-    return { ...empty }
+    return this.mutateProfile(profileId, () => createEmptyModelUsageStats(profileId), true)
   }
 
   resetAll(): ModelUsageStats {
-    const prev = this.byProfile
-    this.byProfile = createNullProtoMap()
+    const prev = new Map(this.byProfile)
+    this.byProfile.clear()
     if (!this.saveToDisk()) {
       this.byProfile = prev
-      const entries = Object.values(prev)
-      let latestUsedAt: string | null = null
-      for (const s of entries) {
-        if (s.lastUsedAt && (!latestUsedAt || s.lastUsedAt > latestUsedAt)) {
-          latestUsedAt = s.lastUsedAt
-        }
-      }
-      return {
-        ...createEmptyModelUsageStats('__global__'),
-        totalRequests: entries.reduce((sum, s) => sum + s.totalRequests, 0),
-        successRequests: entries.reduce((sum, s) => sum + s.successRequests, 0),
-        failedRequests: entries.reduce((sum, s) => sum + s.failedRequests, 0),
-        promptTokens: entries.reduce((sum, s) => sum + s.promptTokens, 0),
-        completionTokens: entries.reduce((sum, s) => sum + s.completionTokens, 0),
-        totalTokens: entries.reduce((sum, s) => sum + s.totalTokens, 0),
-        hasEstimatedTokens: entries.some((s) => s.hasEstimatedTokens),
-        lastUsedAt: latestUsedAt,
-      }
+      throw new GlossaeError('E_STORE_CORRUPT', '清零模型使用量统计失败，请检查本地存储空间与权限')
     }
     return createEmptyModelUsageStats('__global__')
   }
 
   pruneUnknownProfiles(validProfileIds: ReadonlySet<string>): void {
     const removed: Array<[string, ModelUsageStats]> = []
-    for (const id of Object.keys(this.byProfile)) {
+    for (const [id, stats] of this.byProfile.entries()) {
       if (!validProfileIds.has(id)) {
-        removed.push([id, this.byProfile[id]!])
-        delete this.byProfile[id]
+        removed.push([id, stats])
+        this.byProfile.delete(id)
       }
     }
     if (removed.length > 0 && !this.saveToDisk()) {
       for (const [id, stats] of removed) {
-        this.byProfile[id] = stats
+        this.byProfile.set(id, stats)
       }
     }
   }
 
+  private mutateProfile(
+    profileId: string,
+    buildNext: (prev: ModelUsageStats | undefined) => ModelUsageStats,
+    throwOnPersistFailure = false,
+  ): ModelUsageStats {
+    if (!isSafeProfileKey(profileId)) {
+      return createEmptyModelUsageStats(profileId)
+    }
+    const prev = this.byProfile.get(profileId)
+    const next = buildNext(prev)
+    this.byProfile.set(profileId, next)
+    if (!this.saveToDisk()) {
+      if (prev) this.byProfile.set(profileId, prev)
+      else this.byProfile.delete(profileId)
+      if (throwOnPersistFailure) {
+        throw new GlossaeError(
+          'E_STORE_CORRUPT',
+          '保存模型使用量统计失败，请检查本地存储空间与权限',
+        )
+      }
+      return prev ? { ...prev } : createEmptyModelUsageStats(profileId)
+    }
+    return { ...next }
+  }
+
   private loadFromDisk(): void {
     if (!fs.existsSync(this.filePath)) {
-      this.byProfile = createNullProtoMap()
+      this.byProfile = new Map()
+      return
+    }
+    let raw: string
+    try {
+      raw = fs.readFileSync(this.filePath, 'utf8')
+    } catch (err) {
+      this.loadReadOnly = true
+      this.byProfile = new Map()
+      this.logger?.warn('usage', {
+        message: `读取 model-usage.json 遭遇文件系统异常，已启用只读保护防止覆写历史用量: ${getErrorMessage(err)}`,
+      })
       return
     }
     try {
-      const raw = fs.readFileSync(this.filePath, 'utf8')
       const parsed = JSON.parse(raw) as Partial<PersistedUsageFile>
-      const loaded = createNullProtoMap()
+      const loaded = new Map<string, ModelUsageStats>()
       if (parsed.byProfile && typeof parsed.byProfile === 'object') {
         for (const [id, entry] of Object.entries(parsed.byProfile)) {
           if (isSafeProfileKey(id) && isValidUsageRecord(entry)) {
-            loaded[id] = {
+            loaded.set(id, {
               profileId: entry.profileId!,
               totalRequests: entry.totalRequests!,
               successRequests: entry.successRequests!,
@@ -225,31 +208,33 @@ export class ModelUsageService {
               totalTokens: entry.totalTokens!,
               hasEstimatedTokens: Boolean(entry.hasEstimatedTokens),
               lastUsedAt: typeof entry.lastUsedAt === 'string' ? entry.lastUsedAt : null,
-            }
+            })
           }
         }
       }
       this.byProfile = loaded
     } catch {
-      try {
-        const ts = new Date().toISOString().replace(/[:.]/g, '-')
-        const backupPath = path.join(path.dirname(this.filePath), `model-usage.corrupt-${ts}.json`)
-        fs.copyFileSync(this.filePath, backupPath)
-      } catch {
-        // 忽略备份失败
+      const backedUp = backupCorruptFileSync(this.filePath, 'model-usage')
+      if (!backedUp) {
+        this.loadReadOnly = true
       }
-      this.byProfile = createNullProtoMap()
+      this.byProfile = new Map()
       this.logger?.warn('usage', {
-        message: 'model-usage.json 解析失败，已备份原文件并回退为空统计',
+        message: backedUp
+          ? 'model-usage.json 解析失败，已备份原文件并回退为空统计'
+          : 'model-usage.json 解析失败且备份受阻，已启用只读保护并保留原文件',
       })
     }
   }
 
   private saveToDisk(): boolean {
+    if (this.loadReadOnly) {
+      return false
+    }
     try {
       const payload: PersistedUsageFile = {
         version: 1,
-        byProfile: this.byProfile,
+        byProfile: this.getAll(),
       }
       atomicWriteFileSync(this.filePath, `${JSON.stringify(payload, null, 2)}\n`)
       return true

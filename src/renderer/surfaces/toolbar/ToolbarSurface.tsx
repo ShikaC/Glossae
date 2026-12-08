@@ -1,14 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { extractUrlFromSelection, pickEffectiveSearchEngine } from '@contracts/facade'
-import type {
-  AppError,
-  ContextSnapshot,
-  ModelActionId,
-  RuntimeConfigView,
-  SelectionSnapshot,
-} from '@contracts/types'
-import { getMessages } from '@renderer/i18n/index'
-import { useDocumentTheme } from '@renderer/theme'
+import type { AppError, ContextSnapshot, ModelActionId, SelectionSnapshot } from '@contracts/types'
+import { useRuntimeConfig } from '@renderer/hooks/useRuntimeConfig'
+import { isImeComposing } from '@renderer/utils/keyboard'
 import styles from './ToolbarSurface.module.css'
 
 type SearchMenuMode = 'first-time' | 'switch' | null
@@ -21,7 +15,7 @@ type SearchMenuMode = 'first-time' | 'switch' | null
  * - 点击外部透明区域或按 Esc 发送 toolbar:dismiss；收到 toolbar:hide 清空临时展示状态
  */
 export function ToolbarSurface() {
-  const [config, setConfig] = useState<RuntimeConfigView | null>(null)
+  const { config, isZh } = useRuntimeConfig({ transparent: true })
   const [selection, setSelection] = useState<SelectionSnapshot | null>(null)
   const [context, setContext] = useState<ContextSnapshot | null>(null)
   const [searchMenuMode, setSearchMenuMode] = useState<SearchMenuMode>(null)
@@ -37,6 +31,14 @@ export function ToolbarSurface() {
       searchHoverCloseTimerRef.current = null
     }
   }
+  const submittingRef = useRef(false)
+  const copyDismissTimerRef = useRef<number | null>(null)
+  const clearCopyDismissTimer = () => {
+    if (copyDismissTimerRef.current !== null) {
+      window.clearTimeout(copyDismissTimerRef.current)
+      copyDismissTimerRef.current = null
+    }
+  }
 
   const scheduleSearchHoverClose = () => {
     cancelSearchHoverClose()
@@ -47,22 +49,10 @@ export function ToolbarSurface() {
   }
 
   useEffect(() => {
-    document.documentElement.dataset.transparent = 'true'
-    let active = true
-
-    void window.glossae
-      .invoke('app:getRuntimeConfig')
-      .then((view) => {
-        if (active) setConfig(view)
-      })
-      .catch(() => undefined)
-
-    const unsubConfig = window.glossae.on('app:runtimeConfigChanged', (next) => {
-      setConfig(next)
-    })
-
     const unsubSelection = window.glossae.on('selection:changed', (snap) => {
       selectionIdRef.current = snap.id
+      submittingRef.current = false
+      clearCopyDismissTimer()
       setSelection(snap)
       setContext(null)
       setSearchMenuMode(null)
@@ -71,6 +61,7 @@ export function ToolbarSurface() {
     })
 
     const unsubContext = window.glossae.on('context:changed', (ctx) => {
+      if (!selectionIdRef.current) return
       setContext(ctx)
     })
 
@@ -79,6 +70,8 @@ export function ToolbarSurface() {
         return
       }
       selectionIdRef.current = null
+      submittingRef.current = false
+      clearCopyDismissTimer()
       setSelection((prev) => (prev?.id === selectionId ? null : prev))
       setContext(null)
       setSearchMenuMode(null)
@@ -86,31 +79,20 @@ export function ToolbarSurface() {
     })
 
     return () => {
-      active = false
+      clearCopyDismissTimer()
       if (searchHoverCloseTimerRef.current !== null) {
         window.clearTimeout(searchHoverCloseTimerRef.current)
         searchHoverCloseTimerRef.current = null
       }
-      delete document.documentElement.dataset.transparent
-      unsubConfig()
       unsubSelection()
       unsubContext()
       unsubHide()
     }
   }, [])
 
-  const { locale } = useMemo(() => getMessages(config?.language ?? 'system'), [config?.language])
-  const isZh = locale === 'zh-CN'
-
-  useDocumentTheme(config?.theme)
-
-  useEffect(() => {
-    document.documentElement.lang = locale
-  }, [locale])
-
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return
+      if (isImeComposing(e)) return
       if (e.key === 'Escape' && selection) {
         void window.glossae.invoke('toolbar:dismiss', { selectionId: selection.id })
       }
@@ -138,35 +120,43 @@ export function ToolbarSurface() {
   }, [config])
 
   async function handleRunAction(actionId: ModelActionId): Promise<void> {
-    if (!selection || !l0Ready) return
+    if (!selection || !l0Ready || submittingRef.current) return
+    const targetSelectionId = selection.id
     if (!hasModel) {
-      await window.glossae.invoke('settings:open', { section: 'model' })
+      await window.glossae.invoke('settings:open', { section: 'model' }).catch(() => undefined)
       return
     }
+    submittingRef.current = true
     setSearchMenuMode(null)
     setErrorText(null)
     try {
       await window.glossae.invoke('toolbar:run', {
         actionId,
-        selectionId: selection.id,
+        selectionId: targetSelectionId,
       })
     } catch (err) {
+      if (selectionIdRef.current !== targetSelectionId) return
+      submittingRef.current = false
       const appErr = err as AppError
       setErrorText(appErr.message || (isZh ? '请求启动失败' : 'Failed to start request'))
     }
   }
 
   async function invokeSearch(engineId?: string): Promise<void> {
-    if (!selection || !l0Ready) return
+    if (!selection || !l0Ready || submittingRef.current) return
+    const targetSelectionId = selection.id
+    submittingRef.current = true
     setSearchMenuMode(null)
     setErrorText(null)
     try {
       await window.glossae.invoke('search:open', {
         query: l0Text,
         ...(engineId !== undefined ? { engineId } : {}),
-        selectionId: selection.id,
+        selectionId: targetSelectionId,
       })
     } catch (err) {
+      if (selectionIdRef.current !== targetSelectionId) return
+      submittingRef.current = false
       const appErr = err as AppError
       setErrorText(appErr.message || (isZh ? '搜索启动失败' : 'Failed to open search'))
     }
@@ -223,12 +213,25 @@ export function ToolbarSurface() {
 
   async function handleCopy(): Promise<void> {
     if (!selection) return
+    const targetSelectionId = selection.id
     const textToCopy = context?.selection ?? selection.text
-    await window.glossae.invoke('clipboard:writeText', { text: textToCopy })
-    setCopiedNotice(true)
-    window.setTimeout(() => {
-      void window.glossae.invoke('toolbar:dismiss', { selectionId: selection.id })
-    }, 450)
+    try {
+      await window.glossae.invoke('clipboard:writeText', { text: textToCopy })
+      if (selectionIdRef.current !== targetSelectionId) return
+      setCopiedNotice(true)
+      clearCopyDismissTimer()
+      copyDismissTimerRef.current = window.setTimeout(() => {
+        copyDismissTimerRef.current = null
+        if (selectionIdRef.current !== targetSelectionId) return
+        void window.glossae
+          .invoke('toolbar:dismiss', { selectionId: targetSelectionId })
+          .catch(() => undefined)
+      }, 450)
+    } catch (err) {
+      if (selectionIdRef.current !== targetSelectionId) return
+      const appErr = err as AppError
+      setErrorText(appErr.message || (isZh ? '复制失败' : 'Copy failed'))
+    }
   }
 
   if (!selection) {

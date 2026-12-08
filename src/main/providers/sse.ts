@@ -36,6 +36,22 @@ export async function* parseSseStream(
       ? Date.now() + options.firstChunkTimeoutMs
       : null
 
+  const applySseLine = (rawLine: string): void => {
+    if (rawLine.startsWith('event:')) {
+      currentEvent = rawLine.slice(6).trim()
+    } else if (rawLine.startsWith('data:')) {
+      const val = rawLine.slice(5)
+      const normalizedVal = val.startsWith(' ') ? val.slice(1) : val
+      dataChars += normalizedVal.length
+      if (dataChars > MAX_SSE_BUFFER_BYTES) {
+        throw new GlossaeError('E_PROVIDER_BAD_REQUEST', 'SSE 单事件数据体积超出安全上限', {
+          retryable: false,
+        })
+      }
+      dataLines.push(normalizedVal)
+    }
+  }
+
   const flushEvent = (): SseEvent | null => {
     if (dataLines.length === 0) {
       currentEvent = undefined
@@ -50,6 +66,13 @@ export async function* parseSseStream(
     dataLines = []
     dataChars = 0
     return payload
+  }
+
+  const markFirstEventIfNeeded = (evt: SseEvent): void => {
+    if (!receivedFirstEvent && (!options?.isMeaningfulEvent || options.isMeaningfulEvent(evt))) {
+      receivedFirstEvent = true
+      options?.onFirstChunk?.()
+    }
   }
 
   try {
@@ -98,29 +121,12 @@ export async function* parseSseStream(
         if (line === '') {
           const evt = flushEvent()
           if (evt) {
-            if (
-              !receivedFirstEvent &&
-              (!options?.isMeaningfulEvent || options.isMeaningfulEvent(evt))
-            ) {
-              receivedFirstEvent = true
-              options?.onFirstChunk?.()
-            }
+            markFirstEventIfNeeded(evt)
             yield evt
           }
-        } else if (line.startsWith(':')) {
+        } else if (!line.startsWith(':')) {
           // 忽略 SSE 注释行（心跳不视为有效首事件）
-        } else if (line.startsWith('event:')) {
-          currentEvent = line.slice(6).trim()
-        } else if (line.startsWith('data:')) {
-          const val = line.slice(5)
-          const normalizedVal = val.startsWith(' ') ? val.slice(1) : val
-          dataChars += normalizedVal.length
-          if (dataChars > MAX_SSE_BUFFER_BYTES) {
-            throw new GlossaeError('E_PROVIDER_BAD_REQUEST', 'SSE 单事件数据体积超出安全上限', {
-              retryable: false,
-            })
-          }
-          dataLines.push(normalizedVal)
+          applySseLine(line)
         }
 
         newlineIdx = buffer.indexOf('\n')
@@ -136,30 +142,12 @@ export async function* parseSseStream(
     const tail = (buffer + decoder.decode()).replace(/\r\n/g, '\n').replace(/\r/g, '\n')
     if (tail.trim()) {
       for (const rawLine of tail.split('\n')) {
-        if (rawLine.startsWith('event:')) {
-          currentEvent = rawLine.slice(6).trim()
-        } else if (rawLine.startsWith('data:')) {
-          const val = rawLine.slice(5)
-          const normalizedVal = val.startsWith(' ') ? val.slice(1) : val
-          dataChars += normalizedVal.length
-          if (dataChars > MAX_SSE_BUFFER_BYTES) {
-            throw new GlossaeError('E_PROVIDER_BAD_REQUEST', 'SSE 单事件数据体积超出安全上限', {
-              retryable: false,
-            })
-          }
-          dataLines.push(normalizedVal)
-        }
+        applySseLine(rawLine)
       }
     }
     const lastEvt = flushEvent()
     if (lastEvt) {
-      if (
-        !receivedFirstEvent &&
-        (!options?.isMeaningfulEvent || options.isMeaningfulEvent(lastEvt))
-      ) {
-        receivedFirstEvent = true
-        options?.onFirstChunk?.()
-      }
+      markFirstEventIfNeeded(lastEvt)
       yield lastEvt
     }
   } finally {

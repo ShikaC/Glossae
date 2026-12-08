@@ -28,14 +28,6 @@ export type IpcInvokeHandler<C extends InvokeChannel> = (
   ctx: IpcSenderContext,
 ) => Promise<IpcInvokeMap[C]['res']> | IpcInvokeMap[C]['res']
 
-/**
- * 用于跨越 Electron IPC 边界无损传递 AppError 的序列化信封。
- */
-export interface IpcErrorEnvelope {
-  __glossaeIpcError: true
-  error: AppError
-}
-
 export type IpcWireResult<T> = { ok: true; data: T } | { ok: false; error: AppError }
 
 type ErasedIpcHandler = (payload: unknown, ctx: IpcSenderContext) => Promise<unknown> | unknown
@@ -87,7 +79,7 @@ export class IpcRouter {
     if (
       sender.surface === 'capture' &&
       CAPTURE_TOOLBAR_ONLY_INVOKES.includes(channel) &&
-      sender.isActiveCaptureOwner === false
+      sender.isActiveCaptureOwner !== true
     ) {
       return {
         ok: false,

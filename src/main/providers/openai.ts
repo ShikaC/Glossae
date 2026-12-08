@@ -1,4 +1,4 @@
-import { createAppError, GlossaeError } from '@contracts/errors'
+import { GlossaeError } from '@contracts/errors'
 import type {
   ProviderDelta,
   ProviderPort,
@@ -7,20 +7,22 @@ import type {
 } from '@core/ports/index'
 import type { ModelProfile } from '@core/routing/index'
 import {
+  assertSafeProviderUrl,
   buildClientRoutingHeaders,
   DEFAULT_HTTP_OPTIONS,
   fetchWithRetryAndTimeout,
   mapHttpStatusToGlossaeError,
+  mapProviderBodyError,
   MAX_PROVIDER_ERROR_BYTES,
   MAX_PROVIDER_JSON_BYTES,
   readBoundedResponseJson,
   readBoundedResponseText,
+  requireProfileApiKey,
+  runProviderConnectionTest,
   stripTrailingSlashes,
   type ProviderHttpOptions,
 } from './http'
 import { FirstTokenTimeoutError, parseSseStream } from './sse'
-import { assertSafeServiceBaseUrlAsync } from '../platform/page-fetch'
-import { sanitizeLogMessage } from '../services/logger'
 
 /**
  * OpenAI 兼容协议适配器：
@@ -160,13 +162,8 @@ export class OpenAiCompatibleProvider implements ProviderPort {
   }
 
   async *stream(request: ProviderRequest, signal: AbortSignal): AsyncIterable<ProviderDelta> {
-    const apiKey = this.requireApiKey(request.profile)
-    const isCustomFetch = Boolean(
-      this.httpOptions?.fetchImpl && this.httpOptions.fetchImpl !== globalThis.fetch,
-    )
-    await assertSafeServiceBaseUrlAsync(request.profile.baseUrl, 'E_MODEL_PROFILE_INVALID', {
-      skipDnsLookup: isCustomFetch,
-    })
+    const apiKey = requireProfileApiKey(this.getApiKey, request.profile)
+    await assertSafeProviderUrl(request.profile.baseUrl, this.httpOptions)
     const url = `${stripTrailingSlashes(request.profile.baseUrl)}/chat/completions`
     const firstTokenTimeoutMs =
       this.httpOptions?.firstTokenTimeoutMs ?? DEFAULT_HTTP_OPTIONS.firstTokenTimeoutMs
@@ -230,6 +227,14 @@ export class OpenAiCompatibleProvider implements ProviderPort {
           () => '',
         )
         clearTotalTimeout()
+        if (signal.aborted) {
+          return
+        }
+        if (isTimedOut()) {
+          throw new GlossaeError('E_PROVIDER_TIMEOUT', '模型错误响应读取总耗时超时', {
+            retryable: true,
+          })
+        }
 
         // 优先检测非标准 thinking 字段拒绝（含 400 / 422），避免错误体回显整段请求 JSON 时误关 jsonMode 或 stream_options
         if (
@@ -287,24 +292,27 @@ export class OpenAiCompatibleProvider implements ProviderPort {
             usage?: OpenAiUsage | null
           }>(response, MAX_PROVIDER_JSON_BYTES)
           if (json.error) {
-            throw mapOpenAiBodyError(json.error)
+            throw mapProviderBodyError(json.error)
           }
           const firstChoice = json.choices?.[0]
           const msg = firstChoice?.message
           const reasoning = msg?.reasoning_content ?? msg?.reasoning
-          let emittedAny = false
+          let emittedText = false
           if (typeof reasoning === 'string' && reasoning.length > 0) {
-            emittedAny = true
             yield { type: 'reasoning', text: reasoning }
           }
           if (typeof msg?.content === 'string' && msg.content.length > 0) {
-            emittedAny = true
+            emittedText = true
             yield { type: 'text', text: msg.content }
           }
-          if (!emittedAny) {
-            throw new GlossaeError('E_PROVIDER_TIMEOUT', '模型非流式响应内容为空，请重试', {
-              retryable: true,
-            })
+          if (!emittedText) {
+            throw new GlossaeError(
+              'E_PROVIDER_TIMEOUT',
+              firstChoice?.finish_reason === 'length'
+                ? '模型非流式输出在思考阶段耗尽长度限制且未生成正文，请重试或提高最大输出上限'
+                : '模型非流式响应正文为空，请重试',
+              { retryable: true },
+            )
           }
           const usageDelta = extractOpenAiUsageDelta(json.usage)
           if (usageDelta) {
@@ -365,6 +373,15 @@ export class OpenAiCompatibleProvider implements ProviderPort {
           }
           if (sse.data === '[DONE]') {
             sawDoneMarker = true
+            if (!emittedText) {
+              throw new GlossaeError(
+                'E_PROVIDER_TIMEOUT',
+                lastFinishReason === 'length'
+                  ? '模型思考或输出已达上限，未返回正文内容，请重试'
+                  : '模型流式响应未返回有效正文内容，请重试',
+                { retryable: true },
+              )
+            }
             yield { type: 'done' }
             return
           }
@@ -377,15 +394,15 @@ export class OpenAiCompatibleProvider implements ProviderPort {
             }
           } catch {
             if (sse.event === 'error') {
-              throw mapOpenAiBodyError(sse.data)
+              throw mapProviderBodyError(sse.data)
             }
             continue
           }
           if (chunk.error) {
-            throw mapOpenAiBodyError(chunk.error)
+            throw mapProviderBodyError(chunk.error)
           }
           if (sse.event === 'error') {
-            throw mapOpenAiBodyError({
+            throw mapProviderBodyError({
               message: chunk.message ?? sse.data,
               type: chunk.type,
               code: chunk.code,
@@ -429,6 +446,15 @@ export class OpenAiCompatibleProvider implements ProviderPort {
             { retryable: true },
           )
         }
+        if (!emittedText) {
+          throw new GlossaeError(
+            'E_PROVIDER_TIMEOUT',
+            lastFinishReason === 'length'
+              ? '模型思考或输出已达上限，未返回正文内容，请重试'
+              : '模型流式响应未返回有效正文内容，请重试',
+            { retryable: true },
+          )
+        }
         yield { type: 'done' }
         return
       } catch (err) {
@@ -451,13 +477,8 @@ export class OpenAiCompatibleProvider implements ProviderPort {
   }
 
   async listModels(profile: ModelProfile, apiKeyOverride?: string): Promise<string[]> {
-    const apiKey = apiKeyOverride?.trim() || this.requireApiKey(profile)
-    const isCustomFetch = Boolean(
-      this.httpOptions?.fetchImpl && this.httpOptions.fetchImpl !== globalThis.fetch,
-    )
-    await assertSafeServiceBaseUrlAsync(profile.baseUrl, 'E_MODEL_PROFILE_INVALID', {
-      skipDnsLookup: isCustomFetch,
-    })
+    const apiKey = apiKeyOverride?.trim() || requireProfileApiKey(this.getApiKey, profile)
+    await assertSafeProviderUrl(profile.baseUrl, this.httpOptions)
     const url = `${stripTrailingSlashes(profile.baseUrl)}/models`
     const { response, clearTotalTimeout, isTimedOut } = await fetchWithRetryAndTimeout({
       url,
@@ -523,58 +544,7 @@ export class OpenAiCompatibleProvider implements ProviderPort {
     }
   }
 
-  async test(profile: ModelProfile): Promise<ProviderTestResult> {
-    const startedAt = Date.now()
-    try {
-      const models = await this.listModels(profile)
-      return {
-        ok: true,
-        latencyMs: Date.now() - startedAt,
-        models,
-      }
-    } catch (err) {
-      const appError =
-        err instanceof GlossaeError
-          ? err.appError
-          : createAppError(
-              'E_PROVIDER_TIMEOUT',
-              err instanceof Error ? err.message : '连接测试失败',
-            )
-      return {
-        ok: false,
-        latencyMs: Date.now() - startedAt,
-        error: appError,
-      }
-    }
+  test(profile: ModelProfile): Promise<ProviderTestResult> {
+    return runProviderConnectionTest((p) => this.listModels(p), profile)
   }
-
-  private requireApiKey(profile: ModelProfile): string {
-    const key = this.getApiKey(profile.id)
-    if (!key) {
-      throw new GlossaeError('E_PROVIDER_AUTH', '当前模型档案尚未配置 API 密钥')
-    }
-    return key
-  }
-}
-
-function mapOpenAiBodyError(
-  rawErr: { message?: string; type?: string; code?: string | number } | string,
-): GlossaeError {
-  if (typeof rawErr === 'string') {
-    const msg = sanitizeLogMessage(rawErr.trim() || '模型响应返回错误').slice(0, 180)
-    return new GlossaeError('E_PROVIDER_BAD_REQUEST', msg, { retryable: false })
-  }
-  const msg = sanitizeLogMessage(rawErr.message?.trim() || '模型响应返回错误').slice(0, 180)
-  const codeStr = String(rawErr.code ?? '').toLowerCase()
-  const typeStr = String(rawErr.type ?? '').toLowerCase()
-  if (typeStr === 'rate_limit_error' || codeStr === '429' || codeStr === 'rate_limit_exceeded') {
-    return new GlossaeError('E_PROVIDER_RATE_LIMIT', msg, { retryable: true })
-  }
-  if (codeStr === 'context_length_exceeded' || typeStr === 'context_length_exceeded') {
-    return new GlossaeError('E_CONTEXT_TOO_LARGE', msg, { retryable: false })
-  }
-  if (codeStr === '401' || codeStr === '403' || typeStr === 'authentication_error') {
-    return new GlossaeError('E_PROVIDER_AUTH', msg, { retryable: false })
-  }
-  return new GlossaeError('E_PROVIDER_BAD_REQUEST', msg, { retryable: false })
 }

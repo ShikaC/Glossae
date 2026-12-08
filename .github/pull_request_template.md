@@ -4,7 +4,7 @@
 
 ## 关联规格
 
-- 关联 `PROJECT-SPEC.md` 章节：
+- 关联 `docs/PROJECT-SPEC.md` 章节：
 - 关联 issue：
 
 ## 验证

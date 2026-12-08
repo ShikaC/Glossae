@@ -1,5 +1,6 @@
 import type { ModelActionId } from '../actions/index'
 import type { AnswerPayload } from '../answer/index'
+import { truncateByCodePoints } from '../context/index'
 import type { AppError } from '../errors'
 
 /**
@@ -31,6 +32,8 @@ export interface ArchivedConversationSummary {
   id: string
   title: string
   origin: ArchivedConversationOrigin
+  /** 首轮触发的模型动作（解释/翻译/总结/润色），供主窗口与归档列表按动作分类展示与筛选 */
+  primaryAction?: ModelActionId
   sourceApp?: string
   windowTitle?: string
   pageUrl?: string
@@ -53,24 +56,72 @@ export interface ArchivedConversationRecord extends ArchivedConversationSummary 
 }
 
 const MAX_TITLE_CHARS = 48
+const POLISH_TITLE_PREFIX = '润色-'
+const GENERIC_POLISH_TITLES = new Set([
+  '润色',
+  '润色结果',
+  '改写结果',
+  '潤飾',
+  '潤飾結果',
+  'polish',
+  'polished text',
+  'rewritten',
+  '推敲',
+  '다듬기',
+  'texte révisé',
+  'überarbeiteter text',
+  'texto pulido',
+])
 
-function clipTitle(raw: string): string {
+function clipTitle(raw: string, maxChars = MAX_TITLE_CHARS): string {
   const single = raw.replace(/\s+/g, ' ').trim()
-  if (!single) return ''
-  const chars = Array.from(single)
-  return chars.length > MAX_TITLE_CHARS ? `${chars.slice(0, MAX_TITLE_CHARS).join('')}…` : single
+  return single ? truncateByCodePoints(single, maxChars) : ''
+}
+
+export function isGenericPolishTitle(raw?: string | null): boolean {
+  const normalized = (raw ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
+  return !normalized || GENERIC_POLISH_TITLES.has(normalized)
+}
+
+function cleanPolishTopic(raw: string): string {
+  const stripped = raw
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^(?:润色|潤飾|polish)\s*[-—:：]\s*/i, '')
+    .trim()
+  if (!stripped || isGenericPolishTitle(stripped)) return ''
+  return clipTitle(stripped, MAX_TITLE_CHARS - POLISH_TITLE_PREFIX.length)
 }
 
 /**
  * 为留档会话生成稳定且具辨识度的简短标题。
+ * 润色会话统一采用 `润色-[主要内容]` 格式，便于在历史列表中快速检索。
  */
 export function deriveConversationTitle(params: {
+  actionId?: ModelActionId
   answerTitle?: string
+  answerCoreMeaning?: string
   promptText?: string
   selectionText?: string
   windowTitle?: string
   fallback?: string
 }): string {
+  if (params.actionId === 'polish') {
+    const polishCandidates = [
+      params.answerTitle,
+      params.selectionText,
+      params.promptText,
+      params.answerCoreMeaning,
+      params.windowTitle,
+    ]
+    for (const item of polishCandidates) {
+      if (!item) continue
+      const topic = cleanPolishTopic(item)
+      if (topic) return `${POLISH_TITLE_PREFIX}${topic}`
+    }
+    return '润色'
+  }
+
   const candidates = [
     params.answerTitle,
     params.promptText,

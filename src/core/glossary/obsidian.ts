@@ -8,6 +8,11 @@ import { normalizeTerm, sanitizeFileNameSegment, type GlossaryEntry } from './in
 export const GLOSSAE_BLOCK_BEGIN = '<!-- glossae:begin -->'
 export const GLOSSAE_BLOCK_END = '<!-- glossae:end -->'
 
+export interface ManagedBlockRange {
+  startOffset: number
+  endOffset: number
+}
+
 export interface ParsedObsidianNote {
   hasFrontmatter: boolean
   frontmatterValid: boolean
@@ -15,6 +20,7 @@ export interface ParsedObsidianNote {
   glossaeId: string | null
   body: string
   hasManagedMarkers: boolean
+  managedBlockRange: ManagedBlockRange | null
 }
 
 export interface ObsidianMergeOutcome {
@@ -298,16 +304,19 @@ function findUniqueManagedBlockRange(
   for (let idx = 0; idx < lines.length; idx += 1) {
     const line = lines[idx]!
     const trimmed = line.trim()
-    // 严格遵守 CommonMark 围栏规则：闭合围栏须同类字符且长度 >= 开启围栏长度，且不得携带 info string
-    const fenceMatch = /^(```+|~~~+)(.*)$/.exec(trimmed)
+    // 严格遵守 CommonMark 围栏规则：最多 3 个 ASCII 空格缩进；反引号开启围栏的 info string 不允许含反引号；闭合围栏须同类字符且长度 >= 开启围栏且无 info string
+    const fenceMatch = /^ {0,3}(```+|~~~+)(.*)$/.exec(line)
     if (fenceMatch) {
       const marker = fenceMatch[1]!
-      const rest = (fenceMatch[2] ?? '').trim()
+      const rawRest = fenceMatch[2] ?? ''
+      const rest = rawRest.trim()
       const markerChar = marker[0]!
       if (!inFence) {
-        inFence = true
-        fenceChar = markerChar
-        fenceLen = marker.length
+        if (markerChar !== '`' || !rawRest.includes('`')) {
+          inFence = true
+          fenceChar = markerChar
+          fenceLen = marker.length
+        }
       } else if (markerChar === fenceChar && marker.length >= fenceLen && rest === '') {
         inFence = false
         fenceChar = ''
@@ -369,7 +378,8 @@ export function parseObsidianNote(raw: string): ParsedObsidianNote {
 
   const rawId = frontmatter.glossae_id
   const glossaeId = typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : null
-  const hasManagedMarkers = findUniqueManagedBlockRange(body) !== null
+  const managedBlockRange = findUniqueManagedBlockRange(body)
+  const hasManagedMarkers = managedBlockRange !== null
 
   return {
     hasFrontmatter,
@@ -378,6 +388,7 @@ export function parseObsidianNote(raw: string): ParsedObsidianNote {
     glossaeId,
     body,
     hasManagedMarkers,
+    managedBlockRange,
   }
 }
 
@@ -431,8 +442,8 @@ function escapeManagedBlockMarkers(text: string): string {
     text
       .replace(/<!--\s*glossae:begin\s*-->/gi, '&lt;!-- glossae:begin --&gt;')
       .replace(/<!--\s*glossae:end\s*-->/gi, '&lt;!-- glossae:end --&gt;')
-      // 防止词条正文内出现未闭合的独占行代码围栏导致后续合并跳过 <!-- glossae:end -->
-      .replace(/^([ \t]*)(```+|~~~+)/gm, '$1\\$2')
+      // 防止词条正文内出现未闭合的独占行代码围栏（含 Unicode 空白前导）导致后续合并跳过 <!-- glossae:end -->
+      .replace(/^(\s*)(```+|~~~+)/gm, '$1\\$2')
   )
 }
 
@@ -501,16 +512,7 @@ export function mergeObsidianManagedNote(
       message: 'Obsidian 笔记的 YAML frontmatter 无法解析，已停止写入以保护原文件',
     }
   }
-  if (!parsed.hasManagedMarkers) {
-    return {
-      ok: false,
-      reason: 'missingMarkers',
-      message:
-        'Obsidian 笔记缺少 <!-- glossae:begin --> 或 <!-- glossae:end --> 托管标记，已停止写入',
-    }
-  }
-
-  const blockRange = findUniqueManagedBlockRange(parsed.body)
+  const blockRange = parsed.managedBlockRange
   if (!blockRange) {
     return {
       ok: false,
@@ -539,7 +541,8 @@ export function mergeObsidianManagedNote(
  */
 export function renderObsidianSubfolder(folderTemplate: string, domain: string | null): string {
   const safeDomain = sanitizeFileNameSegment(domain ?? 'general', 'general')
-  const replaced = folderTemplate.replace(/\{\{\s*domain\s*\}\}/g, safeDomain)
+  // 使用回调形式替代字符串字面替换，禁用 JS $& / $' / $$ 替换模式注入意外路径层级
+  const replaced = folderTemplate.replace(/\{\{\s*domain\s*\}\}/g, () => safeDomain)
   const segments = replaced
     .split(/[/\\]+/)
     .map((seg) => seg.trim())
@@ -568,8 +571,8 @@ export function buildObsidianCandidateFileNames(params: {
 
   const templateIncludesDomain = /\{\{\s*domain\s*\}\}/.test(params.template)
   const rendered = params.template
-    .replace(/\{\{\s*term\s*\}\}/g, safeTerm)
-    .replace(/\{\{\s*domain\s*\}\}/g, safeDomain)
+    .replace(/\{\{\s*term\s*\}\}/g, () => safeTerm)
+    .replace(/\{\{\s*domain\s*\}\}/g, () => safeDomain)
 
   const withoutExt = rendered.endsWith('.md') ? rendered.slice(0, -3) : rendered
   const baseStem = sanitizeFileNameSegment(withoutExt, safeTerm)

@@ -2,13 +2,12 @@ import type { WebSourceRef } from '../answer/index'
 import type { CaptureDisplayRect, CaptureSession, DisplayGeometry } from '../capture/index'
 import type { Rect, SelectionSnapshot } from '../context/index'
 import type { AppError } from '../errors'
-import type { GlossaryEntry } from '../glossary/index'
 import type { ModelProfile } from '../routing/index'
 import type { PermissionStatus, WebSearchProvider } from '../settings/index'
 
 /**
- * 平台与外部依赖端口接口集合（12 个端口），对应 PROJECT-SPEC.md 8.2、8.6、8.7、8.8。
- * core 层只依赖这些抽象端口，由 main/platform、main/providers、main/sinks、main/windows 实现。
+ * 平台与外部依赖端口接口集合：
+ * core 层只依赖这些抽象端口，由 main/platform、main/providers 实现。
  */
 
 export interface WindowInfo {
@@ -37,13 +36,6 @@ export interface WindowPort {
 export interface CapturePort {
   getDisplays(): DisplayGeometry[]
   captureAndCompose(session: CaptureSession, displayRects: CaptureDisplayRect[]): Promise<string>
-}
-
-export interface ClipboardPort {
-  readText(): string
-  writeText(text: string): void
-  writeImageDataUrl(dataUrl: string): void
-  readWithFallbackCopy(): Promise<{ text: string; restored: boolean }>
 }
 
 export interface OcrPort {
@@ -91,28 +83,10 @@ export interface ProviderPort {
   test(profile: ModelProfile): Promise<ProviderTestResult>
 }
 
-export interface SinkPort {
-  readonly name: 'jsonl' | 'obsidian' | 'sqlite'
-  write(entry: GlossaryEntry): Promise<void>
-}
-
 export interface HotkeyPort {
   register(accelerator: string, handler: () => void): boolean
   unregister(accelerator: string): void
   unregisterAll(): void
-}
-
-export interface PanelPort {
-  showInactive(): void
-  hide(): void
-  focus(): void
-}
-
-export interface SearchPort {
-  open(url: string): Promise<void>
-  navigate(action: 'back' | 'forward' | 'reload' | 'stop'): void
-  extractHtml(): Promise<string>
-  clearData(): Promise<void>
 }
 
 export interface SecretPort {

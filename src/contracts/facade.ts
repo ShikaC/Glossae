@@ -71,9 +71,14 @@ export {
 } from '../core/search/index'
 export {
   CURRENT_CONFIG_VERSION,
+  DEFAULT_ANSWER_LANGUAGE,
   DEFAULT_TRIGGER_TOOLBAR_SHORTCUT,
   extractApiKeyLastFour,
   isValidObsidianFileNameTemplate,
   isValidObsidianRelativeFolder,
+  matchPromptLocale,
+  resolveAnswerLanguage,
+  resolvePromptLocale,
   resolveUiLanguage,
+  SUPPORTED_PROMPT_LOCALES,
 } from '../core/settings/index'

@@ -185,17 +185,9 @@ export function pickEffectiveSearchEngine(params: {
   }
 
   // activeEngineId 指向已停用或已删除引擎且请求省略 engineId 时，回退到排序最前的启用引擎并保留原默认值
-  const fallback = enabledEngines[0]
-  if (!fallback) {
-    return {
-      ok: false,
-      error: createAppError('E_SEARCH_ENGINE_NONE', '当前没有启用的搜索引擎'),
-    }
-  }
-
   return {
     ok: true,
-    engine: fallback,
+    engine: enabledEngines[0]!,
     shouldPersistAsDefault: false,
   }
 }
