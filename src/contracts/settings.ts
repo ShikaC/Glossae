@@ -280,8 +280,10 @@ const VALID_ACCELERATOR_PUNCTUATION = new Set([
 const SINGLE_KEY_GLOBAL_ALLOWED_RE = /^F([1-9]|1[0-9]|2[0-4])$/
 
 function detectRuntimePlatform(): string {
-  if (typeof process !== 'undefined' && typeof process.platform === 'string') {
-    return process.platform
+  // contracts 同时被主进程与渲染进程引入，经 globalThis 安全探测 process.platform，避免在浏览器 tsconfig 下依赖 @types/node
+  const runtimeProcess = (globalThis as { process?: { platform?: unknown } }).process
+  if (typeof runtimeProcess?.platform === 'string') {
+    return runtimeProcess.platform
   }
   if (typeof navigator !== 'undefined' && typeof navigator.platform === 'string') {
     return /mac/i.test(navigator.platform) ? 'darwin' : 'linux'
