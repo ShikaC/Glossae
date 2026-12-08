@@ -126,12 +126,26 @@ export function normalizeTerm(raw: string): string {
   const halfwidth = toHalfwidthPunctuation(raw.normalize('NFKC'))
   const collapsed = halfwidth.trim().replace(/\s+/g, ' ')
   // 剥离首尾标点/符号，同时保留紧跟字母数字的编程语言后缀（如 C++ / C# / F#）
+  // 以及与内部左括号配对的尾部闭括号（如 Retrieval-Augmented Generation (RAG) / 检索增强生成（RAG））
   const stripLeading = collapsed.replace(/^[\p{P}\p{S}]+/u, '')
-  const stripTrailingNonTech = stripLeading.replace(/[^\p{L}\p{N}+#]+$/u, '')
-  const stripped = /[\p{L}\p{N}][+#]+$/u.test(stripTrailingNonTech)
-    ? stripTrailingNonTech.trim()
-    : stripTrailingNonTech.replace(/[+#]+$/u, '').trim()
-  return stripped.toLowerCase()
+  let stripped = stripLeading
+  while (stripped.length > 0) {
+    const last = stripped[stripped.length - 1]!
+    if (/[\p{L}\p{N}]/u.test(last)) break
+    if ((last === '+' || last === '#') && /[\p{L}\p{N}][+#]+$/u.test(stripped)) break
+    if (last === ')' && stripped.includes('(')) {
+      const openCount = (stripped.match(/\(/g) ?? []).length
+      const closeCount = (stripped.match(/\)/g) ?? []).length
+      if (closeCount <= openCount) break
+    }
+    if (last === ']' && stripped.includes('[')) {
+      const openCount = (stripped.match(/\[/g) ?? []).length
+      const closeCount = (stripped.match(/\]/g) ?? []).length
+      if (closeCount <= openCount) break
+    }
+    stripped = stripped.slice(0, -1).trimEnd()
+  }
+  return stripped.trim().toLowerCase()
 }
 
 /**
