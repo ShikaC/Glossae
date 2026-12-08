@@ -14,11 +14,10 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "baseUrl": "..",
     "paths": {
-      "@core/*": ["src/core/*"],
-      "@contracts/*": ["src/contracts/*"],
-      "@main/*": ["src/main/*"]
+      "@core/*": ["../src/core/*"],
+      "@contracts/*": ["../src/contracts/*"],
+      "@main/*": ["../src/main/*"]
     }
   },
   "include": [
