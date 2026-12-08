@@ -375,3 +375,70 @@ export function matchesGlossaryTagFilter(
   if (filter.mode === 'site') return matchSite
   return matchDomain || matchSite
 }
+
+/**
+ * 解析搜索框中的内联 #领域 与 @站点 筛选词元（例如 "#人工智能 @duckduckgo RAG"）：
+ * - 以 # 开头且长度 > 1 的词元解析为领域筛选（mode: 'domain'）
+ * - 以 @ 开头且长度 > 1 的词元解析为站点筛选（mode: 'site'）
+ * - 其余普通词元保留为全文检索关键词（textQuery）
+ */
+export function parseGlossarySearchQuery(rawQuery?: string | null): {
+  textQuery: string
+  inlineTags: GlossaryTagFilter[]
+} {
+  const trimmed = rawQuery?.trim() ?? ''
+  if (!trimmed) return { textQuery: '', inlineTags: [] }
+
+  const inlineTags: GlossaryTagFilter[] = []
+  const textTokens: string[] = []
+
+  for (const token of trimmed.split(/\s+/)) {
+    if (!token) continue
+    if (token.startsWith('#') && token.length > 1) {
+      const value = token.slice(1).trim()
+      if (value) {
+        inlineTags.push({ mode: 'domain', value, lower: value.toLowerCase() })
+        continue
+      }
+    }
+    if (token.startsWith('@') && token.length > 1) {
+      const value = token.slice(1).trim()
+      if (value) {
+        inlineTags.push({ mode: 'site', value, lower: value.toLowerCase() })
+        continue
+      }
+    }
+    textTokens.push(token)
+  }
+
+  return {
+    textQuery: textTokens.join(' '),
+    inlineTags,
+  }
+}
+
+/**
+ * 判断词条是否命中内联 #领域 / @站点 检索词元（支持精确或子串匹配，如 @duckduckgo 命中 duckduckgo.com）。
+ */
+export function matchesInlineGlossaryTag(
+  entry: Pick<GlossaryEntry, 'domain' | 'site'>,
+  filter: GlossaryTagFilter,
+): boolean {
+  if (filter.mode === 'domain') {
+    const rawDomain = entry.domain?.trim().toLowerCase() ?? ''
+    if (!rawDomain) return false
+    return (
+      rawDomain.includes(filter.lower) ||
+      parseDomainTags(entry.domain).some((tag) => tag.toLowerCase().includes(filter.lower))
+    )
+  }
+  if (filter.mode === 'site') {
+    const rawSite = entry.site?.trim().toLowerCase() ?? ''
+    if (!rawSite) return false
+    return (
+      rawSite.includes(filter.lower) ||
+      parseSiteTags(entry.site).some((tag) => tag.toLowerCase().includes(filter.lower))
+    )
+  }
+  return matchesGlossaryTagFilter(entry, filter)
+}

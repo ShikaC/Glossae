@@ -26,9 +26,11 @@ import type {
 import {
   buildDedupeKey,
   matchesGlossaryTagFilter,
+  matchesInlineGlossaryTag,
   normalizeDomain,
   normalizeSite,
   normalizeTerm,
+  parseGlossarySearchQuery,
   parseGlossaryTagFilter,
 } from '@core/glossary/index'
 import {
@@ -598,12 +600,58 @@ export class KnowledgeService {
     return { draftId: draft.id, draft: toDraftEntryView(draft) }
   }
 
+  /**
+   * 对待审核草稿按当前已收录词库实时刷新 duplicateOf / mergeMode：
+   * 防止同词同域草稿 A 先入库后，此前生成的草稿 B 仍持有陈旧 duplicateOf=null 导致审核窗隐藏合并切换并被审批死锁。
+   */
+  private syncLiveDuplicateState(draft: DraftEntry): DraftEntry {
+    if (draft.status !== 'draft' || draft.editingEntryId) {
+      return draft
+    }
+    const normalized = normalizeTerm(draft.review.term)
+    const matched = normalized
+      ? this.findEntryByDedupeKey(buildDedupeKey(draft.review.term, draft.review.domain))
+      : null
+
+    if (matched) {
+      if (draft.duplicateOf === matched.id) {
+        return draft
+      }
+      const mergedSite =
+        draft.review.site !== null && matched.site
+          ? normalizeSite([draft.review.site, matched.site].filter(Boolean).join(', '))
+          : draft.review.site
+      const next: DraftEntry = {
+        ...draft,
+        review: {
+          ...draft.review,
+          ...(mergedSite !== undefined ? { site: mergedSite } : {}),
+        },
+        duplicateOf: matched.id,
+        mergeMode: 'merge',
+      }
+      this.drafts.set(next.id, next)
+      return next
+    }
+
+    if (draft.duplicateOf !== null) {
+      const next: DraftEntry = {
+        ...draft,
+        duplicateOf: null,
+        mergeMode: 'create',
+      }
+      this.drafts.set(next.id, next)
+      return next
+    }
+    return draft
+  }
+
   listDrafts(status?: DraftStatus): DraftEntryView[] {
     this.ensureInitialized()
     const list: DraftEntry[] = []
     for (const draft of this.drafts.values()) {
       if (!status || draft.status === status) {
-        list.push(draft)
+        list.push(this.syncLiveDuplicateState(draft))
       }
     }
     list.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
@@ -616,7 +664,7 @@ export class KnowledgeService {
     if (!draft) {
       throw new GlossaeError('E_DRAFT_NOT_FOUND', `未找到指定草稿：${draftId}`)
     }
-    return toDraftEntryView(draft)
+    return toDraftEntryView(this.syncLiveDuplicateState(draft))
   }
 
   hasDraft(draftId: string): boolean {
@@ -2362,12 +2410,17 @@ export class KnowledgeService {
     limit: number
     offset: number
   }): GlossaryEntry[] {
-    const q = params.query?.trim().toLowerCase() ?? ''
+    const parsedQuery = parseGlossarySearchQuery(params.query)
+    const q = parsedQuery.textQuery.toLowerCase()
+    const inlineTags = parsedQuery.inlineTags
     const tagFilter = parseGlossaryTagFilter(params.domain)
 
     const filtered: GlossaryEntry[] = []
     for (const entry of this.entries.values()) {
       if (tagFilter && !matchesGlossaryTagFilter(entry, tagFilter)) {
+        continue
+      }
+      if (inlineTags.some((t) => !matchesInlineGlossaryTag(entry, t))) {
         continue
       }
       if (q) {

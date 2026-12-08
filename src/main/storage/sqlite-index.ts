@@ -1,7 +1,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import Database from 'better-sqlite3'
-import { matchesGlossaryTagFilter, parseGlossaryTagFilter } from '@core/glossary/index'
+import {
+  matchesGlossaryTagFilter,
+  matchesInlineGlossaryTag,
+  parseGlossarySearchQuery,
+  parseGlossaryTagFilter,
+} from '@core/glossary/index'
 import type { GlossaryEntry } from '@contracts/types'
 
 /**
@@ -308,42 +313,66 @@ export class SqliteGlossaryIndex {
       throw new Error('SQLite 索引当前不可用')
     }
 
-    const trimmedQuery = params.query?.trim() ?? ''
+    const parsedQuery = parseGlossarySearchQuery(params.query)
+    const trimmedQuery = parsedQuery.textQuery
+    const inlineTags = parsedQuery.inlineTags
     const tagFilter = parseGlossaryTagFilter(params.domain)
+    const hasPostFilter = Boolean(tagFilter || inlineTags.length > 0)
     const limit = params.limit ?? 200
     const offset = params.offset ?? 0
 
-    // 支持领域标签、站点标签及带类型前缀（domain:xxx / site:xxx）的精确筛选，
+    // 支持领域标签、站点标签及带类型前缀（domain:xxx / site:xxx / #领域 / @站点）的精确与子串筛选，
     // 并在 SQL 层先做预过滤以避免词库超过 500 条时被提前截断。
     const filterKind = tagFilter?.mode ?? 'any'
     const filterTag = tagFilter?.lower ?? ''
 
     const applyDomainSlice = (items: GlossaryEntry[]): GlossaryEntry[] => {
-      if (!tagFilter) return items
+      if (!hasPostFilter) return items
       return items
-        .filter((entry) => matchesGlossaryTagFilter(entry, tagFilter))
+        .filter((entry) => {
+          if (tagFilter && !matchesGlossaryTagFilter(entry, tagFilter)) return false
+          for (const inlineTag of inlineTags) {
+            if (!matchesInlineGlossaryTag(entry, inlineTag)) return false
+          }
+          return true
+        })
         .slice(offset, offset + limit)
     }
 
     const escapeLike = (raw: string): string => raw.replace(/[\\%_]/g, '\\$&')
     const domainScanLimit = Math.min(Math.max((limit + offset) * 5, 500), 10_000)
 
-    const tagWhereSql = filterTag
-      ? filterKind === 'domain'
-        ? "AND LOWER(COALESCE(e.domain, '')) LIKE ? ESCAPE '\\'"
-        : filterKind === 'site'
-          ? "AND LOWER(COALESCE(e.site, '')) LIKE ? ESCAPE '\\'"
-          : "AND (LOWER(COALESCE(e.domain, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(e.site, '')) LIKE ? ESCAPE '\\')"
-      : ''
-    const tagLikeArg = `%${escapeLike(filterTag)}%`
-    const tagBindArgs = filterTag
-      ? filterKind === 'any'
-        ? [tagLikeArg, tagLikeArg]
-        : [tagLikeArg]
-      : []
+    const whereClauses: string[] = []
+    const tagBindArgs: string[] = []
+    if (filterTag) {
+      const tagLikeArg = `%${escapeLike(filterTag)}%`
+      if (filterKind === 'domain') {
+        whereClauses.push("LOWER(COALESCE(e.domain, '')) LIKE ? ESCAPE '\\'")
+        tagBindArgs.push(tagLikeArg)
+      } else if (filterKind === 'site') {
+        whereClauses.push("LOWER(COALESCE(e.site, '')) LIKE ? ESCAPE '\\'")
+        tagBindArgs.push(tagLikeArg)
+      } else {
+        whereClauses.push(
+          "(LOWER(COALESCE(e.domain, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(e.site, '')) LIKE ? ESCAPE '\\')",
+        )
+        tagBindArgs.push(tagLikeArg, tagLikeArg)
+      }
+    }
+    for (const inlineTag of inlineTags) {
+      const inlineLikeArg = `%${escapeLike(inlineTag.lower)}%`
+      if (inlineTag.mode === 'domain') {
+        whereClauses.push("LOWER(COALESCE(e.domain, '')) LIKE ? ESCAPE '\\'")
+        tagBindArgs.push(inlineLikeArg)
+      } else if (inlineTag.mode === 'site') {
+        whereClauses.push("LOWER(COALESCE(e.site, '')) LIKE ? ESCAPE '\\'")
+        tagBindArgs.push(inlineLikeArg)
+      }
+    }
+    const tagWhereSql = whereClauses.length > 0 ? `AND ${whereClauses.join(' AND ')}` : ''
 
     if (!trimmedQuery) {
-      if (!filterTag) {
+      if (!hasPostFilter) {
         const sql = `SELECT payload_json FROM entries ORDER BY updated_at DESC LIMIT ? OFFSET ?`
         const rows = this.db.prepare(sql).all(limit, offset) as Array<{ payload_json: string }>
         return this.parseRows(rows)
@@ -359,7 +388,7 @@ export class SqliteGlossaryIndex {
     let ftsTotalMatched = false
     if (ftsQuery) {
       try {
-        const sql = filterTag
+        const sql = hasPostFilter
           ? `
             SELECT e.payload_json
             FROM entries_fts f
@@ -377,7 +406,7 @@ export class SqliteGlossaryIndex {
             LIMIT ? OFFSET ?
           `
         const rows = (
-          filterTag
+          hasPostFilter
             ? this.db.prepare(sql).all(ftsQuery, ...tagBindArgs, domainScanLimit)
             : this.db.prepare(sql).all(ftsQuery, limit, offset)
         ) as Array<{ payload_json: string }>
@@ -387,10 +416,10 @@ export class SqliteGlossaryIndex {
         }
         // 分页偏移越界时按相同领域条件确认 FTS5 是否实际存在结果，防止末页穿透进入 LIKE 或跨领域误短路
         if (offset > 0) {
-          const probeSql = filterTag
+          const probeSql = hasPostFilter
             ? `SELECT 1 AS hit FROM entries_fts f JOIN entries e ON e.rowid = f.rowid WHERE entries_fts MATCH ? ${tagWhereSql} LIMIT 1`
             : `SELECT 1 AS hit FROM entries_fts WHERE entries_fts MATCH ? LIMIT 1`
-          const probe = filterTag
+          const probe = hasPostFilter
             ? this.db.prepare(probeSql).get(ftsQuery, ...tagBindArgs)
             : this.db.prepare(probeSql).get(ftsQuery)
           if (probe) {
@@ -418,7 +447,7 @@ export class SqliteGlossaryIndex {
       likeBindArgs.push(pattern, pattern, pattern, pattern)
     }
     const likeWhere = perTermClauses.join(' AND ')
-    const likeSql = filterTag
+    const likeSql = hasPostFilter
       ? `
         SELECT e.payload_json FROM entries e
         WHERE (${likeWhere})
@@ -433,7 +462,7 @@ export class SqliteGlossaryIndex {
         LIMIT ? OFFSET ?
       `
     const likeRows = (
-      filterTag
+      hasPostFilter
         ? this.db.prepare(likeSql).all(...likeBindArgs, ...tagBindArgs, domainScanLimit)
         : this.db.prepare(likeSql).all(...likeBindArgs, limit, offset)
     ) as Array<{ payload_json: string }>
