@@ -13,10 +13,9 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "baseUrl": "..",
     "paths": {
-      "@contracts/*": ["src/contracts/*"],
-      "@renderer/*": ["src/renderer/*"]
+      "@contracts/*": ["../src/contracts/*"],
+      "@renderer/*": ["../src/renderer/*"]
     }
   },
   "include": [
