@@ -124,6 +124,7 @@ if (target.platform === 'darwin') {
   assert(ortOsEntries.includes('win32'), `onnxruntime-node 缺少 win32 二进制: ${ortOsEntries}`)
   assert(!ortOsEntries.includes('darwin'), `Windows 包中残留 darwin onnxruntime 二进制`)
   assert(!ortOsEntries.includes('linux'), `Windows 包中残留 linux onnxruntime 二进制`)
+  assert(fs.existsSync(path.join(unpackedModules, 'koffi')), 'Windows 包中缺少 unpacked koffi 目录')
 }
 
 // 3. 在真实打包后的 Electron 可执行文件中执行原生模块加载与 OCR ONNX 推理冒烟
@@ -158,6 +159,12 @@ const resolveUnpacked = (p) => p.replace(/([/\\\\]app\\.asar)(?=[/\\\\])/i, '$1.
   const ort = req('onnxruntime-node');
   if (!ort || typeof ort.InferenceSession !== 'function') {
     throw new Error('onnxruntime-node export invalid');
+  }
+  if (process.platform === 'win32') {
+    const koffi = req('koffi');
+    if (!koffi || typeof koffi.load !== 'function') {
+      throw new Error('koffi export invalid');
+    }
   }
 
   // 3.3 @gutenye/ocr-models/node + @gutenye/ocr-node ONNX 推理

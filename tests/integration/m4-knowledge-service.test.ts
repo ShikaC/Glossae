@@ -1424,4 +1424,79 @@ describe('M4 集成测试：草稿生命周期、多目标持久化、崩溃恢�
     expect(secondWrite.reusedManagedFile).toBe(true)
     expect(secondWrite.filePath).toBe(firstWrite.filePath)
   })
+
+  it('已存在的同词同域草稿在先审一条后实时刷新 duplicateOf/mergeMode，且支持 #领域 与 @站点 内联搜索', () => {
+    const userDataDir = makeTempDir('glossae-m4-live-dedupe-search-')
+    const settingsService = new SettingsService({
+      userDataDir,
+      secretPort: new FakeSecretPort(),
+    })
+    const kb = new KnowledgeService({ userDataDir, settingsService })
+    servicesToClose.push(kb)
+    kb.initializeAndRecover()
+
+    // 1. 连续创建两条同词同域草稿（此时词库尚为空，两者初始 duplicateOf 均为 null）
+    const d1 = kb.createManualDraft({
+      term: '检索增强生成（RAG）',
+      domain: '人工智能, 信息检索',
+      site: 'microsoft.com',
+      coreMeaning: '结合外部检索与大模型生成的架构模式。',
+      keyPoints: ['降低幻觉'],
+      evidenceQuote: 'RAG 架构',
+    })
+    const d2 = kb.createManualDraft({
+      term: '检索增强生成（RAG）',
+      domain: '人工智能, 信息检索',
+      site: 'duckduckgo.com',
+      coreMeaning: '通过向量检索增强生成质量的模式。',
+      keyPoints: ['动态注入知识'],
+      evidenceQuote: '检索增强生成',
+    })
+    expect(kb.getDraft(d2.draftId).duplicateOf).toBeNull()
+
+    // 先审入第 1 条
+    const res1 = kb.approveDrafts([d1.draftId])
+    expect(res1.invalid).toHaveLength(0)
+    expect(res1.reports).toHaveLength(1)
+    const entry1Id = res1.reports[0]!.entryId
+
+    // 再读取第 2 条草稿时必须实时刷新 duplicateOf 与 mergeMode='merge'，不再触发死锁报错
+    const refreshedD2 = kb.getDraft(d2.draftId)
+    expect(refreshedD2.duplicateOf).toBe(entry1Id)
+    expect(refreshedD2.mergeMode).toBe('merge')
+
+    const res2 = kb.approveDrafts([d2.draftId])
+    expect(res2.invalid).toHaveLength(0)
+    expect(res2.reports).toHaveLength(1)
+    const mergedEntry = kb.getEntry(entry1Id)
+    expect(mergedEntry.occurrences.length).toBeGreaterThanOrEqual(2)
+    expect(mergedEntry.revisions.length).toBeGreaterThanOrEqual(1)
+
+    // 2. 验证 SQLite FTS5 路径下的 #领域 与 @站点 内联搜索（含子串、双站点保留与组合查询）
+    expect(kb.searchEntries('#人工智能')).toHaveLength(1)
+    expect(kb.searchEntries('#信息检索 RAG')).toHaveLength(1)
+    expect(kb.searchEntries('@microsoft.com')).toHaveLength(1)
+    expect(kb.searchEntries('@duckduckgo.com')).toHaveLength(1)
+    expect(kb.searchEntries('@microsoft')).toHaveLength(1)
+    expect(kb.searchEntries('#不存在的领域')).toHaveLength(0)
+
+    // 3. 停用 SQLite 索引后，验证 JSONL 内存回退路径同样支持 #领域 与 @站点
+    settingsService.updateSettings({
+      knowledge: {
+        draftRetentionDays: 7,
+        autoApproveHighConfidence: false,
+        obsidian: {
+          enabled: false,
+          vaultPath: null,
+          folder: 'Glossae',
+          fileNameTemplate: '{{term}}.md',
+        },
+        sqlite: { enabled: false },
+      },
+    })
+    expect(kb.searchEntries('#人工智能')).toHaveLength(1)
+    expect(kb.searchEntries('@microsoft.com')).toHaveLength(1)
+    expect(kb.searchEntries('#信息检索 RAG')).toHaveLength(1)
+    expect(kb.searchEntries('@notfound.example')).toHaveLength(0)
+  })
 })
