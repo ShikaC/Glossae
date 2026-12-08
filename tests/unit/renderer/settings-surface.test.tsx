@@ -353,4 +353,34 @@ describe('SettingsSurface 状态同步与持久化回归', () => {
     })
     expect(receivedPatches[receivedPatches.length - 1]).toEqual({ answerLanguage: 'pt-BR' })
   })
+
+  it('Windows（权限均为 notRequired 且非 macOS）隐藏冗余的系统权限卡片与引导授权徽标', async () => {
+    const serverSettings = makeSettingsView({ onboardingCompleted: false })
+    createMockGlossaeBridge(async (channel) => {
+      if (channel === 'settings:get') return serverSettings
+      if (channel === 'permission:status') {
+        return { accessibility: 'notRequired', screen: 'notRequired' }
+      }
+      if (channel === 'model:getUsage') return { byProfile: {} }
+      if (channel === 'conversations:list') return []
+      if (channel === 'system:listInstalledApps') return []
+      return undefined
+    })
+    window.glossae.getMeta = () => ({ platform: 'win32', appVersion: '0.1.0' })
+
+    await act(async () => {
+      harness.root.render(
+        <SettingsSurface requestedSection="general" externalTheme={serverSettings.theme} />,
+      )
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    expect(harness.container.querySelector('[aria-label="System Permissions"]')).toBeNull()
+    const onboarding = harness.container.querySelector('[aria-label="Onboarding"]')
+    expect(onboarding).not.toBeNull()
+    expect(onboarding!.textContent).not.toContain('无需授权')
+    expect(onboarding!.textContent).not.toContain('检查系统权限')
+  })
 })

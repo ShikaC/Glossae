@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
 import { nativeImage } from 'electron'
 import { GlossaeError } from '@contracts/errors'
 import type { OcrPort } from '@core/ports/index'
@@ -84,6 +85,16 @@ interface GutenOcrInstance {
 const MAX_OCR_LONG_EDGE_PX = 1920
 const OCR_DETECT_TIMEOUT_MS = 25_000
 
+export function resolveGutenOcrModuleUrl(): string | null {
+  try {
+    const req = createRequire(import.meta.url)
+    const entryPath = req.resolve('@gutenye/ocr-node')
+    return pathToFileURL(entryPath).href
+  } catch {
+    return null
+  }
+}
+
 export class GutenOcrAdapter implements OcrPort {
   private readonly logger?: StructuredLogger
   private ocrPromise: Promise<GutenOcrInstance> | null = null
@@ -97,7 +108,13 @@ export class GutenOcrAdapter implements OcrPort {
   private async getOcrInstance(): Promise<GutenOcrInstance> {
     if (!this.ocrPromise) {
       this.ocrPromise = (async () => {
-        const mod = (await import('@gutenye/ocr-node')) as unknown as {
+        // 打包态下 Electron ASAR 中裸 import('@gutenye/ocr-node') 在 Windows Node 24 ESM 解析器中
+        // 可能无法读取包内 exports["default"] -> ./build/index.js；优先经由 Electron 补丁后的
+        // createRequire.resolve 解析精确入口文件 URL，再动态 import
+        const moduleUrl = resolveGutenOcrModuleUrl()
+        const mod = (await (moduleUrl
+          ? import(/* @vite-ignore */ moduleUrl)
+          : import('@gutenye/ocr-node'))) as unknown as {
           default: { create: (opts?: Record<string, unknown>) => Promise<GutenOcrInstance> }
         }
         const unpackedModels = resolveGutenOcrModelPaths()

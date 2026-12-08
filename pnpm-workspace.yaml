@@ -4,6 +4,7 @@ allowBuilds:
   electron: true
   electron-winstaller: false
   esbuild: true
+  koffi: false
   onnxruntime-node: true
   selection-hook: true
   sharp: true
