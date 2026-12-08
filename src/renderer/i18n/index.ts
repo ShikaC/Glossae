@@ -32,6 +32,7 @@ export interface Messages {
   onboarding: {
     title: string
     description: string
+    descriptionNoPermissions: string
     privacyNote: string
     complete: string
     skip: string
@@ -141,6 +142,7 @@ const ZH_CN: Messages = {
   onboarding: {
     title: '欢迎使用 Glossae',
     description: '首次使用建议检查系统权限并配置模型。你可以先跳过，后续随时在设置页完成。',
+    descriptionNoPermissions: '首次使用建议先配置模型。你可以先跳过，后续随时在设置页完成。',
     privacyNote:
       '隐私保护：密钥加密保存在本机，截图默认仅驻留内存，选区前后文识别可随时在设置中关闭。',
     complete: '完成引导',
@@ -252,6 +254,7 @@ const EN_US: Messages = {
     title: 'Welcome to Glossae',
     description:
       'Review system permissions and add a model to get started. You can skip now and configure later.',
+    descriptionNoPermissions: 'Add a model to get started. You can skip now and configure later.',
     privacyNote:
       'Privacy: API keys are encrypted locally, screenshots remain in memory by default, and surrounding context capture can be toggled anytime.',
     complete: 'Finish Setup',

@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --bg-app: #f7f8fa;
   --bg-surface: #ffffff;
   --bg-subtle: #f1f3f6;
@@ -28,6 +29,7 @@
 }
 
 :root[data-theme='dark'] {
+  color-scheme: dark;
   --bg-app: #11141a;
   --bg-surface: #181d26;
   --bg-subtle: #1f2633;
@@ -102,4 +104,39 @@ select {
 /* 全局禁用多行输入框手动拖拽角标，统一由 AutoGrowTextarea 按内容自适应高度 */
 textarea {
   resize: none;
+}
+
+/* 统一深浅色滚动条外观，避免 Windows 深色模式下出现刺眼的原生亮白滚动条 */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.35);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.55);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+:root[data-theme='dark'] ::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+:root[data-theme='dark'] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.48);
+  border: 2px solid transparent;
+  background-clip: padding-box;
 }

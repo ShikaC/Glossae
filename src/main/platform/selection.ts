@@ -25,6 +25,7 @@ import {
   restoreClipboardSnapshot,
   withClipboardLock,
 } from './window'
+import { sendWin32CtrlKeyNative } from './win32-native'
 
 const require = createRequire(import.meta.url)
 const execFileAsync = promisify(execFile)
@@ -447,18 +448,20 @@ export class ElectronSelectionAdapter implements SelectionPort {
               { timeout: 1500 },
             )
           } else if (process.platform === 'win32') {
-            await execFileAsync(
-              POWERSHELL_BIN,
-              [
-                '-NoProfile',
-                '-NonInteractive',
-                '-WindowStyle',
-                'Hidden',
-                '-Command',
-                'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait("^c")',
-              ],
-              { timeout: 2500, windowsHide: true },
-            )
+            if (!sendWin32CtrlKeyNative('C')) {
+              await execFileAsync(
+                POWERSHELL_BIN,
+                [
+                  '-NoProfile',
+                  '-NonInteractive',
+                  '-WindowStyle',
+                  'Hidden',
+                  '-Command',
+                  'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait("^c")',
+                ],
+                { timeout: 2500, windowsHide: true },
+              )
+            }
           } else {
             return null
           }

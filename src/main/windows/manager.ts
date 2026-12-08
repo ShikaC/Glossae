@@ -23,6 +23,7 @@ import type {
 } from '@contracts/types'
 import { computeFloatingWindowPosition, computeRightMiddlePlacement } from '@core/context/placement'
 import type { IpcSenderContext } from '../ipc/router'
+import { applyWin32WindowCaptionTheme } from '../platform/win32-native'
 import type { StructuredLogger } from '../services/logger'
 
 /**
@@ -179,11 +180,23 @@ export class WindowManager {
   private closingCaptureOverlays = false
   private captureOverlaysVisible = true
   private captureCursorWatchTimer: ReturnType<typeof setInterval> | null = null
+  private readonly syncWindowCaptionTheme = (win: BrowserWindow, framed: boolean): void => {
+    if (process.platform !== 'win32' || !framed || win.isDestroyed()) return
+    if (typeof win.getNativeWindowHandle !== 'function') return
+    const dark = nativeTheme.shouldUseDarkColors
+    applyWin32WindowCaptionTheme(win.getNativeWindowHandle(), {
+      dark,
+      captionColorHex: dark ? '#11141a' : '#f7f8fa',
+      textColorHex: dark ? '#f1f5f9' : '#141821',
+    })
+  }
+
   private readonly onNativeThemeUpdated = (): void => {
     const bg = nativeTheme.shouldUseDarkColors ? '#11141a' : '#f7f8fa'
     for (const [surface, entry] of this.singleWindows.entries()) {
       if (!SURFACE_SPECS[surface].transparent && !entry.window.isDestroyed()) {
         entry.window.setBackgroundColor(bg)
+        this.syncWindowCaptionTheme(entry.window, SURFACE_SPECS[surface].frame)
       }
     }
   }
@@ -1206,6 +1219,7 @@ export class WindowManager {
       minWidth: spec.minWidth,
       minHeight: spec.minHeight,
       frame: spec.frame,
+      ...(process.platform !== 'darwin' ? { autoHideMenuBar: true } : {}),
       transparent: useTransparent,
       // 无边框浮层关闭系统原生窗口阴影，避免 macOS 窗口服务器绘制偏移灰线残影
       hasShadow: spec.frame,
@@ -1242,6 +1256,11 @@ export class WindowManager {
     }
 
     const win = new BrowserWindow(constructorOptions)
+    if (process.platform !== 'darwin') {
+      win.setMenuBarVisibility?.(false)
+      win.removeMenu?.()
+      this.syncWindowCaptionTheme(win, spec.frame)
+    }
     const senderId = win.webContents.id
     this.senderToSurface.set(senderId, surface)
 

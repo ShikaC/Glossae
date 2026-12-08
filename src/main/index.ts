@@ -169,6 +169,11 @@ function resolveSafeDevRendererUrl(rawUrl: string | undefined): string | undefin
 }
 
 function bootstrapMainProcess(): void {
+  // Windows / Linux 不使用 macOS 顶部全局菜单栏，隐藏 Electron 默认 File/Edit/View/Window 菜单栏
+  if (process.platform !== 'darwin') {
+    Menu.setApplicationMenu(null)
+  }
+
   const userDataDir = app.getPath('userData')
   const appVersion = app.getVersion()
   const rendererDevUrl = !app.isPackaged

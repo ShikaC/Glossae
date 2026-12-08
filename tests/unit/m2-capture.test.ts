@@ -1,5 +1,9 @@
 import fs from 'node:fs'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+
+vi.mock('electron', () => ({
+  nativeImage: {},
+}))
 import {
   buildFullscreenDisplayRect,
   buildSingleDisplayRectFromDip,
@@ -7,7 +11,12 @@ import {
   splitSelectionAcrossDisplays,
   type DisplayGeometry,
 } from '@core/capture/index'
-import { resolveGutenOcrModelPaths, resolveUnpackedAsarPath } from '@main/platform/ocr'
+import {
+  resolveGutenOcrModelPaths,
+  resolveGutenOcrModuleUrl,
+  resolveUnpackedAsarPath,
+} from '@main/platform/ocr'
+import { hexToWin32ColorRef, parseNativeHwndBuffer } from '@main/platform/win32-native'
 
 describe('M2 core/capture 多显示器物理坐标与画布拼接布局', () => {
   const displays: DisplayGeometry[] = [
@@ -213,5 +222,26 @@ describe('M2 core/capture 多显示器物理坐标与画布拼接布局', () => 
     expect(fs.existsSync(paths!.detectionPath)).toBe(true)
     expect(fs.existsSync(paths!.recognitionPath)).toBe(true)
     expect(fs.existsSync(paths!.dictionaryPath)).toBe(true)
+  })
+
+  it('resolveGutenOcrModuleUrl 解析 @gutenye/ocr-node 为可被 ASAR 安全 import 的 file URL', () => {
+    const url = resolveGutenOcrModuleUrl()
+    expect(url).not.toBeNull()
+    expect(url!.startsWith('file://')).toBe(true)
+    expect(url!.endsWith('/build/index.js')).toBe(true)
+  })
+
+  it('win32-native 颜色转换与 HWND 缓冲解析正确', () => {
+    expect(hexToWin32ColorRef('#11141a')).toBe(0x001a1411)
+    expect(hexToWin32ColorRef('#f7f8fa')).toBe(0x00faf8f7)
+    expect(hexToWin32ColorRef('invalid')).toBeNull()
+
+    const buf8 = Buffer.alloc(8)
+    buf8.writeBigUInt64LE(0x00000000000a1234n, 0)
+    expect(parseNativeHwndBuffer(buf8)).toBe(0x00000000000a1234n)
+
+    const buf4 = Buffer.alloc(4)
+    buf4.writeUInt32LE(0x00054321, 0)
+    expect(parseNativeHwndBuffer(buf4)).toBe(0x00054321)
   })
 })

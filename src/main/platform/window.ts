@@ -3,6 +3,7 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { app, clipboard, ClipboardItem, type ClipboardBookmark } from 'electron'
 import type { WindowInfo, WindowPort } from '@core/ports/index'
+import { activateWin32WindowNative, sendWin32CtrlKeyNative } from './win32-native'
 
 const execFileAsync = promisify(execFile)
 
@@ -303,8 +304,15 @@ export class ElectronWindowAdapter implements WindowPort {
         }
 
         if (process.platform === 'win32') {
+          await new Promise((resolve) => setTimeout(resolve, 140))
+          if (sendWin32CtrlKeyNative('F')) {
+            await new Promise((resolve) => setTimeout(resolve, 90))
+            if (sendWin32CtrlKeyNative('V')) {
+              pasted = true
+              return true
+            }
+          }
           const psScript = [
-            'Start-Sleep -Milliseconds 140',
             'Add-Type -AssemblyName System.Windows.Forms',
             '[System.Windows.Forms.SendKeys]::SendWait("^f")',
             'Start-Sleep -Milliseconds 90',
@@ -446,6 +454,11 @@ async function activateMacWindow(handle: NativeWindowHandle): Promise<boolean> {
 async function activateWin32Window(handle: NativeWindowHandle): Promise<boolean> {
   if (!Number.isInteger(handle.windowId) || handle.windowId <= 0) {
     return false
+  }
+  // 优先走进程内原生 Win32 API（零子进程，避免触发安全软件“隐藏执行 PowerShell”高危拦截）
+  const nativeOk = activateWin32WindowNative(handle.windowId)
+  if (nativeOk !== null) {
+    return nativeOk
   }
   const psScript = `
     $hwnd = [IntPtr]${Math.trunc(handle.windowId)}

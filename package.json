@@ -52,6 +52,7 @@
     "@mozilla/readability": "0.6.0",
     "active-win": "9.0.0",
     "better-sqlite3": "13.2.0",
+    "koffi": "^3.4.1",
     "linkedom": "0.18.15",
     "react": "19.3.1",
     "react-dom": "19.3.1",

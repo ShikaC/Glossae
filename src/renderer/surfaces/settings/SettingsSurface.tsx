@@ -814,6 +814,10 @@ export function SettingsSurface({
 
   const accBadge = permissions ? formatPermissionBadge(permissions.accessibility, isZh) : null
   const screenBadge = permissions ? formatPermissionBadge(permissions.screen, isZh) : null
+  const needsSystemPermissions = Boolean(
+    permissions &&
+    (isMac || permissions.accessibility !== 'notRequired' || permissions.screen !== 'notRequired'),
+  )
 
   const saveWebSearchPatch = (
     patch: Partial<Omit<AppSettingsView['search']['webSearch'], 'apiKeyLastFour'>>,
@@ -855,9 +859,13 @@ export function SettingsSurface({
         {!settings.onboardingCompleted && (
           <section className={styles.banner} aria-label="Onboarding">
             <h2 className={styles.bannerTitle}>{t.onboarding.title}</h2>
-            <p className={styles.bannerText}>{t.onboarding.description}</p>
+            <p className={styles.bannerText}>
+              {needsSystemPermissions
+                ? t.onboarding.description
+                : t.onboarding.descriptionNoPermissions}
+            </p>
             <p className={styles.bannerText}>{t.onboarding.privacyNote}</p>
-            {permissions && accBadge && screenBadge && (
+            {needsSystemPermissions && permissions && accBadge && screenBadge && (
               <div className={styles.actions}>
                 <span className={`${styles.badge} ${accBadge.badgeClass}`}>
                   <span className={`${styles.dot} ${accBadge.dotClass}`} />
@@ -911,7 +919,7 @@ export function SettingsSurface({
 
         {section === 'general' && (
           <>
-            {permissions && accBadge && screenBadge && (
+            {needsSystemPermissions && permissions && accBadge && screenBadge && (
               <section className={styles.card} aria-label="System Permissions">
                 <div className={styles.profileHeader}>
                   <h2 className={styles.sectionTitle}>
