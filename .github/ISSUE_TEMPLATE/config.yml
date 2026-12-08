@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: 社区讨论与使用问答（Discussions）
+    url: https://github.com/ShikaC/Glossae/discussions
+    about: 使用疑问、模型配置交流、想法探讨与体验反馈欢迎前往 GitHub Discussions。
   - name: 安全漏洞
     url: https://github.com/ShikaC/Glossae/security/advisories/new
     about: 请通过 GitHub Security Advisories 私密报告安全漏洞，详见 .github/SECURITY.md。
