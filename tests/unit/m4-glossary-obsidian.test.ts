@@ -424,6 +424,17 @@ describe('M4 草稿净化、合并修订与术语回灌纯逻辑', () => {
     expect(normalizeTerm('ＡＰＩ')).toBe('api')
     expect(normalizeTerm('hello + ')).toBe('hello')
     expect(normalizeTerm('Résumé')).toBe(normalizeTerm('résumé'))
+    expect(normalizeTerm('Retrieval-Augmented Generation (RAG)')).toBe(
+      'retrieval-augmented generation (rag)',
+    )
+    expect(normalizeTerm('检索增强生成（RAG）！')).toBe('检索增强生成(rag)')
+    expect(
+      buildObsidianCandidateFileNames({
+        template: '{{term}}.md',
+        term: 'Retrieval-Augmented Generation (RAG)',
+        domain: 'AI',
+      })[0],
+    ).toBe('retrieval-augmented generation (rag).md')
 
     expect(parseSiteTags('LINUX DO, www.linux.do, 知乎, Medium.com')).toEqual([
       'linux.do',
