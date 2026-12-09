@@ -135,7 +135,7 @@ export class ObsidianSinkAdapter {
       try {
         const raw = fs.readFileSync(filePath, 'utf8')
         const parsed = parseObsidianNote(raw)
-        if (parsed.frontmatterValid && parsed.glossaeId) {
+        if (parsed.glossaeId) {
           const list = index.get(parsed.glossaeId) ?? []
           list.push(filePath)
           index.set(parsed.glossaeId, list)
@@ -268,10 +268,11 @@ export class ObsidianSinkAdapter {
         continue
       }
 
-      // 目标已存在：检查是否为同 glossae_id 托管文件；否则绝不覆盖，继续尝试下一个候选后缀
+      // 目标已存在：检查是否为同 glossae_id 托管文件（含 YAML 异常的既有托管文件，交由 mergeObsidianManagedNote 返回 E_SINK_BLOCKED）；
+      // 否则绝不覆盖未托管文件，继续尝试下一个候选后缀
       const existingRaw = this.readFileSafe(candidatePath)
       const parsed = parseObsidianNote(existingRaw)
-      if (parsed.frontmatterValid && parsed.glossaeId === entry.id) {
+      if (parsed.glossaeId === entry.id) {
         const merged = mergeObsidianManagedNote(existingRaw, entry)
         if (!merged.ok) {
           throw new ObsidianSinkError('E_SINK_BLOCKED', merged.message)

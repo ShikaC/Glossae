@@ -602,7 +602,9 @@ export class KnowledgeService {
 
   /**
    * 对待审核草稿按当前已收录词库实时刷新 duplicateOf / mergeMode：
-   * 防止同词同域草稿 A 先入库后，此前生成的草稿 B 仍持有陈旧 duplicateOf=null 导致审核窗隐藏合并切换并被审批死锁。
+   * 防止同词同域草稿 A 先入库后，此前生成的草稿 B 仍持有陈旧 duplicateOf=null 导致审核窗隐藏合并切换或批量审批失败。
+   * 注意：不原地修改 draft.review.site，避免只读查询引起 80 字符越界或改域新建时的跨词条站点污染；
+   * 双站点并集保留统一在合并写入 buildGlossaryEntryFromDraft 时完成。
    */
   private syncLiveDuplicateState(draft: DraftEntry): DraftEntry {
     if (draft.status !== 'draft' || draft.editingEntryId) {
@@ -617,16 +619,8 @@ export class KnowledgeService {
       if (draft.duplicateOf === matched.id) {
         return draft
       }
-      const mergedSite =
-        draft.review.site !== null && matched.site
-          ? normalizeSite([draft.review.site, matched.site].filter(Boolean).join(', '))
-          : draft.review.site
       const next: DraftEntry = {
         ...draft,
-        review: {
-          ...draft.review,
-          ...(mergedSite !== undefined ? { site: mergedSite } : {}),
-        },
         duplicateOf: matched.id,
         mergeMode: 'merge',
       }
@@ -864,11 +858,14 @@ export class KnowledgeService {
     let skipped = 0
 
     for (const draftId of uniqueIds) {
-      const draft = this.drafts.get(draftId)
-      if (!draft || draft.status !== 'draft') {
+      const rawDraft = this.drafts.get(draftId)
+      if (!rawDraft || rawDraft.status !== 'draft') {
         skipped += 1
         continue
       }
+
+      // 同批包含多条同词同域旧草稿（或他处已先入库）时，对陈旧 duplicateOf 实时刷新，同时保留用户显式切回 create 的碰撞拦截
+      const draft = this.syncLiveDuplicateState(rawDraft)
 
       const validationErr = this.validateDraftForApprove(draft)
       if (validationErr) {
@@ -888,6 +885,8 @@ export class KnowledgeService {
 
   /**
    * 手动重试指定 entryId 的未完成或被阻断目标（6.7.4 / AC-37）。
+   * 若存在多条尚未写入 JSONL 的合并失败记录，按 snapshot.updatedAt 升序逐条基于最新 JSONL 快照重合并，
+   * 避免逆序先落盘最新记录导致较早合并草稿被永久终止并丢失其出现记录与修订。
    */
   retrySink(entryId: string): SinkReport {
     this.ensureInitialized()
@@ -899,6 +898,56 @@ export class KnowledgeService {
     if (candidates.length === 0) {
       throw new GlossaeError('E_SINK_STATE', `条目 ${entryId} 没有可重试的写入目标`)
     }
+
+    const unpersistedJsonl = candidates
+      .filter((rec) => rec.targets.find((t) => t.sink === 'jsonl')?.status !== 'ok')
+      .sort((a, b) => Date.parse(a.snapshot.updatedAt) - Date.parse(b.snapshot.updatedAt))
+
+    if (unpersistedJsonl.length > 1) {
+      let lastReport: SinkReport | null = null
+      for (const retry of unpersistedJsonl) {
+        if (!this.retryRecords.has(retry.draftId)) continue
+        const currentInJsonl = this.entries.get(retry.entryId)
+        if (
+          currentInJsonl &&
+          currentInJsonl.draftId !== retry.draftId &&
+          Date.parse(currentInJsonl.updatedAt) < Date.parse(retry.snapshot.updatedAt)
+        ) {
+          const sourceDraft = this.drafts.get(retry.draftId)
+          const snapshotHasCurrent =
+            retry.snapshot.occurrences.some((occ) => occ.draftId === currentInJsonl.draftId) ||
+            retry.snapshot.revisions.some((rev) => rev.sourceDraftId === currentInJsonl.draftId)
+          if (sourceDraft && !snapshotHasCurrent) {
+            const prevMs = Date.parse(currentInJsonl.updatedAt)
+            const origMs = Date.parse(retry.snapshot.updatedAt)
+            const mergedTs = new Date(
+              Math.max(
+                Number.isFinite(origMs) ? origMs : Date.now(),
+                (Number.isFinite(prevMs) ? prevMs : Date.now()) + 1,
+              ),
+            ).toISOString()
+            retry.snapshot = buildGlossaryEntryFromDraft({
+              draft: sourceDraft,
+              existingEntry: currentInJsonl,
+              entryId: currentInJsonl.id,
+              occurrenceId: randomUUID(),
+              revisionId: randomUUID(),
+              reviewedAt: mergedTs,
+            })
+            retry.updatedAt = this.now().toISOString()
+            this.persistSinkRetrySafe()
+          }
+        }
+        lastReport = this.executeSinkPipeline(retry, { includeBlocked: true })
+        const jsonlRes = lastReport.results.find((r) => r.sink === 'jsonl')
+        if (jsonlRes && jsonlRes.status !== 'ok') {
+          break
+        }
+      }
+      this.notifyIndexStatus()
+      return lastReport!
+    }
+
     // 优先选择仍存在 failed/pending 目标的记录（避免仅剩 blocked 的历史记录饿死待重试的新草稿），
     // 同优先级下按 updatedAt 降序选择最新记录
     candidates.sort((a, b) => {
@@ -1212,7 +1261,17 @@ export class KnowledgeService {
   private loadGlossaryFromDisk(): void {
     try {
       const read = readJsonlLatestWinsSync(this.glossaryPath, isValidGlossaryRecord)
-      this.entries = read.items
+      const normalizedEntries = new Map<string, GlossaryEntry>()
+      for (const [id, entry] of read.items.entries()) {
+        // 兼容历史 normalizeTerm 规则升级（如保留成对尾部闭括号），确保旧词条术语回灌与检索即时生效
+        const canonicalNormalized = normalizeTerm(entry.term)
+        if (canonicalNormalized && entry.normalizedTerm !== canonicalNormalized) {
+          normalizedEntries.set(id, { ...entry, normalizedTerm: canonicalNormalized })
+        } else {
+          normalizedEntries.set(id, entry)
+        }
+      }
+      this.entries = normalizedEntries
       this.jsonlOk = read.corruptLines === 0
       this.glossaryLoadReadOnly = false
       if (read.ignoredTrailingHalfLine) {
@@ -2411,24 +2470,33 @@ export class KnowledgeService {
     offset: number
   }): GlossaryEntry[] {
     const parsedQuery = parseGlossarySearchQuery(params.query)
-    const q = parsedQuery.textQuery.toLowerCase()
     const inlineTags = parsedQuery.inlineTags
     const tagFilter = parseGlossaryTagFilter(params.domain)
 
-    const filtered: GlossaryEntry[] = []
-    for (const entry of this.entries.values()) {
-      if (tagFilter && !matchesGlossaryTagFilter(entry, tagFilter)) {
-        continue
+    const runFilter = (rawText: string, tags: typeof inlineTags): GlossaryEntry[] => {
+      const terms = rawText.trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6)
+      const matched: GlossaryEntry[] = []
+      for (const entry of this.entries.values()) {
+        if (tagFilter && !matchesGlossaryTagFilter(entry, tagFilter)) {
+          continue
+        }
+        if (tags.some((t) => !matchesInlineGlossaryTag(entry, t))) {
+          continue
+        }
+        if (terms.length > 0) {
+          const hay =
+            `${entry.term}\n${entry.normalizedTerm}\n${entry.coreMeaning}\n${entry.domain ?? ''}\n${entry.site ?? ''}`.toLowerCase()
+          if (!terms.every((token) => hay.includes(token))) continue
+        }
+        matched.push(entry)
       }
-      if (inlineTags.some((t) => !matchesInlineGlossaryTag(entry, t))) {
-        continue
-      }
-      if (q) {
-        const hay =
-          `${entry.term}\n${entry.normalizedTerm}\n${entry.coreMeaning}\n${entry.domain ?? ''}\n${entry.site ?? ''}`.toLowerCase()
-        if (!hay.includes(q)) continue
-      }
-      filtered.push(entry)
+      return matched
+    }
+
+    let filtered = runFilter(parsedQuery.textQuery, inlineTags)
+    // 若 #/@ 被解析为内联标签但无命中，回退按原词做字面子串检索，避免劫持 #define / @Override / @types/node 等前缀术语
+    if (filtered.length === 0 && inlineTags.length > 0 && params.query?.trim()) {
+      filtered = runFilter(params.query.trim(), [])
     }
 
     filtered.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))

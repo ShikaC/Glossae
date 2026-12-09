@@ -4,6 +4,7 @@ import Database from 'better-sqlite3'
 import {
   matchesGlossaryTagFilter,
   matchesInlineGlossaryTag,
+  normalizeTerm,
   parseGlossarySearchQuery,
   parseGlossaryTagFilter,
 } from '@core/glossary/index'
@@ -16,7 +17,7 @@ import type { GlossaryEntry } from '@contracts/types'
  * - FTS5 查询自动转义用户特殊符号，并在中文子串未命中 FTS 分词时平滑回退到 LIKE 精确子串匹配
  */
 
-export const SQLITE_INDEX_VERSION = 2
+export const SQLITE_INDEX_VERSION = 3
 
 const DROP_FTS_SQL = `
   DROP TRIGGER IF EXISTS entries_ai;
@@ -314,29 +315,60 @@ export class SqliteGlossaryIndex {
     }
 
     const parsedQuery = parseGlossarySearchQuery(params.query)
-    const trimmedQuery = parsedQuery.textQuery
-    const inlineTags = parsedQuery.inlineTags
+    const primary = this.executeSearchInternal({
+      trimmedQuery: parsedQuery.textQuery,
+      inlineTags: parsedQuery.inlineTags,
+      domain: params.domain,
+      limit: params.limit ?? 200,
+      offset: params.offset ?? 0,
+    })
+    // 若 #/@ 词元被解析为内联标签但无命中，回退按原输入执行字面全文检索，避免劫持 #define / @Override / @types/node 等前缀术语
+    if (primary.length === 0 && parsedQuery.inlineTags.length > 0 && params.query?.trim()) {
+      return this.executeSearchInternal({
+        trimmedQuery: params.query.trim(),
+        inlineTags: [],
+        domain: params.domain,
+        limit: params.limit ?? 200,
+        offset: params.offset ?? 0,
+      })
+    }
+    return primary
+  }
+
+  private executeSearchInternal(params: {
+    trimmedQuery: string
+    inlineTags: ReturnType<typeof parseGlossarySearchQuery>['inlineTags']
+    domain?: string
+    limit: number
+    offset: number
+  }): GlossaryEntry[] {
+    if (!this.db || !this.available) {
+      throw new Error('SQLite 索引当前不可用')
+    }
+
+    const { trimmedQuery, inlineTags, limit, offset } = params
     const tagFilter = parseGlossaryTagFilter(params.domain)
     const hasPostFilter = Boolean(tagFilter || inlineTags.length > 0)
-    const limit = params.limit ?? 200
-    const offset = params.offset ?? 0
 
     // 支持领域标签、站点标签及带类型前缀（domain:xxx / site:xxx / #领域 / @站点）的精确与子串筛选，
     // 并在 SQL 层先做预过滤以避免词库超过 500 条时被提前截断。
     const filterKind = tagFilter?.mode ?? 'any'
     const filterTag = tagFilter?.lower ?? ''
 
+    const filterDomainEntries = (items: GlossaryEntry[]): GlossaryEntry[] => {
+      if (!hasPostFilter) return items
+      return items.filter((entry) => {
+        if (tagFilter && !matchesGlossaryTagFilter(entry, tagFilter)) return false
+        for (const inlineTag of inlineTags) {
+          if (!matchesInlineGlossaryTag(entry, inlineTag)) return false
+        }
+        return true
+      })
+    }
+
     const applyDomainSlice = (items: GlossaryEntry[]): GlossaryEntry[] => {
       if (!hasPostFilter) return items
-      return items
-        .filter((entry) => {
-          if (tagFilter && !matchesGlossaryTagFilter(entry, tagFilter)) return false
-          for (const inlineTag of inlineTags) {
-            if (!matchesInlineGlossaryTag(entry, inlineTag)) return false
-          }
-          return true
-        })
-        .slice(offset, offset + limit)
+      return filterDomainEntries(items).slice(offset, offset + limit)
     }
 
     const escapeLike = (raw: string): string => raw.replace(/[\\%_]/g, '\\$&')
@@ -410,20 +442,24 @@ export class SqliteGlossaryIndex {
             ? this.db.prepare(sql).all(ftsQuery, ...tagBindArgs, domainScanLimit)
             : this.db.prepare(sql).all(ftsQuery, limit, offset)
         ) as Array<{ payload_json: string }>
-        const matched = applyDomainSlice(this.parseRows(rows))
+        const parsedRows = this.parseRows(rows)
+        const postFiltered = hasPostFilter ? filterDomainEntries(parsedRows) : parsedRows
+        const matched = hasPostFilter ? postFiltered.slice(offset, offset + limit) : postFiltered
         if (matched.length > 0) {
           return matched
         }
-        // 分页偏移越界时按相同领域条件确认 FTS5 是否实际存在结果，防止末页穿透进入 LIKE 或跨领域误短路
+        // 分页偏移越界时精确确认 FTS5 在后置标签过滤后是否确实存在命中，避免宽松 SQL LIKE 探针误短路
         if (offset > 0) {
-          const probeSql = hasPostFilter
-            ? `SELECT 1 AS hit FROM entries_fts f JOIN entries e ON e.rowid = f.rowid WHERE entries_fts MATCH ? ${tagWhereSql} LIMIT 1`
-            : `SELECT 1 AS hit FROM entries_fts WHERE entries_fts MATCH ? LIMIT 1`
-          const probe = hasPostFilter
-            ? this.db.prepare(probeSql).get(ftsQuery, ...tagBindArgs)
-            : this.db.prepare(probeSql).get(ftsQuery)
-          if (probe) {
-            ftsTotalMatched = true
+          if (hasPostFilter) {
+            if (postFiltered.length > 0) {
+              ftsTotalMatched = true
+            }
+          } else {
+            const probeSql = `SELECT 1 AS hit FROM entries_fts WHERE entries_fts MATCH ? LIMIT 1`
+            const probe = this.db.prepare(probeSql).get(ftsQuery)
+            if (probe) {
+              ftsTotalMatched = true
+            }
           }
         }
       } catch {
@@ -508,10 +544,11 @@ export class SqliteGlossaryIndex {
   }
 
   private toRowParams(entry: GlossaryEntry) {
+    const canonicalNormalized = normalizeTerm(entry.term) || entry.normalizedTerm
     return {
       id: entry.id,
       term: entry.term,
-      normalized_term: entry.normalizedTerm,
+      normalized_term: canonicalNormalized,
       domain: entry.domain,
       site: entry.site ?? null,
       action: entry.action,

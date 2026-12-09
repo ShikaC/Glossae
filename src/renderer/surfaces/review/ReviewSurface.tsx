@@ -136,6 +136,8 @@ export function ReviewSurface() {
     mergeMode: 'create',
   })
   const mergeModeEditSeqRef = useRef(0)
+  const mergeModeTouchedRef = useRef(false)
+  const siteTouchedRef = useRef(false)
   const duplicateLoadSeqRef = useRef(0)
   const sinkRefreshSeqRef = useRef(0)
   const closingRef = useRef(false)
@@ -150,6 +152,8 @@ export function ReviewSurface() {
       evidenceQuote: next.review.evidenceQuote,
       mergeMode: next.mergeMode,
     }
+    mergeModeTouchedRef.current = false
+    siteTouchedRef.current = false
     setDraft(next)
     setTerm(next.review.term)
     setDomain(next.review.domain ?? '')
@@ -354,9 +358,13 @@ export function ReviewSurface() {
       if (activeDraftIdRef.current !== draft.id) return null
       const targetDraftId = draft.id
       if (override?.domain !== undefined) formRef.current.domain = override.domain
-      if (override?.site !== undefined) formRef.current.site = override.site
+      if (override?.site !== undefined) {
+        formRef.current.site = override.site
+        siteTouchedRef.current = true
+      }
       if (override?.mergeMode !== undefined) {
         formRef.current.mergeMode = override.mergeMode
+        mergeModeTouchedRef.current = true
         mergeModeEditSeqRef.current += 1
       }
       const mySeq = ++saveSeqRef.current
@@ -409,16 +417,19 @@ export function ReviewSurface() {
         }
 
         try {
+          const shouldSendMergeMode =
+            override?.mergeMode !== undefined || mergeModeTouchedRef.current
+          const shouldSendSite = trimmedSite.length > 0 || siteTouchedRef.current
           const updated = await window.glossae.invoke('draft:update', {
             draftId: targetDraftId,
             patch: {
               term: trimmedTerm,
               domain: trimmedDomain ? trimmedDomain : null,
-              site: trimmedSite ? trimmedSite : null,
+              ...(shouldSendSite ? { site: trimmedSite ? trimmedSite : null } : {}),
               coreMeaning: trimmedMeaning,
               keyPoints: currentKeyPoints,
               evidenceQuote: trimmedEvidence,
-              mergeMode: snap.mergeMode,
+              ...(shouldSendMergeMode ? { mergeMode: snap.mergeMode } : {}),
             },
           })
           if (activeDraftIdRef.current !== targetDraftId || saveSeqRef.current !== mySeq) {
@@ -506,8 +517,22 @@ export function ReviewSurface() {
       const res = await window.glossae.invoke('knowledge:approve', { draftIds: [latest.id] })
       if (activeDraftIdRef.current !== targetDraftId) return
       if (res.invalid.length > 0) {
-        setFieldError(res.invalid[0]!)
-        showToast(res.invalid[0]!.message)
+        const firstErr = res.invalid[0]!
+        // 审批校验失败（如他处先入库导致重复状态变化）时重新拉取草稿与重复词条信息，立即露出合并切换控件避免审核窗死锁
+        try {
+          const refreshed = await window.glossae.invoke('draft:get', { draftId: latest.id })
+          if (activeDraftIdRef.current !== targetDraftId) return
+          setDraft(refreshed)
+          formRef.current.mergeMode = refreshed.mergeMode
+          setMergeMode(refreshed.mergeMode)
+          mergeModeTouchedRef.current = false
+          await loadDuplicateEntry(refreshed.duplicateOf, targetDraftId)
+        } catch {
+          // 忽略拉取异常，仍展示校验报错
+        }
+        if (activeDraftIdRef.current !== targetDraftId) return
+        setFieldError(firstErr)
+        showToast(firstErr.message)
         return
       }
       if (res.reports.length > 0) {
@@ -957,11 +982,13 @@ export function ReviewSurface() {
                   isZh={isZh}
                   onChange={(nextSite) => {
                     formRef.current.site = nextSite
+                    siteTouchedRef.current = true
                     setSite(nextSite)
                     markDirty()
                   }}
                   onCommit={(nextSite) => {
                     formRef.current.site = nextSite
+                    siteTouchedRef.current = true
                     setSite(nextSite)
                     markDirty()
                     void persistDraftEdits({ site: nextSite })
