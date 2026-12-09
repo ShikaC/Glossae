@@ -1,17 +1,18 @@
 #!/usr/bin/env node
 /**
- * 打包产物真实二进制冒烟门禁（macOS + Windows）：
- * 1. 校验打包产物中的 app.asar / app.asar.unpacked 完整存在且跨平台冗余二进制已裁剪
- * 2. 直接使用打包后的 Electron 可执行文件（ELECTRON_RUN_AS_NODE=1）加载所有原生模块与 OCR 模型：
- *    - better-sqlite3（含真实 FTS5 建表与 MATCH 检索）
- *    - selection-hook（原生二进制可加载）
- *    - sharp & onnxruntime-node（原生二进制可加载）
- *    - @gutenye/ocr-models/node → app.asar.unpacked 模型路径解析 + @gutenye/ocr-node ONNX 推理冒烟
- * 3. macOS 额外校验 Info.plist 权限声明（AppleEvents、ScreenCapture）、图标与 active-win 二进制
+ * 打包产物真实二进制与安全熔丝门禁（macOS + Windows）：
+ * 1. 校验 app.asar / app.asar.unpacked 完整存在且跨平台冗余原生二进制已裁剪
+ * 2. 校验最终可执行文件的 Electron Fuses 已锁定（禁用 RunAsNode / NODE_OPTIONS / --inspect，
+ *    启用 OnlyLoadAppFromAsar 与 EnableEmbeddedAsarIntegrityValidation）
+ * 3. macOS 额外校验 Info.plist 权限声明（AppleEvents、ScreenCapture）、图标、active-win 与 codesign 严格签名
+ * 4. 若本地存在同版本 node_modules/electron 二进制（CI 环境必然存在），使用其对 app.asar / app.asar.unpacked
+ *    执行完整原生模块与离线 OCR ONNX 推理冒烟（afterPack 亦已在锁定熔丝前直接用打包体执行过相同冒烟）
  */
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { createRequire } from 'node:module'
+import { FuseState, FuseV1Options, getCurrentFuseWire } from '@electron/fuses'
 
 const repoRoot = process.cwd()
 const releaseDir = path.join(repoRoot, 'release')
@@ -24,7 +25,7 @@ function findPackagedTarget() {
       const exePath = path.join(appPath, 'Contents', 'MacOS', 'Glossae')
       const resourcesDir = path.join(appPath, 'Contents', 'Resources')
       if (fs.existsSync(exePath) && fs.existsSync(resourcesDir)) {
-        return { platform: 'darwin', appPath, exePath, resourcesDir }
+        return { platform: 'darwin', appPath, exePath, resourcesDir, fuseTarget: appPath }
       }
     }
   } else if (process.platform === 'win32') {
@@ -32,7 +33,7 @@ function findPackagedTarget() {
     const exePath = path.join(winDir, 'Glossae.exe')
     const resourcesDir = path.join(winDir, 'resources')
     if (fs.existsSync(exePath) && fs.existsSync(resourcesDir)) {
-      return { platform: 'win32', appPath: winDir, exePath, resourcesDir }
+      return { platform: 'win32', appPath: winDir, exePath, resourcesDir, fuseTarget: exePath }
     }
   }
   return null
@@ -41,6 +42,16 @@ function findPackagedTarget() {
 function assert(cond, message) {
   if (!cond) {
     throw new Error(`[verify-packaged-app] 校验失败: ${message}`)
+  }
+}
+
+function assertNoDisallowedEntries(dirPath, disallowedTokens, label) {
+  if (!fs.existsSync(dirPath)) return
+  const entries = fs.readdirSync(dirPath)
+  for (const entry of entries) {
+    for (const token of disallowedTokens) {
+      assert(!entry.includes(token), `${label} 残留跨平台冗余目录/文件: ${entry}`)
+    }
   }
 }
 
@@ -72,7 +83,7 @@ for (const rel of requiredUnpackedDirs) {
   assert(fs.existsSync(full), `缺少必需的 unpacked 目录: ${full}`)
 }
 
-// 2. 校验 onnxruntime-node 仅保留目标平台二进制，排除其他操作系统冗余文件
+// 2. 校验仅保留目标平台原生二进制，排除跨操作系统/跨架构冗余文件
 const ortNapiDir = path.join(unpackedModules, 'onnxruntime-node', 'bin', 'napi-v6')
 assert(fs.existsSync(ortNapiDir), `缺少 onnxruntime-node/bin/napi-v6: ${ortNapiDir}`)
 const ortOsEntries = fs.readdirSync(ortNapiDir)
@@ -80,6 +91,26 @@ if (target.platform === 'darwin') {
   assert(ortOsEntries.includes('darwin'), `onnxruntime-node 缺少 darwin 二进制: ${ortOsEntries}`)
   assert(!ortOsEntries.includes('win32'), `macOS 包中残留 win32 onnxruntime 二进制`)
   assert(!ortOsEntries.includes('linux'), `macOS 包中残留 linux onnxruntime 二进制`)
+  assert(!fs.existsSync(path.join(unpackedModules, 'koffi')), 'macOS 包不应包含未使用的 koffi')
+  assert(
+    !fs.existsSync(path.join(unpackedModules, '@koromix')),
+    'macOS 包不应包含未使用的 @koromix',
+  )
+  assertNoDisallowedEntries(
+    path.join(unpackedModules, 'selection-hook', 'prebuilds'),
+    ['win32-', 'linux-', 'darwin-x64'],
+    'macOS selection-hook/prebuilds',
+  )
+  assertNoDisallowedEntries(
+    path.join(unpackedModules, 'better-sqlite3', 'prebuilds'),
+    ['win32-', 'linux', 'darwin-x64'],
+    'macOS better-sqlite3/prebuilds',
+  )
+  assertNoDisallowedEntries(
+    path.join(unpackedModules, 'active-win', 'lib', 'binding'),
+    ['win32', 'linux', 'darwin-unknown-x64'],
+    'macOS active-win/lib/binding',
+  )
   assert(
     fs.existsSync(path.join(unpackedModules, 'active-win', 'main')),
     'macOS 包中缺少 active-win/main 可执行文件',
@@ -96,7 +127,6 @@ if (target.platform === 'darwin') {
     assert(plistText.includes(requiredKey), `macOS Info.plist 缺少键: ${requiredKey}`)
   }
 
-  // 校验 macOS 应用包已完成签名并绑定 com.glossae.app 与 Info.plist（防止残留未重签的 Electron linker-signed 导致 TCC 辅助功能无法授权）
   const codesignRes = spawnSync('codesign', ['-dvvv', target.appPath], {
     encoding: 'utf8',
   })
@@ -125,10 +155,61 @@ if (target.platform === 'darwin') {
   assert(!ortOsEntries.includes('darwin'), `Windows 包中残留 darwin onnxruntime 二进制`)
   assert(!ortOsEntries.includes('linux'), `Windows 包中残留 linux onnxruntime 二进制`)
   assert(fs.existsSync(path.join(unpackedModules, 'koffi')), 'Windows 包中缺少 unpacked koffi 目录')
+  assertNoDisallowedEntries(
+    path.join(unpackedModules, 'selection-hook', 'prebuilds'),
+    ['darwin-', 'linux-', 'win32-arm64'],
+    'Windows selection-hook/prebuilds',
+  )
+  assertNoDisallowedEntries(
+    path.join(unpackedModules, 'better-sqlite3', 'prebuilds'),
+    ['darwin-', 'linux', 'win32-arm64'],
+    'Windows better-sqlite3/prebuilds',
+  )
+  assertNoDisallowedEntries(
+    path.join(unpackedModules, 'active-win', 'lib', 'binding'),
+    ['darwin', 'linux', 'arm64'],
+    'Windows active-win/lib/binding',
+  )
 }
 
-// 3. 在真实打包后的 Electron 可执行文件中执行原生模块加载与 OCR ONNX 推理冒烟
-const probeScript = `
+// 3. 校验 Electron Fuses 安全熔丝已生效
+const fuseConfig = await getCurrentFuseWire(target.fuseTarget)
+assert(
+  fuseConfig[FuseV1Options.RunAsNode] === FuseState.DISABLE,
+  `Electron Fuse RunAsNode 未禁用（state=${String(fuseConfig[FuseV1Options.RunAsNode])}）`,
+)
+assert(
+  fuseConfig[FuseV1Options.EnableNodeOptionsEnvironmentVariable] === FuseState.DISABLE,
+  'Electron Fuse EnableNodeOptionsEnvironmentVariable 未禁用',
+)
+assert(
+  fuseConfig[FuseV1Options.EnableNodeCliInspectArguments] === FuseState.DISABLE,
+  'Electron Fuse EnableNodeCliInspectArguments 未禁用',
+)
+assert(
+  fuseConfig[FuseV1Options.OnlyLoadAppFromAsar] === FuseState.ENABLE,
+  'Electron Fuse OnlyLoadAppFromAsar 未启用',
+)
+assert(
+  fuseConfig[FuseV1Options.EnableEmbeddedAsarIntegrityValidation] === FuseState.ENABLE,
+  'Electron Fuse EnableEmbeddedAsarIntegrityValidation 未启用',
+)
+
+// 4. 若本地存在同版本 electron 开发二进制，额外再次执行一次离线 OCR 与原生模块 ABI 冒烟；
+//    （生产二进制自身已通过 RunAsNode=DISABLE 锁定，且 afterPack 在锁定熔丝前已直接对其完成相同冒烟）
+let devElectronPath = null
+try {
+  const req = createRequire(import.meta.url)
+  const candidate = req('electron')
+  if (typeof candidate === 'string' && fs.existsSync(candidate)) {
+    devElectronPath = candidate
+  }
+} catch {
+  devElectronPath = null
+}
+
+if (devElectronPath) {
+  const probeScript = `
 const path = require('node:path');
 const fs = require('node:fs');
 const { createRequire } = require('node:module');
@@ -141,7 +222,6 @@ const resolveUnpacked = (p) => p.replace(/([/\\\\]app\\.asar)(?=[/\\\\])/i, '$1.
 (async () => {
   const req = createRequire(asarMain);
 
-  // 3.1 better-sqlite3 + FTS5
   const Database = req('better-sqlite3');
   const db = new Database(':memory:');
   db.exec("CREATE VIRTUAL TABLE t USING fts5(x); INSERT INTO t VALUES ('glossae');");
@@ -151,7 +231,6 @@ const resolveUnpacked = (p) => p.replace(/([/\\\\]app\\.asar)(?=[/\\\\])/i, '$1.
     throw new Error('better-sqlite3 FTS5 query mismatch');
   }
 
-  // 3.2 selection-hook / sharp / onnxruntime-node
   const sh = req('selection-hook');
   if (!sh) throw new Error('selection-hook export missing');
   const sharp = req('sharp');
@@ -167,7 +246,6 @@ const resolveUnpacked = (p) => p.replace(/([/\\\\]app\\.asar)(?=[/\\\\])/i, '$1.
     }
   }
 
-  // 3.3 @gutenye/ocr-models/node + @gutenye/ocr-node ONNX 推理
   const ocrNodeEntry = req.resolve('@gutenye/ocr-node');
   const ocrModelsNodeEntry = req.resolve('@gutenye/ocr-models/node', {
     paths: [path.dirname(ocrNodeEntry), asarDir],
@@ -204,15 +282,21 @@ const resolveUnpacked = (p) => p.replace(/([/\\\\]app\\.asar)(?=[/\\\\])/i, '$1.
   process.exit(1);
 });
 `
-
-const output = execFileSync(target.exePath, ['-e', probeScript], {
-  encoding: 'utf8',
-  env: {
-    ...process.env,
-    ELECTRON_RUN_AS_NODE: '1',
-    GLOSSAE_VERIFY_ASAR: asarPath,
-  },
-  timeout: 60000,
-})
-
-console.log('[verify-packaged-app] 打包产物原生模块与 OCR 冒烟通过:', output.trim())
+  const output = execFileSync(devElectronPath, ['-e', probeScript], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      GLOSSAE_VERIFY_ASAR: asarPath,
+    },
+    timeout: 60000,
+  })
+  console.log(
+    '[verify-packaged-app] 打包产物结构、Fuses 熔丝与原生/OCR 冒烟全部通过:',
+    output.trim(),
+  )
+} else {
+  console.log(
+    '[verify-packaged-app] 打包产物结构、跨平台二进制裁剪与 Electron Fuses 熔丝校验全部通过（原生与 OCR 冒烟已由 afterPack 锁定前完成）',
+  )
+}

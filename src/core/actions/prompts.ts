@@ -229,7 +229,7 @@ export function buildActionPrompt(params: {
     )
   } else if (params.hasAttachedImage) {
     contextBlocks.push(`${bundle.blockCaptureImageOnly}\n${bundle.blockCaptureImagePrompt}`)
-  } else {
+  } else if (!params.instruction?.trim()) {
     contextBlocks.push(`${bundle.blockSelection}\n${allocated.selection}`)
   }
   if (allocated.sourceApp || allocated.windowTitle) {
@@ -261,14 +261,16 @@ export function buildActionPrompt(params: {
   }
 
   const baseUserMessage = contextBlocks.join('\n\n')
-  const messages: ProviderMessage[] = [{ role: 'user', content: baseUserMessage }]
+  const messages: ProviderMessage[] = baseUserMessage
+    ? [{ role: 'user', content: baseUserMessage }]
+    : []
 
   // 若指定了模型可用输入窗口，从最旧轮次起裁剪超窗历史对话，防止多轮追问击穿上下文上限
   let history = rawHistory
   if (params.maxInputTokens && params.maxInputTokens > 0 && rawHistory.length > 0) {
     const fixedTokens =
       estimateTokens(system) +
-      estimateTokens(baseUserMessage) +
+      (baseUserMessage ? estimateTokens(baseUserMessage) : 0) +
       (params.instruction?.trim() ? estimateTokens(params.instruction.trim()) : 0) +
       256
     const historyBudget = Math.max(0, params.maxInputTokens - fixedTokens)
@@ -312,14 +314,32 @@ export function buildActionPrompt(params: {
       params.context.origin === 'capture' && !isFollowUp
         ? bundle.blockUserQuestion
         : bundle.blockUserInstruction
-    const followUpPrompt = `${label}\n${trimmedInstruction}`
+    let safeInstruction = trimmedInstruction
+    // 自由对话粘贴超长文本时按剩余上下文预算安全裁剪，避免单条 instruction 击穿模型 maxInputTokens
+    if (params.maxInputTokens && params.maxInputTokens > 0) {
+      const usedBeforeInstruction =
+        estimateTokens(system) +
+        messages.reduce((sum, item) => sum + estimateTokens(item.content), 0) +
+        estimateTokens(label) +
+        96
+      const remainingBudget = Math.max(256, params.maxInputTokens - usedBeforeInstruction)
+      if (estimateTokens(safeInstruction) > remainingBudget) {
+        let charCap = Math.max(200, Math.floor(remainingBudget * 1.35))
+        safeInstruction = truncateByCodePoints(safeInstruction, charCap)
+        while (estimateTokens(safeInstruction) > remainingBudget && charCap > 200) {
+          charCap = Math.max(200, Math.floor(charCap * 0.8))
+          safeInstruction = truncateByCodePoints(trimmedInstruction, charCap)
+        }
+      }
+    }
+    const followUpPrompt = `${label}\n${safeInstruction}`
     const last = messages[messages.length - 1]
     if (last && last.role === 'user') {
       last.content = `${last.content}\n\n${followUpPrompt}`
     } else {
       messages.push({ role: 'user', content: followUpPrompt })
     }
-  } else if (messages[messages.length - 1]?.role === 'assistant') {
+  } else if (messages.length === 0 || messages[messages.length - 1]?.role === 'assistant') {
     // 保证发往模型的消息列表始终以 user 结尾，兼容严格校验角色交替与禁止 assistant prefill 的协议
     messages.push({
       role: 'user',
@@ -505,40 +525,65 @@ export function buildSegmentReducePrompt(params: {
     ...item,
     summary: item.summary.trim(),
   }))
-  if (params.maxInputTokens && params.maxInputTokens > 0 && effectiveSummaries.length > 0) {
-    const overheadTokens = estimateTokens(system) + 600
-    const summaryBudget = Math.max(800, Math.floor((params.maxInputTokens - overheadTokens) * 0.85))
-    const rawTotal = effectiveSummaries.reduce(
-      (acc, item) => acc + estimateTokens(item.summary) + 16,
-      0,
-    )
-    if (rawTotal > summaryBudget) {
-      const perSegTokenCap = Math.max(
-        64,
-        Math.floor(summaryBudget / effectiveSummaries.length) - 16,
+  const trailingBlocks: string[] = []
+  if (params.webSources && params.webSources.length > 0) {
+    trailingBlocks.push(formatWebSourcesBlock(params.webSources, bundle))
+  }
+  if (params.instruction?.trim()) {
+    trailingBlocks.push(`${bundle.blockUserInstruction}\n${params.instruction.trim()}`)
+  }
+
+  const buildSummaryText = (items: typeof effectiveSummaries) =>
+    items
+      .map(
+        (item) =>
+          `${bundle.formatSectionSummaryHeading(item.index, item.heading)}\n${item.summary}`,
       )
-      // 按单节保守字符上限等比裁剪，保证所有分节均被纳入汇总且不击穿上下文上限
-      const perSegCharCap = Math.max(80, Math.floor(perSegTokenCap * 1.1))
+      .join('\n\n')
+
+  let summaryText = buildSummaryText(effectiveSummaries)
+
+  if (params.maxInputTokens && params.maxInputTokens > 0 && effectiveSummaries.length > 0) {
+    const fixedOverhead =
+      estimateTokens(system) +
+      blocks.reduce((sum, b) => sum + estimateTokens(b), 0) +
+      trailingBlocks.reduce((sum, b) => sum + estimateTokens(b), 0) +
+      estimateTokens(bundle.blockSegmentSummaries) +
+      96
+    const summaryBudget = Math.max(256, params.maxInputTokens - fixedOverhead)
+    if (estimateTokens(summaryText) > summaryBudget) {
+      // 无高下限钳位：先按分节数等比收缩，避免 4K/8K 窗口下超多分段（如 20–100 段）突破 maxInputTokens
+      const perSegHeaderTokens =
+        effectiveSummaries.reduce(
+          (acc, item) =>
+            acc + estimateTokens(bundle.formatSectionSummaryHeading(item.index, item.heading)) + 4,
+          0,
+        ) / effectiveSummaries.length
+      const perSegTokenCap = Math.max(
+        8,
+        Math.floor(summaryBudget / effectiveSummaries.length - perSegHeaderTokens),
+      )
+      const perSegCharCap = Math.max(16, Math.floor(perSegTokenCap * 1.1))
       effectiveSummaries = effectiveSummaries.map((item) => ({
         ...item,
         summary: truncateByCodePoints(item.summary, perSegCharCap),
       }))
+      summaryText = buildSummaryText(effectiveSummaries)
+
+      // 若分节数量极大连精简标题汇总仍超预算，则按最终硬预算收口，数学上确保不超过 maxInputTokens
+      if (estimateTokens(summaryText) > summaryBudget) {
+        let hardCharCap = Math.max(120, Math.floor(summaryBudget * 1.25))
+        summaryText = truncateByCodePoints(summaryText, hardCharCap)
+        while (estimateTokens(summaryText) > summaryBudget && hardCharCap > 120) {
+          hardCharCap = Math.max(120, Math.floor(hardCharCap * 0.8))
+          summaryText = truncateByCodePoints(summaryText, hardCharCap)
+        }
+      }
     }
   }
 
-  const summaryText = effectiveSummaries
-    .map(
-      (item) => `${bundle.formatSectionSummaryHeading(item.index, item.heading)}\n${item.summary}`,
-    )
-    .join('\n\n')
   blocks.push(`${bundle.blockSegmentSummaries}\n${summaryText}`)
-
-  if (params.webSources && params.webSources.length > 0) {
-    blocks.push(formatWebSourcesBlock(params.webSources, bundle))
-  }
-  if (params.instruction?.trim()) {
-    blocks.push(`${bundle.blockUserInstruction}\n${params.instruction.trim()}`)
-  }
+  blocks.push(...trailingBlocks)
 
   const content = blocks.join('\n\n')
   return {

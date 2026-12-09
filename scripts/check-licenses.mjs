@@ -34,13 +34,37 @@ const ALLOWED_DYNAMIC_EXCEPTIONS = [
     license: 'LGPL-3.0-or-later',
     reason: 'sharp 动态链接的 libvips 预编译共享库，独立于应用 MIT 源码分发（LGPL-3.0 §4）',
   },
+  {
+    packagePrefix: '@img/sharp-win32-',
+    license: 'Apache-2.0 AND LGPL-3.0-or-later',
+    reason:
+      'Windows 平台 sharp 预编译包内动态链接的 libvips DLL，符合 LGPL-3.0 §4 动态链接分发要求',
+  },
 ]
 
-const pnpmCmd = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
-const raw = execFileSync(pnpmCmd, ['licenses', 'list', '--json', '--prod'], {
-  encoding: 'utf8',
-  maxBuffer: 20 * 1024 * 1024,
-})
+function readProductionLicensesJson() {
+  // Windows + Node 22/24 对 .cmd 直接调用 execFileSync 未传 shell:true 会必抛 EINVAL（CVE-2024-27980 修复）。
+  // 优先复用当前 pnpm 执行入口（npm_execpath），否则在 win32 下启用 shell:true 调用 pnpm.cmd。
+  const execOpts = {
+    encoding: 'utf8',
+    maxBuffer: 20 * 1024 * 1024,
+  }
+  const npmExecPath = process.env.npm_execpath
+  if (npmExecPath && /pnpm/i.test(npmExecPath) && npmExecPath.endsWith('.cjs')) {
+    return execFileSync(
+      process.execPath,
+      [npmExecPath, 'licenses', 'list', '--json', '--prod'],
+      execOpts,
+    )
+  }
+  const pnpmCmd = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
+  return execFileSync(pnpmCmd, ['licenses', 'list', '--json', '--prod'], {
+    ...execOpts,
+    ...(process.platform === 'win32' ? { shell: true } : {}),
+  })
+}
+
+const raw = readProductionLicensesJson()
 
 const grouped = JSON.parse(raw)
 const violations = []

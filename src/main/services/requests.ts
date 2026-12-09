@@ -1448,11 +1448,12 @@ export class RequestPipelineService {
           !shouldAttachImage &&
           docText.length > 0 &&
           (textRoute.strategy === 'segmented' || textRoute.strategy === 'forcedSegmented')
+        const mapHardLimit = Math.max(512, textRoute.availableWindow - 320)
         const segments = shouldUseSegmented
           ? splitDocumentIntoSegments(
               docText,
-              textRoute.segmentTargetTokens,
-              textRoute.availableWindow,
+              Math.min(textRoute.segmentTargetTokens, mapHardLimit),
+              mapHardLimit,
             )
           : []
         const hasNextCandidate = candidateIndex + 1 < failoverChain.length
@@ -2616,8 +2617,9 @@ export class RequestPipelineService {
       const persistedDocText = params.record.documentText?.trim() ?? ''
       const hasPersistedDoc = persistedDocText.length > 0
       const persistedImageDataUrl = params.record.captureImageDataUrl?.trim() || null
+      // 自由会话不将当前轮 instruction 回填到 L0 selection，避免 buildActionPrompt 重复发送 2 倍用户输入或破坏多轮对话时序
       const baseSelection =
-        params.record.selectionText?.trim() || params.record.ocrText?.trim() || instruction
+        params.record.selectionText?.trim() || params.record.ocrText?.trim() || ''
       const snapshot: ContextSnapshot = {
         id: randomUUID(),
         selection: baseSelection,

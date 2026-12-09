@@ -23,6 +23,7 @@ asarUnpack:
   - node_modules/@koromix/**/*
 
 npmRebuild: true
+afterPack: scripts/after-pack.mjs
 afterSign: scripts/after-sign.mjs
 
 mac:
@@ -38,9 +39,20 @@ mac:
     - out/**/*
     - package.json
     - LICENSE
+    - '!node_modules/koffi/**/*'
+    - '!node_modules/@koromix/**/*'
     - '!node_modules/onnxruntime-node/bin/napi-v6/win32/**/*'
     - '!node_modules/onnxruntime-node/bin/napi-v6/linux/**/*'
     - '!node_modules/onnxruntime-node/bin/napi-v6/darwin/x64/**/*'
+    - '!node_modules/selection-hook/prebuilds/win32-*/**/*'
+    - '!node_modules/selection-hook/prebuilds/linux-*/**/*'
+    - '!node_modules/selection-hook/prebuilds/darwin-x64/**/*'
+    - '!node_modules/better-sqlite3/prebuilds/win32-*'
+    - '!node_modules/better-sqlite3/prebuilds/linux*'
+    - '!node_modules/better-sqlite3/prebuilds/darwin-x64*'
+    - '!node_modules/active-win/lib/binding/*darwin*x64*/**/*'
+    - '!node_modules/active-win/lib/binding/*win32*/**/*'
+    - '!node_modules/active-win/lib/binding/*linux*/**/*'
   target:
     - target: dmg
       arch:
@@ -56,9 +68,22 @@ win:
     - out/**/*
     - package.json
     - LICENSE
+    - '!node_modules/@koromix/koffi-darwin-*/**/*'
+    - '!node_modules/@koromix/koffi-linux-*/**/*'
+    - '!node_modules/@koromix/koffi-win32-arm64/**/*'
+    - '!node_modules/@koromix/koffi-win32-ia32/**/*'
     - '!node_modules/onnxruntime-node/bin/napi-v6/darwin/**/*'
     - '!node_modules/onnxruntime-node/bin/napi-v6/linux/**/*'
     - '!node_modules/onnxruntime-node/bin/napi-v6/win32/arm64/**/*'
+    - '!node_modules/selection-hook/prebuilds/darwin-*/**/*'
+    - '!node_modules/selection-hook/prebuilds/linux-*/**/*'
+    - '!node_modules/selection-hook/prebuilds/win32-arm64/**/*'
+    - '!node_modules/better-sqlite3/prebuilds/darwin-*'
+    - '!node_modules/better-sqlite3/prebuilds/linux*'
+    - '!node_modules/better-sqlite3/prebuilds/win32-arm64*'
+    - '!node_modules/active-win/lib/binding/*darwin*/**/*'
+    - '!node_modules/active-win/lib/binding/*linux*/**/*'
+    - '!node_modules/active-win/lib/binding/*win32*arm64*/**/*'
   target:
     - target: nsis
       arch:

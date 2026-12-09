@@ -219,7 +219,7 @@ export class WindowManager {
   private onSearchWindowResize?: () => void
   private onSearchWindowClosedByUser?: () => void
   private onCaptureCursorDisplayChanged?: (displayId: number) => void
-  private onCaptureOverlayDestroyed?: (senderId: number) => void
+  private onCaptureOverlayDestroyed?: (senderId: number, forceReleaseAll?: boolean) => void
 
   constructor(options: WindowManagerOptions) {
     this.options = options
@@ -263,7 +263,7 @@ export class WindowManager {
     onSearchWindowResize?: () => void
     onSearchWindowClosedByUser?: () => void
     onCaptureCursorDisplayChanged?: (displayId: number) => void
-    onCaptureOverlayDestroyed?: (senderId: number) => void
+    onCaptureOverlayDestroyed?: (senderId: number, forceReleaseAll?: boolean) => void
   }): void {
     this.onResultPanelReloaded = callbacks.onResultPanelReloaded
     this.onResultWindowClosedByUser = callbacks.onResultWindowClosedByUser
@@ -1119,7 +1119,26 @@ export class WindowManager {
       overlay.loaded = false
     })
 
+    let loadTimeoutTimer: NodeJS.Timeout | null = setTimeout(() => {
+      loadTimeoutTimer = null
+      if (win.isDestroyed() || overlay.loaded || !this.captureOverlaysVisible) return
+      this.options.logger?.warn('window', {
+        code: 'E_CAPTURE_FAILED',
+        message: `capture 覆盖层加载握手超时（displayId=${display.displayId}），立即释放全屏覆盖层`,
+      })
+      this.closeCaptureOverlays()
+      this.onCaptureOverlayDestroyed?.(senderId, true)
+    }, 4000)
+
+    const clearLoadTimeout = () => {
+      if (loadTimeoutTimer) {
+        clearTimeout(loadTimeoutTimer)
+        loadTimeoutTimer = null
+      }
+    }
+
     win.webContents.on('did-finish-load', () => {
+      clearLoadTimeout()
       overlay.loaded = true
       const queue = overlay.pendingSends.splice(0, overlay.pendingSends.length)
       for (const msg of queue) {
@@ -1140,15 +1159,17 @@ export class WindowManager {
     })
 
     win.webContents.on('render-process-gone', (_event, details) => {
+      clearLoadTimeout()
       this.options.logger?.warn('window', {
         code: 'E_RENDERER_CRASHED',
         message: `capture 覆盖层渲染进程异常退出（displayId=${display.displayId}, reason=${details.reason}），立即释放覆盖层`,
       })
       this.closeCaptureOverlays()
-      this.onCaptureOverlayDestroyed?.(senderId)
+      this.onCaptureOverlayDestroyed?.(senderId, true)
     })
 
     win.on('closed', () => {
+      clearLoadTimeout()
       overlay.pendingSends.length = 0
       this.senderToSurface.delete(senderId)
       if (this.captureOverlays.get(display.displayId) === overlay) {
@@ -1159,16 +1180,20 @@ export class WindowManager {
         this.captureCursorWatchTimer = null
       }
       if (!this.closingCaptureOverlays) {
-        this.onCaptureOverlayDestroyed?.(senderId)
+        this.onCaptureOverlayDestroyed?.(senderId, false)
       }
     })
 
     void this.loadSurfaceUrl(win, 'capture', { displayId: String(display.displayId) }).catch(
       (err) => {
+        clearLoadTimeout()
         if (win.isDestroyed()) return
         this.options.logger?.warn('window', {
-          message: `capture 覆盖层加载失败: ${err instanceof Error ? err.message : String(err)}`,
+          code: 'E_CAPTURE_FAILED',
+          message: `capture 覆盖层加载失败，立即释放覆盖层: ${err instanceof Error ? err.message : String(err)}`,
         })
+        this.closeCaptureOverlays()
+        this.onCaptureOverlayDestroyed?.(senderId, true)
       },
     )
     return overlay
