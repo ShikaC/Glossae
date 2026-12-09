@@ -261,15 +261,16 @@ export class CaptureService {
   }
 
   /**
-   * 承载层或抓取 owner 意外销毁时取消本次抓取并释放会话（AC-71）。
+   * 承载层、抓取 owner 意外销毁或任一覆盖层崩溃触发全局关闭时取消本次抓取并释放会话（AC-71）。
    */
-  handleOverlayDestroyed(senderId: number): void {
+  handleOverlayDestroyed(senderId: number, forceReleaseAll = false): void {
     const rec = this.active
     if (!rec || rec.enteredResultPanel) return
-    if (rec.ownerSenderId === senderId) {
+    if (forceReleaseAll || rec.ownerSenderId === senderId) {
+      rec.released = true
       this.windowBridge.closeOverlays()
       this.active = null
-      this.logger?.info('capture', { message: 'capture owner destroyed, session released' })
+      this.logger?.info('capture', { message: 'capture overlay destroyed, session released' })
     }
   }
 
@@ -716,6 +717,16 @@ export class CaptureService {
   }
 
   cancelCapture(sessionId: string): void {
+    if (sessionId === '__orphan__') {
+      if (this.active && !this.active.enteredResultPanel) {
+        this.markSessionReleased(this.active.session.sessionId)
+        this.active.released = true
+        this.active = null
+      }
+      this.windowBridge.closeOverlays()
+      this.logger?.info('capture', { message: 'orphan capture overlay cancelled via fallback Esc' })
+      return
+    }
     this.markSessionReleased(sessionId)
     if (this.active && this.active.session.sessionId === sessionId) {
       this.active.released = true

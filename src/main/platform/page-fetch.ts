@@ -265,22 +265,29 @@ export function assertSafeServiceBaseUrl(
   return parsed
 }
 
+export interface PinnedIpCandidate {
+  address: string
+  family: 4 | 6
+}
+
 /**
- * 出站前对服务域名执行异步 DNS 复检，拦截通过外部域名解析指向云元数据/链路本地的地址。
+ * 出站前对服务域名执行异步 DNS 复检，拦截通过外部域名解析指向云元数据/链路本地的地址，
+ * 并返回已校验的 IP 候选列表供调用方在直连场景原子钉扎 IP（阻断 DNS Rebinding TOCTOU）。
  */
-export async function assertSafeServiceBaseUrlAsync(
+export async function resolveSafeServiceBaseUrlAsync(
   rawUrl: string,
   errorCode: 'E_MODEL_PROFILE_INVALID' | 'E_CONTRACT_INVALID' = 'E_MODEL_PROFILE_INVALID',
   options?: {
     skipDnsLookup?: boolean
     dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>
   },
-): Promise<URL> {
+): Promise<{ url: URL; pinnedIps: PinnedIpCandidate[] }> {
   const parsed = assertSafeServiceBaseUrl(rawUrl, errorCode)
   if (options?.skipDnsLookup) {
-    return parsed
+    return { url: parsed, pinnedIps: [] }
   }
   const cleanHost = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+  const pinnedIps: PinnedIpCandidate[] = []
   if (net.isIP(cleanHost) === 0 && cleanHost.toLowerCase() !== 'localhost') {
     let records: Array<{ address: string; family: number }>
     try {
@@ -297,8 +304,31 @@ export async function assertSafeServiceBaseUrlAsync(
     if (records.length === 0 || records.some((rec) => isCloudMetadataOrLinkLocalIp(rec.address))) {
       throw new GlossaeError(errorCode, '服务域名解析无效或指向受限云元数据/链路本地地址')
     }
+    const seen = new Set<string>()
+    for (const rec of records) {
+      const fam = rec.family === 6 || net.isIPv6(rec.address) ? 6 : 4
+      if (!seen.has(rec.address)) {
+        seen.add(rec.address)
+        pinnedIps.push({ address: rec.address, family: fam })
+      }
+    }
   }
-  return parsed
+  return { url: parsed, pinnedIps }
+}
+
+/**
+ * 出站前对服务域名执行异步 DNS 复检，拦截通过外部域名解析指向云元数据/链路本地的地址。
+ */
+export async function assertSafeServiceBaseUrlAsync(
+  rawUrl: string,
+  errorCode: 'E_MODEL_PROFILE_INVALID' | 'E_CONTRACT_INVALID' = 'E_MODEL_PROFILE_INVALID',
+  options?: {
+    skipDnsLookup?: boolean
+    dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>
+  },
+): Promise<URL> {
+  const { url } = await resolveSafeServiceBaseUrlAsync(rawUrl, errorCode, options)
+  return url
 }
 
 export class SafePageFetchAdapter implements PageFetchPort {
@@ -998,15 +1028,22 @@ function stripTags(html: string): string {
   return html.replace(/<[^>]+>/g, ' ')
 }
 
+export interface PinnedFetchOptions {
+  method?: string
+  body?: string | Uint8Array | Buffer
+  rejectRedirects?: boolean
+}
+
 /**
  * 使用 Node 原生 http/https 并钉扎已校验的公网 IP（自定义 lookup + 保留 Host 与 TLS SNI），
  * 使 DNS 解析校验与 TCP 建连原子绑定，彻底阻断 DNS Rebinding（TOCTOU）攻击。
  */
-async function fetchWithPinnedIps(
+export async function fetchWithPinnedIps(
   url: URL,
   pinnedIps: ReadonlyArray<{ address: string; family: 4 | 6 }>,
   headers: Record<string, string>,
   signal: AbortSignal,
+  options?: PinnedFetchOptions,
 ): Promise<Response> {
   let lastErr: unknown
   for (let i = 0; i < pinnedIps.length; i += 1) {
@@ -1014,10 +1051,14 @@ async function fetchWithPinnedIps(
       throw createAbortError()
     }
     try {
-      return await fetchWithPinnedIp(url, pinnedIps[i]!, headers, signal)
+      return await fetchWithPinnedIp(url, pinnedIps[i]!, headers, signal, options)
     } catch (err) {
       lastErr = err
-      if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      if (
+        signal.aborted ||
+        (err instanceof Error &&
+          (err.name === 'AbortError' || err.message === 'Redirect is not allowed'))
+      ) {
         throw err
       }
       // 仅在存在更多已校验双栈 IP 候选时回退尝试下一地址
@@ -1034,6 +1075,7 @@ export function fetchWithPinnedIp(
   pinnedIp: { address: string; family: 4 | 6 },
   headers: Record<string, string>,
   signal: AbortSignal,
+  options?: PinnedFetchOptions,
 ): Promise<Response> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
@@ -1044,17 +1086,35 @@ export function fetchWithPinnedIp(
     const transport = isHttps ? https : http
     // 剥离方括号与 FQDN 尾点（遵守 RFC 6066 SNI 规范）
     const sniHost = normalizeHostname(url.hostname)
+    const method = (options?.method ?? 'GET').toUpperCase()
+    const bodyBuf =
+      options?.body !== undefined
+        ? typeof options.body === 'string'
+          ? Buffer.from(options.body, 'utf8')
+          : Buffer.from(options.body)
+        : undefined
+    const reqHeaders: Record<string, string> = {
+      'Accept-Encoding': 'identity',
+      ...headers,
+      Host: url.host,
+    }
+    if (
+      bodyBuf !== undefined &&
+      !Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-length')
+    ) {
+      reqHeaders['Content-Length'] = String(bodyBuf.byteLength)
+    }
     const pinnedLookup = (
       _hostname: string,
-      options: unknown,
+      lookupOptions: unknown,
       callback?: (
         err: NodeJS.ErrnoException | null,
         address: string | Array<{ address: string; family: number }>,
         family?: number,
       ) => void,
     ) => {
-      if (typeof options === 'function') {
-        ;(options as (err: null, address: string, family: number) => void)(
+      if (typeof lookupOptions === 'function') {
+        ;(lookupOptions as (err: null, address: string, family: number) => void)(
           null,
           pinnedIp.address,
           pinnedIp.family,
@@ -1062,7 +1122,12 @@ export function fetchWithPinnedIp(
         return
       }
       if (!callback) return
-      if (options && typeof options === 'object' && 'all' in options && options.all) {
+      if (
+        lookupOptions &&
+        typeof lookupOptions === 'object' &&
+        'all' in lookupOptions &&
+        lookupOptions.all
+      ) {
         callback(null, [{ address: pinnedIp.address, family: pinnedIp.family }])
         return
       }
@@ -1075,20 +1140,29 @@ export function fetchWithPinnedIp(
         hostname: url.hostname,
         port: url.port ? Number(url.port) : isHttps ? 443 : 80,
         path: `${url.pathname}${url.search}`,
-        method: 'GET',
+        method,
         // 使用独立一次性连接，避免共享 globalAgent 按 host:port 跨 IP 复用旧 socket
         agent: false,
-        headers: {
-          'Accept-Encoding': 'identity',
-          ...headers,
-          Host: url.host,
-        },
+        headers: reqHeaders,
         lookup: pinnedLookup,
         ...(isHttps ? { servername: sniHost } : {}),
         autoSelectFamily: false,
       } as https.RequestOptions,
       (res) => {
         try {
+          const rawStatus = res.statusCode ?? 500
+          if (
+            options?.rejectRedirects &&
+            rawStatus >= 300 &&
+            rawStatus < 400 &&
+            res.headers.location
+          ) {
+            signal.removeEventListener('abort', onAbort)
+            res.destroy()
+            req.destroy()
+            reject(new TypeError('Redirect is not allowed'))
+            return
+          }
           const resHeaders = new Headers()
           for (const [k, v] of Object.entries(res.headers)) {
             if (v === undefined) continue
@@ -1098,7 +1172,6 @@ export function fetchWithPinnedIp(
               resHeaders.set(k, v)
             }
           }
-          const rawStatus = res.statusCode ?? 500
           const status = rawStatus >= 200 && rawStatus <= 599 ? rawStatus : 502
           const nullBodyStatus = status === 204 || status === 205 || status === 304
           const webStream = nullBodyStatus ? null : (Readable.toWeb(res) as ReadableStream)
@@ -1151,7 +1224,11 @@ export function fetchWithPinnedIp(
       signal.removeEventListener('abort', onAbort)
       reject(err)
     })
-    req.end()
+    if (bodyBuf !== undefined) {
+      req.end(bodyBuf)
+    } else {
+      req.end()
+    }
   })
 }
 

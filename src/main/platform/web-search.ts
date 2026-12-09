@@ -5,7 +5,7 @@ import { truncateByCodePoints } from '@core/context/index'
 import type { WebSearchOptions, WebSearchPort } from '@core/ports/index'
 import { createTimeoutAbortController, readBoundedResponseText } from '../providers/http'
 import type { StructuredLogger } from '../services/logger'
-import { assertSafeServiceBaseUrlAsync } from './page-fetch'
+import { fetchWithPinnedIps, resolveSafeServiceBaseUrlAsync } from './page-fetch'
 
 /**
  * M3 混合联网搜索适配器（内置 4 种跨模型搜索源）：
@@ -114,19 +114,37 @@ export class HybridWebSearchAdapter implements WebSearchPort {
     if (!trimmed) {
       throw new GlossaeError('E_CONTRACT_INVALID', '请先在设置中填写 SearXNG 实例地址')
     }
-    await assertSafeServiceBaseUrlAsync(trimmed, 'E_CONTRACT_INVALID', {
-      skipDnsLookup: this.fetchImpl !== globalThis.fetch,
+    const isRealNetworkFetch =
+      this.fetchImpl === globalThis.fetch &&
+      !('mock' in (this.fetchImpl as unknown as Record<string, unknown>))
+    const resolved = await resolveSafeServiceBaseUrlAsync(trimmed, 'E_CONTRACT_INVALID', {
+      skipDnsLookup: !isRealNetworkFetch,
     })
     const url = `${trimmed}/search?q=${encodeURIComponent(query)}&format=json`
-    const response = await this.fetchImpl(url, {
-      method: 'GET',
-      redirect: 'error',
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': 'Glossae/1.0',
-      },
-      signal,
-    })
+    const headers = {
+      Accept: 'application/json',
+      'User-Agent': 'Glossae/1.0',
+    }
+    const hasEnvProxy = Boolean(
+      process.env.HTTP_PROXY?.trim() ||
+      process.env.HTTPS_PROXY?.trim() ||
+      process.env.ALL_PROXY?.trim() ||
+      process.env.http_proxy?.trim() ||
+      process.env.https_proxy?.trim() ||
+      process.env.all_proxy?.trim(),
+    )
+    const response =
+      isRealNetworkFetch && resolved.pinnedIps.length > 0 && !hasEnvProxy
+        ? await fetchWithPinnedIps(new URL(url), resolved.pinnedIps, headers, signal, {
+            method: 'GET',
+            rejectRedirects: true,
+          })
+        : await this.fetchImpl(url, {
+            method: 'GET',
+            redirect: 'error',
+            headers,
+            signal,
+          })
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined)
       throw new GlossaeError('E_PROVIDER_TIMEOUT', `SearXNG 检索返回 HTTP ${response.status}`, {

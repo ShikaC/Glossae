@@ -1,4 +1,5 @@
 import dns from 'node:dns/promises'
+import net from 'node:net'
 import os from 'node:os'
 import { isBlockedIpAddress, normalizeHostname } from '../platform/page-fetch'
 
@@ -36,9 +37,15 @@ export interface SearchDnsHostGuardOptions {
   maxBlockedCacheSize?: number
 }
 
+export interface ResolvedPublicIp {
+  address: string
+  family: 4 | 6
+}
+
 export interface SearchDnsHostGuard {
   isCachedBlocked(hostname: string): boolean
   isHostBlocked(hostname: string): Promise<boolean>
+  resolveAllowedIps(hostname: string): Promise<ResolvedPublicIp[] | null>
 }
 
 type FamilyResolutionResult =
@@ -93,7 +100,7 @@ export function createSearchDnsHostGuard(options?: SearchDnsHostGuardOptions): S
   const hasGlobalIpv6Route = options?.hasGlobalIpv6Route ?? detectHostIpv6Route
 
   const blockedDnsCache = new Map<string, number>()
-  const inFlightDnsChecks = new Map<string, Promise<boolean>>()
+  const inFlightDnsChecks = new Map<string, Promise<ResolvedPublicIp[] | null>>()
   let activeChecks = 0
   const waitQueue: Array<() => void> = []
   let resolver: DualStackDnsResolverLike | null = null
@@ -186,20 +193,24 @@ export function createSearchDnsHostGuard(options?: SearchDnsHostGuardOptions): S
     return false
   }
 
-  const isHostBlocked = (rawHostname: string): Promise<boolean> => {
+  const resolveAllowedIps = (rawHostname: string): Promise<ResolvedPublicIp[] | null> => {
     const hostname = normalizeHostname(rawHostname)
-    if (!hostname) return Promise.resolve(true)
-    if (isCachedBlocked(hostname)) return Promise.resolve(true)
+    if (!hostname) return Promise.resolve(null)
+    if (net.isIP(hostname) !== 0) {
+      if (isBlockedIpAddress(hostname)) return Promise.resolve(null)
+      return Promise.resolve([{ address: hostname, family: net.isIPv6(hostname) ? 6 : 4 }])
+    }
+    if (isCachedBlocked(hostname)) return Promise.resolve(null)
 
     const existing = inFlightDnsChecks.get(hostname)
     if (existing) return existing
 
     let settled = false
-    const task = (async (): Promise<boolean> => {
+    const task = (async (): Promise<ResolvedPublicIp[] | null> => {
       let acquired = false
       try {
         acquired = await acquireSlot()
-        if (!acquired) return true
+        if (!acquired) return null
 
         const activeResolver = getFreshResolver()
         const [v4, v6, osLookup] = await Promise.all([
@@ -245,10 +256,25 @@ export function createSearchDnsHostGuard(options?: SearchDnsHostGuardOptions): S
           blockedDnsCache.delete(hostname)
         }
 
-        return blocked
+        if (blocked) {
+          return null
+        }
+
+        const seen = new Set<string>()
+        const resolved: ResolvedPublicIp[] = []
+        // 优先保留 OS 解析顺序，补充 c-ares 公网地址作为双栈回退
+        for (const ip of [...osLookup.ips, ...v4.ips, ...v6.ips]) {
+          const clean = ip.trim()
+          if (!clean || seen.has(clean) || isBlockedIpAddress(clean)) continue
+          const ipVer = net.isIP(clean)
+          if (ipVer !== 4 && ipVer !== 6) continue
+          seen.add(clean)
+          resolved.push({ address: clean, family: ipVer })
+        }
+        return resolved.length > 0 ? resolved : null
       } catch {
         resolverNeedsRefresh = true
-        return true
+        return null
       } finally {
         if (acquired) releaseSlot()
         settled = true
@@ -263,8 +289,14 @@ export function createSearchDnsHostGuard(options?: SearchDnsHostGuardOptions): S
     return task
   }
 
+  const isHostBlocked = async (rawHostname: string): Promise<boolean> => {
+    const allowed = await resolveAllowedIps(rawHostname)
+    return allowed === null
+  }
+
   return {
     isCachedBlocked,
     isHostBlocked,
+    resolveAllowedIps,
   }
 }

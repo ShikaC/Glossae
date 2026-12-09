@@ -243,7 +243,13 @@ export function CaptureSurface() {
 
   const handleCancel = useCallback(() => {
     const curSession = sessionRef.current
-    if (!curSession) return
+    if (!curSession) {
+      // capture:start 尚未送达或异常丢失时，按 Esc 仍必须能强制退出全屏顶层覆盖层，防止锁死桌面
+      void window.glossae.invoke('capture:cancel', { sessionId: '__orphan__' }).catch(() => {
+        window.close()
+      })
+      return
+    }
     cancelledSessionIdRef.current = curSession.sessionId
     setDragStart(null)
     setSelectionRect(null)

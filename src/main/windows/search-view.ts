@@ -1,11 +1,16 @@
 import { randomUUID } from 'node:crypto'
+import http from 'node:http'
 import net from 'node:net'
-import { BrowserWindow, session, WebContentsView, type WebContents } from 'electron'
+import { app, BrowserWindow, session, WebContentsView, type WebContents } from 'electron'
 import type { Rect, SearchState, SelectionSnapshot } from '@contracts/types'
 import { isBlockedPrivateHost, normalizeHostname } from '../platform/page-fetch'
 import type { StructuredLogger } from '../services/logger'
 import { isSafeExternalUrl } from './manager'
-import { createSearchDnsHostGuard } from './search-dns-guard'
+import {
+  createSearchDnsHostGuard,
+  type ResolvedPublicIp,
+  type SearchDnsHostGuard,
+} from './search-dns-guard'
 
 /**
  * 搜索窗口内置 WebContentsView 控制器（M1b）：
@@ -31,10 +36,330 @@ export interface SearchViewControllerOptions {
 }
 
 let downloadHookInstalled = false
+let pinnedProxyServer: http.Server | null = null
+let pinnedProxyReadyPromise: Promise<void> | null = null
 let activePolicyDelegate: {
   isAllowedSubresourceUrl: (rawUrl: string) => boolean
   allowLoopbackForTest: boolean
 } | null = null
+
+function parseConnectAuthority(rawAuthority: string): { host: string; port: number } | null {
+  const trimmed = rawAuthority.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(`https://${trimmed}`)
+    const host = normalizeHostname(parsed.hostname)
+    const port = parsed.port ? Number(parsed.port) : 443
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null
+    return { host, port }
+  } catch {
+    return null
+  }
+}
+
+function parseUpstreamHttpProxy(proxySpec: string): { host: string; port: number } | null {
+  const first = proxySpec
+    .split(';')
+    .map((s) => s.trim())
+    .find(Boolean)
+  if (!first) return null
+  const match = /^PROXY\s+(.+)$/i.exec(first)
+  if (!match) return null
+  return parseConnectAuthority(match[1]!)
+}
+
+function dialPinnedIps(
+  ips: readonly ResolvedPublicIp[],
+  port: number,
+  timeoutMs = 10_000,
+): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    let idx = 0
+    const tryNext = () => {
+      if (idx >= ips.length) {
+        reject(new Error('All pinned IPs failed'))
+        return
+      }
+      const candidate = ips[idx]!
+      idx += 1
+      const sock = net.connect({
+        host: candidate.address,
+        family: candidate.family,
+        port,
+      })
+      const timer = setTimeout(() => {
+        sock.destroy(new Error('Connect timeout'))
+      }, timeoutMs)
+      const onError = (err: Error) => {
+        clearTimeout(timer)
+        sock.removeListener('connect', onConnect)
+        sock.destroy()
+        if (idx < ips.length) {
+          tryNext()
+        } else {
+          reject(err)
+        }
+      }
+      const onConnect = () => {
+        clearTimeout(timer)
+        sock.removeListener('error', onError)
+        resolve(sock)
+      }
+      sock.once('error', onError)
+      sock.once('connect', onConnect)
+    }
+    tryNext()
+  })
+}
+
+/**
+ * 为搜索视图 persist:search 会话启动本机回环 DNS 钉扎正向代理：
+ * - 直连时经双栈 + OS 守卫一次性解析公网 IP 后直接按 IP 建连，彻底消除 onBeforeRequest 与 Chromium 二次 DNS 之间的 DNS Rebinding（TOCTOU）窗口；
+ * - 若系统已配置 HTTP 代理（如 Clash/企业代理），先拦截私网/云元数据目标再透明转发至上级代理，不破坏用户联网环境。
+ */
+function ensurePinnedSearchProxy(
+  searchSession: Electron.Session,
+  dnsGuard: SearchDnsHostGuard,
+): Promise<void> {
+  if (pinnedProxyReadyPromise) return pinnedProxyReadyPromise
+  pinnedProxyReadyPromise = (async () => {
+    const server = http.createServer((clientReq, clientRes) => {
+      void (async () => {
+        const delegate = activePolicyDelegate
+        if (!clientReq.url || !delegate) {
+          clientRes.writeHead(403)
+          clientRes.end()
+          return
+        }
+        let targetUrl: URL
+        try {
+          targetUrl = new URL(clientReq.url)
+        } catch {
+          clientRes.writeHead(400)
+          clientRes.end()
+          return
+        }
+        if (targetUrl.protocol !== 'http:') {
+          clientRes.writeHead(403)
+          clientRes.end()
+          return
+        }
+        const host = normalizeHostname(targetUrl.hostname)
+        const port = targetUrl.port ? Number(targetUrl.port) : 80
+        if (!delegate.allowLoopbackForTest && isBlockedPrivateHost(host)) {
+          clientRes.writeHead(403)
+          clientRes.end()
+          return
+        }
+
+        const upstreamSpec = await session.defaultSession
+          .resolveProxy(targetUrl.toString())
+          .catch(() => 'DIRECT')
+        const upstreamProxy = parseUpstreamHttpProxy(upstreamSpec)
+
+        if (upstreamProxy && !delegate.allowLoopbackForTest) {
+          const blocked = await dnsGuard.isHostBlocked(host)
+          if (blocked) {
+            clientRes.writeHead(403)
+            clientRes.end()
+            return
+          }
+          const proxyReq = http.request(
+            {
+              host: upstreamProxy.host,
+              port: upstreamProxy.port,
+              method: clientReq.method,
+              path: targetUrl.toString(),
+              headers: clientReq.headers,
+            },
+            (proxyRes) => {
+              clientRes.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers)
+              proxyRes.pipe(clientRes)
+            },
+          )
+          proxyReq.on('error', () => {
+            if (!clientRes.headersSent) clientRes.writeHead(502)
+            clientRes.end()
+          })
+          clientReq.pipe(proxyReq)
+          return
+        }
+
+        const allowedIps = delegate.allowLoopbackForTest
+          ? null
+          : await dnsGuard.resolveAllowedIps(host)
+        if (!delegate.allowLoopbackForTest && (!allowedIps || allowedIps.length === 0)) {
+          clientRes.writeHead(403)
+          clientRes.end()
+          return
+        }
+        const pinned = allowedIps?.[0]
+        const fwdHeaders = { ...clientReq.headers }
+        delete fwdHeaders['proxy-connection']
+        delete fwdHeaders['proxy-authorization']
+        const fwdReq = http.request(
+          {
+            hostname: targetUrl.hostname,
+            port,
+            method: clientReq.method,
+            path: `${targetUrl.pathname}${targetUrl.search}`,
+            headers: fwdHeaders,
+            agent: false,
+            ...(pinned
+              ? {
+                  lookup: (
+                    _h: string,
+                    opts: unknown,
+                    cb?: (
+                      err: NodeJS.ErrnoException | null,
+                      addr: string | Array<{ address: string; family: number }>,
+                      fam?: number,
+                    ) => void,
+                  ) => {
+                    if (typeof opts === 'function') {
+                      ;(opts as (e: null, a: string, f: number) => void)(
+                        null,
+                        pinned.address,
+                        pinned.family,
+                      )
+                      return
+                    }
+                    if (!cb) return
+                    if (opts && typeof opts === 'object' && 'all' in opts && opts.all) {
+                      cb(null, [{ address: pinned.address, family: pinned.family }])
+                      return
+                    }
+                    cb(null, pinned.address, pinned.family)
+                  },
+                }
+              : {}),
+          } as http.RequestOptions,
+          (fwdRes) => {
+            clientRes.writeHead(fwdRes.statusCode ?? 502, fwdRes.headers)
+            fwdRes.pipe(clientRes)
+          },
+        )
+        fwdReq.on('error', () => {
+          if (!clientRes.headersSent) clientRes.writeHead(502)
+          clientRes.end()
+        })
+        clientReq.pipe(fwdReq)
+      })().catch(() => {
+        if (!clientRes.headersSent) clientRes.writeHead(502)
+        clientRes.end()
+      })
+    })
+
+    server.on('connect', (req, clientSocket, head) => {
+      void (async () => {
+        const delegate = activePolicyDelegate
+        const target = parseConnectAuthority(req.url ?? '')
+        if (!delegate || !target) {
+          clientSocket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
+          clientSocket.destroy()
+          return
+        }
+        if (!delegate.allowLoopbackForTest && isBlockedPrivateHost(target.host)) {
+          clientSocket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
+          clientSocket.destroy()
+          return
+        }
+
+        const upstreamSpec = await session.defaultSession
+          .resolveProxy(`https://${target.host}:${target.port}/`)
+          .catch(() => 'DIRECT')
+        const upstreamProxy = parseUpstreamHttpProxy(upstreamSpec)
+
+        if (upstreamProxy && !delegate.allowLoopbackForTest) {
+          const blocked = await dnsGuard.isHostBlocked(target.host)
+          if (blocked) {
+            clientSocket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
+            clientSocket.destroy()
+            return
+          }
+          const proxySock = net.connect({ host: upstreamProxy.host, port: upstreamProxy.port })
+          proxySock.once('connect', () => {
+            const authHost = target.host.includes(':')
+              ? `[${target.host}]:${target.port}`
+              : `${target.host}:${target.port}`
+            proxySock.write(`CONNECT ${authHost} HTTP/1.1\r\nHost: ${authHost}\r\n\r\n`)
+            if (head && head.length > 0) {
+              proxySock.write(head)
+            }
+            proxySock.pipe(clientSocket)
+            clientSocket.pipe(proxySock)
+          })
+          proxySock.on('error', () => {
+            clientSocket.destroy()
+          })
+          clientSocket.on('error', () => {
+            proxySock.destroy()
+          })
+          return
+        }
+
+        let upstreamSocket: net.Socket
+        if (delegate.allowLoopbackForTest) {
+          upstreamSocket = net.connect({ host: target.host, port: target.port })
+          await new Promise<void>((resolve, reject) => {
+            upstreamSocket.once('connect', () => resolve())
+            upstreamSocket.once('error', (err) => reject(err))
+          })
+        } else {
+          const allowedIps = await dnsGuard.resolveAllowedIps(target.host)
+          if (!allowedIps || allowedIps.length === 0) {
+            clientSocket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
+            clientSocket.destroy()
+            return
+          }
+          upstreamSocket = await dialPinnedIps(allowedIps, target.port)
+        }
+
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+        if (head && head.length > 0) {
+          upstreamSocket.write(head)
+        }
+        upstreamSocket.pipe(clientSocket)
+        clientSocket.pipe(upstreamSocket)
+        upstreamSocket.on('error', () => clientSocket.destroy())
+        clientSocket.on('error', () => upstreamSocket.destroy())
+      })().catch(() => {
+        try {
+          clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+        } catch {
+          // ignore write after close
+        }
+        clientSocket.destroy()
+      })
+    })
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', () => {
+        server.removeListener('error', reject)
+        resolve()
+      })
+    })
+    pinnedProxyServer = server
+    const addr = server.address()
+    if (addr && typeof addr === 'object' && addr.port > 0) {
+      const proxyRules = `http=127.0.0.1:${addr.port};https=127.0.0.1:${addr.port}`
+      await searchSession.setProxy({
+        proxyRules,
+        proxyBypassRules: '<-loopback>',
+      })
+    }
+    app.once('will-quit', () => {
+      pinnedProxyServer?.close()
+      pinnedProxyServer = null
+    })
+  })().catch(() => {
+    pinnedProxyServer?.close()
+    pinnedProxyServer = null
+    pinnedProxyReadyPromise = null
+  })
+  return pinnedProxyReadyPromise
+}
 
 export class SearchViewController {
   private readonly onStatePatch: (patch: Partial<SearchState>) => void
@@ -116,8 +441,11 @@ export class SearchViewController {
     })
     searchSession.setPermissionCheckHandler(() => false)
     // 阻断搜索视图内任意公网网页发起的本机/内网/云元数据子资源（fetch/XHR/WebSocket/img/script）与 DNS 解析绕过
-    // 使用双栈三态 c-ares Resolver 守卫：任一协议栈超时或异常均 fail-closed 并触发切网自愈，且仅缓存明确受限 IP
+    // 使用双栈三态 c-ares Resolver 守卫，并配合本机回环 DNS 钉扎正向代理彻底消除 TOCTOU 重绑定窗口
     const dnsGuard = createSearchDnsHostGuard()
+    if (!this.allowLoopbackForTest) {
+      void ensurePinnedSearchProxy(searchSession, dnsGuard)
+    }
 
     searchSession.webRequest.onBeforeRequest((details, callback) => {
       const delegate = activePolicyDelegate
@@ -194,6 +522,10 @@ export class SearchViewController {
     })
 
     const wc = view.webContents
+    // 禁止第三方搜索网页经由 WebRTC 探测本机/局域网接口 IP
+    if (typeof wc.setWebRTCIPHandlingPolicy === 'function') {
+      wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp')
+    }
     this.view = view
     this.attachedWindow = win
     win.contentView.addChildView(view)
@@ -213,6 +545,9 @@ export class SearchViewController {
       return
     }
     const view = this.attachToWindow(win)
+    if (!this.allowLoopbackForTest && pinnedProxyReadyPromise) {
+      await pinnedProxyReadyPromise.catch(() => undefined)
+    }
     this.lastAttemptedUrl = url
     this.overlayMode = false
     this.bottomInset = 0

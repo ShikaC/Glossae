@@ -6,7 +6,11 @@ import {
   PROVIDER_TIMEOUT_MS,
   type ModelProfile,
 } from '@core/routing/index'
-import { assertSafeServiceBaseUrlAsync } from '../platform/page-fetch'
+import {
+  assertSafeServiceBaseUrlAsync,
+  fetchWithPinnedIps,
+  resolveSafeServiceBaseUrlAsync,
+} from '../platform/page-fetch'
 import { sanitizeLogMessage } from '../services/logger'
 
 /**
@@ -369,6 +373,40 @@ export async function readBoundedResponseJson<T>(
   return JSON.parse(text) as T
 }
 
+function hasEnvProxyConfigured(): boolean {
+  return Boolean(
+    process.env.HTTP_PROXY?.trim() ||
+    process.env.HTTPS_PROXY?.trim() ||
+    process.env.ALL_PROXY?.trim() ||
+    process.env.http_proxy?.trim() ||
+    process.env.https_proxy?.trim() ||
+    process.env.all_proxy?.trim(),
+  )
+}
+
+function normalizeHeadersRecord(headers: RequestInit['headers']): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!headers) return out
+  if (headers instanceof Headers) {
+    headers.forEach((value, key) => {
+      out[key] = value
+    })
+    return out
+  }
+  if (Array.isArray(headers)) {
+    for (const [k, v] of headers) {
+      out[k] = v
+    }
+    return out
+  }
+  for (const [k, v] of Object.entries(headers)) {
+    if (v !== undefined) {
+      out[k] = String(v)
+    }
+  }
+  return out
+}
+
 export async function fetchWithRetryAndTimeout(params: {
   url: string
   init: RequestInit
@@ -381,6 +419,10 @@ export async function fetchWithRetryAndTimeout(params: {
   isTimedOut: () => boolean
 }> {
   const fetchFn = params.options?.fetchImpl ?? globalThis.fetch
+  const isRealNetworkFetch =
+    !params.options?.fetchImpl &&
+    fetchFn === globalThis.fetch &&
+    !('mock' in (fetchFn as unknown as Record<string, unknown>))
   const totalTimeoutMs = params.options?.totalTimeoutMs ?? DEFAULT_HTTP_OPTIONS.totalTimeoutMs
   const maxRetries = params.options?.maxNetworkRetries ?? DEFAULT_HTTP_OPTIONS.maxNetworkRetries
   const baseBackoffMs = params.options?.baseBackoffMs ?? DEFAULT_HTTP_OPTIONS.baseBackoffMs
@@ -401,12 +443,46 @@ export async function fetchWithRetryAndTimeout(params: {
     } = createTimeoutAbortController(remainingBudgetMs, params.signal)
 
     try {
-      const response = await fetchFn(params.url, {
-        ...params.init,
-        // 禁止带认证头的模型 API 自动跟随重定向，防止跨源泄露 x-api-key 等自定义密钥头
-        redirect: 'error',
-        signal: controller.signal,
-      })
+      let response: Response
+      if (isRealNetworkFetch) {
+        // 每次出站（含网络错误/429 重试）均重新执行 DNS 云元数据复检；直连无代理时原子钉扎已校验 IP 防 DNS Rebinding
+        const resolved = await resolveSafeServiceBaseUrlAsync(params.url, 'E_MODEL_PROFILE_INVALID')
+        const body =
+          typeof params.init.body === 'string' || params.init.body instanceof Uint8Array
+            ? params.init.body
+            : undefined
+        if (
+          resolved.pinnedIps.length > 0 &&
+          !hasEnvProxyConfigured() &&
+          (params.init.body === undefined || params.init.body === null || body !== undefined)
+        ) {
+          response = await fetchWithPinnedIps(
+            resolved.url,
+            resolved.pinnedIps,
+            normalizeHeadersRecord(params.init.headers),
+            controller.signal,
+            {
+              method: params.init.method ?? 'GET',
+              ...(body !== undefined ? { body } : {}),
+              rejectRedirects: true,
+            },
+          )
+        } else {
+          response = await fetchFn(params.url, {
+            ...params.init,
+            // 禁止带认证头的模型 API 自动跟随重定向，防止跨源泄露 x-api-key 等自定义密钥头
+            redirect: 'error',
+            signal: controller.signal,
+          })
+        }
+      } else {
+        response = await fetchFn(params.url, {
+          ...params.init,
+          // 禁止带认证头的模型 API 自动跟随重定向，防止跨源泄露 x-api-key 等自定义密钥头
+          redirect: 'error',
+          signal: controller.signal,
+        })
+      }
 
       if (response.status === 429 && attempt < maxRetries) {
         const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))

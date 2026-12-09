@@ -2,6 +2,7 @@ import http from 'node:http'
 import { describe, expect, it } from 'vitest'
 import { GlossaeError } from '@contracts/errors'
 import { estimateTokens, extractSurroundingFromOcr } from '@core/context/index'
+import { buildActionPrompt, buildSegmentReducePrompt } from '@core/actions/prompts'
 import {
   decideTextRoute,
   extractSearchQueryFromContext,
@@ -436,5 +437,64 @@ describe('M3 适配器：SafePageFetchAdapter SSRF 守卫、HTML 正文提取与
       server.closeAllConnections?.()
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
+  })
+
+  it('自由会话不重复发送 2 倍用户输入、多轮保持正确时序，且超多分段 Reduce 严格不超过 maxInputTokens', () => {
+    const emptyChatSnapshot = {
+      id: 'snap-chat',
+      selection: '',
+      mode: 'selection' as const,
+      origin: 'selection' as const,
+      budgetTokens: 2000,
+      layers: { l1: false, l2: false, l3: false, l4: false },
+      capturedAt: new Date().toISOString(),
+    }
+
+    // 自由会话第 1 轮：用户输入仅出现 1 次
+    const turn1 = buildActionPrompt({
+      actionId: 'explain',
+      context: emptyChatSnapshot,
+      translationTargetLanguage: 'zh-CN',
+      answerLanguage: 'zh-CN',
+      instruction: '什么是分布式一致性？',
+      maxInputTokens: 4096,
+    })
+    expect(turn1.messages).toHaveLength(1)
+    expect(turn1.messages[0]!.content.match(/什么是分布式一致性/g)).toHaveLength(1)
+
+    // 自由会话第 2 轮：第 1 轮历史在前，第 2 轮提问仅出现在末尾，不污染开头
+    const turn2 = buildActionPrompt({
+      actionId: 'explain',
+      context: emptyChatSnapshot,
+      translationTargetLanguage: 'zh-CN',
+      answerLanguage: 'zh-CN',
+      instruction: '那 Raft 和 Paxos 有什么区别？',
+      history: [
+        { role: 'user', content: '什么是分布式一致性？' },
+        { role: 'assistant', content: '分布式一致性指多节点对状态达成共识。' },
+      ],
+      maxInputTokens: 4096,
+    })
+    expect(turn2.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user'])
+    expect(turn2.messages[0]!.content).toBe('什么是分布式一致性？')
+    expect(turn2.messages[2]!.content).toContain('Raft 和 Paxos')
+    expect(turn2.messages[0]!.content).not.toContain('Raft')
+
+    // 4K 窗口模型下 45 个分段 Reduce 汇总必须严格不超过 maxInputTokens
+    const manySegments = Array.from({ length: 45 }, (_, idx) => ({
+      index: idx + 1,
+      heading: `第 ${idx + 1} 节：架构细节与边界`,
+      summary:
+        `这是第 ${idx + 1} 节的详细总结内容，包含关键指标、依赖关系与故障恢复流程说明。`.repeat(4),
+    }))
+    const reducePrompt = buildSegmentReducePrompt({
+      segmentSummaries: manySegments,
+      context: { ...emptyChatSnapshot, selection: '超长架构文档' },
+      actionId: 'summarize',
+      translationTargetLanguage: 'zh-CN',
+      answerLanguage: 'zh-CN',
+      maxInputTokens: 2048,
+    })
+    expect(reducePrompt.estimatedInputTokens).toBeLessThanOrEqual(2048)
   })
 })
