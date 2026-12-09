@@ -45,6 +45,7 @@ export interface ClipboardPortLike {
   readText(): Promise<string>
   write(items: ClipboardItem[]): Promise<void>
   writeText(text: string): Promise<void>
+  availableFormats?: () => string[]
 }
 
 export type ClipboardEntryValue = Blob | ClipboardBookmark
@@ -52,9 +53,20 @@ export type ClipboardEntryValue = Blob | ClipboardBookmark
 export interface ClipboardSnapshot {
   items: Array<Record<string, ClipboardEntryValue>>
   text: string
+  /** 为 false 表示原剪贴板含超大二进制对象或文件引用等不可安全无损还原的内容，调用方应避免覆写剪贴板 */
+  preservable: boolean
 }
 
 const MAX_CLIPBOARD_SNAPSHOT_BYTES = 32 * 1024 * 1024
+const SAFE_FALLBACK_MIME_TYPES = new Set([
+  'text/plain',
+  'text/html',
+  'image/png',
+  'image/jpeg',
+  'text/rtf',
+])
+const UNPRESERVABLE_CLIPBOARD_FORMAT_RE =
+  /^(?:text\/uri-list|public\.file-url|nsfilenamespboardtype|filenamew?|cf_hdrop|application\/x-moz-file)/i
 
 /**
  * 在写入临时剪贴板内容前物化原剪贴板快照：
@@ -65,15 +77,33 @@ export async function captureClipboardSnapshot(
   clip: ClipboardPortLike = clipboard,
   maxTotalBytes = MAX_CLIPBOARD_SNAPSHOT_BYTES,
 ): Promise<ClipboardSnapshot> {
+  const availableFormats = (() => {
+    try {
+      return typeof clip.availableFormats === 'function' ? clip.availableFormats() : []
+    } catch {
+      return []
+    }
+  })()
+  const hasFileDropFormat = availableFormats.some((fmt) =>
+    UNPRESERVABLE_CLIPBOARD_FORMAT_RE.test(fmt.trim()),
+  )
   const text = await clip.readText().catch(() => '')
   const rawItems = await clip.read().catch(() => [])
   const items: Array<Record<string, ClipboardEntryValue>> = []
   let totalBytes = 0
   let exceededBudget = false
+  let sawAnyRawTypes = false
+  let sawUnreadableNonTextFormat = hasFileDropFormat
 
   for (const item of rawItems) {
     const entries: Record<string, ClipboardEntryValue> = {}
+    if (item.types.length > 0) {
+      sawAnyRawTypes = true
+    }
     for (const type of item.types) {
+      if (UNPRESERVABLE_CLIPBOARD_FORMAT_RE.test(type.trim())) {
+        sawUnreadableNonTextFormat = true
+      }
       try {
         const value = await item.getType(type)
         if (value instanceof Blob) {
@@ -103,9 +133,13 @@ export async function captureClipboardSnapshot(
     }
   }
 
+  const unreadableRichOnly = sawAnyRawTypes && items.length === 0 && text.length === 0
+  const preservable = !exceededBudget && !sawUnreadableNonTextFormat && !unreadableRichOnly
+
   return {
     items: exceededBudget ? [] : items,
     text,
+    preservable,
   }
 }
 
@@ -120,7 +154,26 @@ export async function restoreClipboardSnapshot(
       await clip.write(freshItems)
       return true
     } catch {
-      // 平台拒写富格式时回退纯文本
+      // 含非标准自定义 MIME 被平台拒写时，剥离未知 MIME 仅保留标准安全格式再重试一次，避免直接退化丢图/丢 HTML
+      const safeFiltered = snapshot.items
+        .map((entries) => {
+          const next: Record<string, ClipboardEntryValue> = {}
+          for (const [mime, val] of Object.entries(entries)) {
+            if (SAFE_FALLBACK_MIME_TYPES.has(mime.toLowerCase())) {
+              next[mime] = val
+            }
+          }
+          return next
+        })
+        .filter((entries) => Object.keys(entries).length > 0)
+      if (safeFiltered.length > 0) {
+        try {
+          await clip.write(safeFiltered.map((entries) => new ItemCtor(entries)))
+          return true
+        } catch {
+          // 继续回退纯文本
+        }
+      }
     }
   }
   try {
@@ -285,6 +338,9 @@ export class ElectronWindowAdapter implements WindowPort {
     // 通过共享剪贴板锁保护临时查找词写入与延时恢复，确保目标应用完成粘贴消费后再按变更守卫还原原剪贴板
     return withClipboardLock(async () => {
       const snapshot = await captureClipboardSnapshot()
+      if (!snapshot.preservable) {
+        return false
+      }
       await clipboard.writeText(query)
 
       let pasted = false

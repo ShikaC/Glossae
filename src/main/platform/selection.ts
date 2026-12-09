@@ -44,6 +44,20 @@ const SELECTION_METHOD_CLIPBOARD = 99
 /** 全选快捷键（Command+A / Ctrl+A）防抖延迟：若用户在 220ms 内紧跟删除/复制/输入则取消弹窗 */
 const SELECT_ALL_DEBOUNCE_MS = 220
 /** 剪贴板补读轮询间隔与上限：短选区 25–50ms 即返回，万字长文富文本页面可稳定等待至 500ms */
+const WIN32_LLKHF_INJECTED = 0x10
+const CLIPBOARD_SENTINEL_RE = /^__glossae_clip_sentinel_[0-9a-f-]+__$/i
+
+/**
+ * 判断底层键盘钩子事件是否为 Windows 合成注入按键（WH_KEYBOARD_LL 的 LLKHF_INJECTED 标志）。
+ * Glossae 经由 Win32 SendInput 发送 Ctrl+C/F/V 时会回流到键盘钩子，必须忽略以免误关悬浮工具栏或破坏修饰键状态机。
+ */
+export function isInjectedKeyboardEvent(platform: NodeJS.Platform, flags?: number): boolean {
+  return platform === 'win32' && ((flags ?? 0) & WIN32_LLKHF_INJECTED) !== 0
+}
+
+export function isClipboardSentinelText(text: string): boolean {
+  return CLIPBOARD_SENTINEL_RE.test(text.trim())
+}
 const CLIPBOARD_POLL_INTERVAL_MS = 25
 const CLIPBOARD_POLL_MAX_MS = 500
 
@@ -186,6 +200,9 @@ export class ElectronSelectionAdapter implements SelectionPort {
       })
 
       instance.on('key-down', (data) => {
+        if (isInjectedKeyboardEvent(process.platform, data.flags)) {
+          return
+        }
         const key = data.uniKey ?? ''
         this.updateModifierState(key, true)
         const isModifier = MODIFIER_UNI_KEYS.has(key)
@@ -213,6 +230,9 @@ export class ElectronSelectionAdapter implements SelectionPort {
       })
 
       instance.on('key-up', (data) => {
+        if (isInjectedKeyboardEvent(process.platform, data.flags)) {
+          return
+        }
         this.updateModifierState(data.uniKey ?? '', false)
       })
 
@@ -434,6 +454,13 @@ export class ElectronSelectionAdapter implements SelectionPort {
     try {
       return await withClipboardLock(async () => {
         const snapshot = await captureClipboardSnapshot()
+        if (!snapshot.preservable) {
+          this.logger?.warn('selection', {
+            message:
+              '检测到剪贴板包含超大对象或不可无损还原的文件格式，已跳过模拟复制以保护原剪贴板',
+          })
+          return null
+        }
         const sentinel = `__glossae_clip_sentinel_${randomUUID()}__`
         let capturedAfterText: string | null = null
         let execTimedOut = false
@@ -510,11 +537,19 @@ export class ElectronSelectionAdapter implements SelectionPort {
     onSelection: (snapshot: SelectionSnapshot, handle?: unknown) => void,
   ): Promise<void> {
     const text = (data.text ?? '').trim()
-    if (!text) return
+    if (!text || isClipboardSentinelText(text)) return
 
     const seq = ++this.selectionSeq
     const activeWin = await this.windowPort.getActiveWindow()
     if (seq !== this.selectionSeq) {
+      return
+    }
+    // 隐私防线 Fail-Closed：当已配置排除应用列表但无法识别前台窗口身份（如提权密码管理器或 AppleEvents 超时）时，
+    // 保守丢弃自动划词，杜绝敏感内容进入工具栏或触发 L2 周围语境截屏 OCR
+    if (!activeWin && this.excludedApps.length > 0) {
+      this.logger?.warn('selection', {
+        message: '已配置隐私排除列表但无法识别当前前台窗口，保守跳过自动划词与语境读取',
+      })
       return
     }
     const bounds = extractSelectionDipBounds(data)
