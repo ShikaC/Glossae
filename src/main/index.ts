@@ -488,6 +488,13 @@ function bootstrapMainProcess(): void {
       if (!selectionService.isSelectionActive(selection.id)) {
         return { surrounding: null }
       }
+      // 若配置了隐私排除列表，抓屏前再校验当前前台窗口（识别失败采取 Fail-Closed，绝不抓拍排除应用周边明文）
+      if (settingsService.getSettingsView().excludedApps.length > 0) {
+        const currentWin = await windowPort.getActiveWindow()
+        if (!currentWin || selectionService.isExcludedWindowInfo(currentWin)) {
+          return { surrounding: null }
+        }
+      }
       try {
         const displays = capturePort.getDisplays()
         const centerPt = {
@@ -793,8 +800,8 @@ function bootstrapMainProcess(): void {
     onCaptureCursorDisplayChanged: (displayId) => {
       captureService.handleCursorDisplayChanged(displayId)
     },
-    onCaptureOverlayDestroyed: (senderId) => {
-      captureService.handleOverlayDestroyed(senderId)
+    onCaptureOverlayDestroyed: (senderId, forceReleaseAll) => {
+      captureService.handleOverlayDestroyed(senderId, forceReleaseAll)
     },
   })
 

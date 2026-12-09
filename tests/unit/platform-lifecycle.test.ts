@@ -239,9 +239,47 @@ describe('平台剪贴板物化还原与窗口崩溃恢复闭环', () => {
     }
     const overBudgetSnapshot = await captureClipboardSnapshot(textClip, 4)
     expect(overBudgetSnapshot.items).toHaveLength(0)
+    expect(overBudgetSnapshot.preservable).toBe(false)
     expect(await restoreClipboardSnapshot(overBudgetSnapshot, textClip)).toBe(true)
     expect(writtenItems).toHaveLength(0)
     expect(writtenText).toBe('fallback plain text')
+
+    // 文件剪贴板格式（如 Explorer CF_HDROP / text/uri-list）应标记 preservable=false，避免兜底覆盖销毁文件引用
+    const fileClip: ClipboardPortLike = {
+      ...mockClipboard,
+      availableFormats: () => ['text/uri-list', 'FileNameW'],
+      read: async () => [],
+      readText: async () => '',
+    }
+    const fileSnap = await captureClipboardSnapshot(fileClip)
+    expect(fileSnap.preservable).toBe(false)
+
+    // 含自定义不可写 MIME 时，restoreClipboardSnapshot 应先剥离未知 MIME 保留标准 PNG/HTML 重试，而非直接退化丢图
+    const mixedItem = new FakeClipboardItem(
+      {
+        'image/png': new Blob([pngBytes], { type: 'image/png' }),
+        'application/x-custom-exotic': new Blob(['x'], { type: 'application/x-custom-exotic' }),
+      },
+      true,
+    )
+    let fallbackWritten: FakeClipboardItem[] = []
+    const strictClip: ClipboardPortLike = {
+      read: async () => [mixedItem as unknown as ElectronClipboardItem],
+      readText: async () => '',
+      write: async (items) => {
+        const cast = items as unknown as FakeClipboardItem[]
+        if (cast.some((it) => it.types.includes('application/x-custom-exotic'))) {
+          throw new Error('unsupported custom mime')
+        }
+        fallbackWritten = cast
+      },
+      writeText: async () => undefined,
+    }
+    const mixedSnap = await captureClipboardSnapshot(strictClip)
+    expect(mixedSnap.preservable).toBe(true)
+    expect(await restoreClipboardSnapshot(mixedSnap, strictClip)).toBe(true)
+    expect(fallbackWritten).toHaveLength(1)
+    expect(fallbackWritten[0]!.types).toEqual(['image/png'])
   })
 
   it('WindowManager 在 render-process-gone 时立即销毁全屏截图覆盖层与僵尸单实例窗口并在下次打开重建', () => {

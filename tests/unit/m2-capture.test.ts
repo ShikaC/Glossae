@@ -16,7 +16,13 @@ import {
   resolveGutenOcrModuleUrl,
   resolveUnpackedAsarPath,
 } from '@main/platform/ocr'
-import { hexToWin32ColorRef, parseNativeHwndBuffer } from '@main/platform/win32-native'
+import {
+  buildWin32KeyboardInputsBuffer,
+  hexToWin32ColorRef,
+  parseNativeHwndBuffer,
+  planWin32CtrlKeyEvents,
+} from '@main/platform/win32-native'
+import { isClipboardSentinelText, isInjectedKeyboardEvent } from '@main/platform/selection'
 
 describe('M2 core/capture 多显示器物理坐标与画布拼接布局', () => {
   const displays: DisplayGeometry[] = [
@@ -243,5 +249,42 @@ describe('M2 core/capture 多显示器物理坐标与画布拼接布局', () => 
     const buf4 = Buffer.alloc(4)
     buf4.writeUInt32LE(0x00054321, 0)
     expect(parseNativeHwndBuffer(buf4)).toBe(0x00054321)
+  })
+
+  it('win32-native SendInput 40B/28B 布局、物理修饰键释放规划与注入按键/哨兵过滤正确', () => {
+    // 模拟默认热键 Ctrl+Shift+E 按下瞬间触发 Ctrl+C：必须先弹起 Shift，且保留用户已按住的 Ctrl
+    const events = planWin32CtrlKeyEvents(0x43, {
+      lShift: true,
+      rShift: false,
+      lAlt: false,
+      rAlt: false,
+      lWin: false,
+      rWin: false,
+      lCtrl: true,
+      rCtrl: false,
+    })
+    expect(events.map((e) => [e.vk, Boolean(e.keyUp)])).toEqual([
+      [0xa0, true], // VK_LSHIFT keyUp
+      [0x43, false], // 'C' keyDown
+      [0x43, true], // 'C' keyUp
+    ])
+
+    const { buffer: buf64, cbSize: cb64 } = buildWin32KeyboardInputsBuffer(events, 'x64')
+    expect(cb64).toBe(40)
+    expect(buf64.byteLength).toBe(events.length * 40)
+    const dv64 = new DataView(buf64.buffer)
+    expect(dv64.getUint32(0, true)).toBe(1) // INPUT_KEYBOARD
+    expect(dv64.getUint16(8, true)).toBe(0xa0) // wVk at offset 8 on Win64
+    expect(dv64.getUint32(12, true)).toBe(0x0002) // KEYEVENTF_KEYUP at offset 12
+
+    const { buffer: buf32, cbSize: cb32 } = buildWin32KeyboardInputsBuffer(events, 'ia32')
+    expect(cb32).toBe(28)
+    expect(buf32.byteLength).toBe(events.length * 28)
+
+    expect(isInjectedKeyboardEvent('win32', 0x10)).toBe(true)
+    expect(isInjectedKeyboardEvent('win32', 0x00)).toBe(false)
+    expect(isInjectedKeyboardEvent('darwin', 0x10)).toBe(false)
+    expect(isClipboardSentinelText('__glossae_clip_sentinel_1234-abcd__')).toBe(true)
+    expect(isClipboardSentinelText('normal selected text')).toBe(false)
   })
 })
