@@ -376,7 +376,20 @@ export function parseObsidianNote(raw: string): ParsedObsidianNote {
     frontmatterValid = false
   }
 
-  const rawId = frontmatter.glossae_id
+  let rawId: unknown = frontmatter.glossae_id
+  // 当用户编辑 frontmatter 引入嵌套 YAML 或语法错误导致简单解析器返回 null 时，
+  // 仍需从原始 frontmatter 中提取 glossae_id，确保 ObsidianSinkAdapter 识别到该托管文件并按 AC-38 阻断（E_SINK_BLOCKED），
+  // 绝不将其误判为未托管文件而静默分叉成重复笔记。
+  if (!frontmatterValid && fmMatch) {
+    const yamlText = fmMatch[1] ?? ''
+    const fallbackMatch = /^glossae_id[ \t]*:[ \t]*(?:"([^"\n]+)"|'([^'\n]+)'|([^\s#\n]+))/m.exec(
+      yamlText,
+    )
+    const extracted = fallbackMatch?.[1] ?? fallbackMatch?.[2] ?? fallbackMatch?.[3]
+    if (extracted && extracted.trim().length > 0) {
+      rawId = extracted.trim()
+    }
+  }
   const glossaeId = typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : null
   const managedBlockRange = findUniqueManagedBlockRange(body)
   const hasManagedMarkers = managedBlockRange !== null

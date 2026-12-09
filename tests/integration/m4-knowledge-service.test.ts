@@ -1195,7 +1195,11 @@ describe('M4 集成测试：草稿生命周期、多目标持久化、崩溃恢�
 
     failJsonl = false
     expect(svc.retrySink(ragId).results.every((r) => r.status === 'ok')).toBe(true)
-    expect(svc.getEntry(ragId).coreMeaning).toBe('V2 最新修订')
+    const retriedRag = svc.getEntry(ragId)
+    expect(retriedRag.coreMeaning).toBe('V2 最新修订')
+    // 按时间升序重合并：较早失败的 d1（V1）与 d2（V2）的出现记录与修订历史均完整保留，不再丢失 d1
+    expect(retriedRag.occurrences).toHaveLength(3)
+    expect(retriedRag.revisions).toHaveLength(2)
     expect(() => svc.retrySink(ragId)).toThrow()
 
     // 2. 冲突新建草稿被永久终止（retryTerminated=true），即使后续原词条改域且 sink-retry 损坏回退 .bak 也不复活
@@ -1498,5 +1502,112 @@ describe('M4 集成测试：草稿生命周期、多目标持久化、崩溃恢�
     expect(kb.searchEntries('@microsoft.com')).toHaveLength(1)
     expect(kb.searchEntries('#信息检索 RAG')).toHaveLength(1)
     expect(kb.searchEntries('@notfound.example')).toHaveLength(0)
+    // 内存回退路径同样支持多词 AND 匹配
+    expect(kb.searchEntries('RAG 检索')).toHaveLength(1)
+
+    // 4. 批量确认两条同词同域旧草稿 + 并发多草稿合入保留全部站点标签 + 前缀术语 #define/@Override 字面回退检索
+    const batchA = kb.createManualDraft({
+      term: 'KV Cache',
+      domain: 'AI',
+      site: 'site-a.example',
+      coreMeaning: '推理阶段缓存注意力键值张量。',
+      keyPoints: ['减少重复计算'],
+      evidenceQuote: 'KV Cache 加速',
+    })
+    const batchB = kb.createManualDraft({
+      term: 'KV Cache',
+      domain: 'AI',
+      site: 'site-b.example',
+      coreMeaning: '缓存历史层 KV 矩阵以降低解码延迟。',
+      keyPoints: ['显存换计算'],
+      evidenceQuote: 'KV Cache 矩阵',
+    })
+    const batchRes = kb.approveDrafts([batchA.draftId, batchB.draftId])
+    expect(batchRes.invalid).toHaveLength(0)
+    expect(batchRes.reports).toHaveLength(2)
+    const kvEntry = kb.getEntry(batchRes.reports[0]!.entryId)
+    expect(kvEntry.occurrences).toHaveLength(2)
+    expect(kvEntry.site).toContain('site-a.example')
+    expect(kvEntry.site).toContain('site-b.example')
+
+    const macroDraft = kb.createManualDraft({
+      term: '#define',
+      domain: 'C语言',
+      coreMeaning: '预处理器宏定义指令。',
+      keyPoints: ['文本替换'],
+      evidenceQuote: '#define MAX 100',
+    })
+    const annoDraft = kb.createManualDraft({
+      term: '@Override',
+      domain: 'Java',
+      coreMeaning: '声明方法覆写父类或接口成员。',
+      keyPoints: ['编译期检查'],
+      evidenceQuote: '@Override public void run()',
+    })
+    kb.approveDrafts([macroDraft.draftId, annoDraft.draftId])
+    expect(kb.searchEntries('#define')).toHaveLength(1)
+    expect(kb.searchEntries('@Override')).toHaveLength(1)
+
+    // 重新启用 SQLite 并同步索引，验证 #define / @Override 在 SQLite 路径同样命中
+    settingsService.updateSettings({
+      knowledge: {
+        draftRetentionDays: 7,
+        autoApproveHighConfidence: false,
+        obsidian: {
+          enabled: false,
+          vaultPath: null,
+          folder: 'Glossae',
+          fileNameTemplate: '{{term}}.md',
+        },
+        sqlite: { enabled: true },
+      },
+    })
+    kb.syncSqliteSetting(true)
+    expect(kb.searchEntries('#define')).toHaveLength(1)
+    expect(kb.searchEntries('@Override')).toHaveLength(1)
+
+    // 5. 历史旧规则 normalizedTerm（无尾括号）词条重启加载后，术语回灌仍可命中
+    const legacyDir = makeTempDir('glossae-m4-legacy-norm-')
+    const legacySettings = new SettingsService({
+      userDataDir: legacyDir,
+      secretPort: new FakeSecretPort(),
+    })
+    const legacyEntry = {
+      ...mergedEntry,
+      id: 'legacy-rag-id',
+      term: 'Retrieval-Augmented Generation (RAG)',
+      normalizedTerm: 'retrieval-augmented generation (rag',
+      autoApproved: undefined,
+    }
+    fs.writeFileSync(
+      path.join(legacyDir, 'glossary.jsonl'),
+      `${JSON.stringify(legacyEntry)}\n`,
+      'utf8',
+    )
+    const legacyKb = new KnowledgeService({
+      userDataDir: legacyDir,
+      settingsService: legacySettings,
+    })
+    servicesToClose.push(legacyKb)
+    legacyKb.initializeAndRecover()
+    expect(legacyKb.lookupFeedbackEntries('Retrieval-Augmented Generation (RAG)')).toHaveLength(1)
+
+    // 6. Obsidian 托管笔记含嵌套/异常 YAML 时必须触发 E_SINK_BLOCKED，绝不静默分叉成重复文件
+    const vaultDir = makeTempDir('glossae-m4-obs-invalid-yaml-')
+    const obsAdapter = new ObsidianSinkAdapter()
+    const obsSettings = {
+      enabled: true,
+      vaultPath: vaultDir,
+      folder: 'Glossae',
+      fileNameTemplate: '{{term}}.md',
+    }
+    const firstWrite = obsAdapter.writeEntry(mergedEntry, obsSettings)
+    const brokenNote = fs
+      .readFileSync(firstWrite.filePath, 'utf8')
+      .replace(/^term:/m, 'nested_meta:\n  author: Alice\nterm:')
+    fs.writeFileSync(firstWrite.filePath, brokenNote, 'utf8')
+    expect(() => obsAdapter.writeEntry(mergedEntry, obsSettings)).toThrow(/YAML|阻断/)
+    const mdFiles = fs.readdirSync(path.join(vaultDir, 'Glossae')).filter((f) => f.endsWith('.md'))
+    expect(mdFiles).toHaveLength(1)
   })
 })

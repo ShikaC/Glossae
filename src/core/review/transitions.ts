@@ -159,6 +159,28 @@ function areStringArraysEqual(a: readonly string[], b: readonly string[]): boole
 }
 
 /**
+ * 合并已有词条与新草稿的站点标签（去重并集，受 80 字符上限保护），
+ * 防止多条待审合并草稿先后合入时互相覆写丢失前序站点标签。
+ */
+function mergeSiteTagsForAppend(
+  existingSite: string | null | undefined,
+  incomingSite: string | null | undefined,
+  maxLength = 80,
+): string | null {
+  const combined = parseSiteTags([existingSite, incomingSite].filter(Boolean).join(', '))
+  if (combined.length === 0) return null
+  const kept: string[] = []
+  let curLen = 0
+  for (const tag of combined) {
+    const addedLen = kept.length === 0 ? tag.length : tag.length + 2
+    if (kept.length > 0 && curLen + addedLen > maxLength) break
+    kept.push(tag)
+    curLen += addedLen
+  }
+  return kept.length > 0 ? kept.join(', ') : null
+}
+
+/**
  * 将通过校验的草稿构造成新的或合并后的完整 GlossaryEntry 快照（6.7.2、6.7.4、AC-09、AC-27）：
  * - 新建模式：创建首条 Occurrence，revisions 为空数组
  * - 合并模式：追加新 Occurrence，更新顶层来源与 updatedAt，保留 createdAt；
@@ -223,18 +245,22 @@ export function buildGlossaryEntryFromDraft(params: {
     // 人工已审核词条合并时保持人工确认态；仅当原词条与本次草稿均为自动收录时保留 autoApproved 标记
     const keepAutoApproved = Boolean(draft.autoApproved && prevAutoApproved)
 
+    const mergedSite = isInPlaceEdit
+      ? site !== null
+        ? site
+        : draft.review.site === null
+          ? null
+          : existingEntry.site
+      : draft.review.site === null
+        ? null
+        : mergeSiteTagsForAppend(existingEntry.site, site)
+
     return {
       ...baseExisting,
       term,
       normalizedTerm,
       domain,
-      ...(site !== null
-        ? { site }
-        : draft.review.site === null
-          ? { site: null }
-          : existingEntry.site
-            ? { site: existingEntry.site }
-            : {}),
+      ...(mergedSite !== undefined ? { site: mergedSite } : {}),
       coreMeaning,
       keyPoints,
       evidenceQuote,
