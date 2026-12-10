@@ -899,13 +899,21 @@ export class KnowledgeService {
       throw new GlossaeError('E_SINK_STATE', `条目 ${entryId} 没有可重试的写入目标`)
     }
 
-    const unpersistedJsonl = candidates
+    const jsonlPending = candidates
       .filter((rec) => rec.targets.find((t) => t.sink === 'jsonl')?.status !== 'ok')
       .sort((a, b) => Date.parse(a.snapshot.updatedAt) - Date.parse(b.snapshot.updatedAt))
+    // JSONL 已 ok 但派生目标仍失败的记录必须一并重试，否则会在批处理分支被永久跳过。
+    const derivedOnly = candidates.filter(
+      (rec) =>
+        rec.targets.find((t) => t.sink === 'jsonl')?.status === 'ok' &&
+        rec.targets.some(
+          (t) => t.sink !== 'jsonl' && (t.status === 'failed' || t.status === 'pending'),
+        ),
+    )
 
-    if (unpersistedJsonl.length > 1) {
+    if (jsonlPending.length > 1 || derivedOnly.length > 0) {
       let lastReport: SinkReport | null = null
-      for (const retry of unpersistedJsonl) {
+      for (const retry of jsonlPending) {
         if (!this.retryRecords.has(retry.draftId)) continue
         const currentInJsonl = this.entries.get(retry.entryId)
         if (
@@ -944,8 +952,15 @@ export class KnowledgeService {
           break
         }
       }
+      // JSONL 真相源已就绪的记录最后执行；executeSinkPipeline 会把快照升级到最新已落盘版本，
+      // 因此即便前面的 JSONL 重放失败中断，也不会用旧内容覆盖派生目标。
+      for (const retry of derivedOnly) {
+        if (!this.retryRecords.has(retry.draftId)) continue
+        lastReport = this.executeSinkPipeline(retry, { includeBlocked: true })
+      }
       this.notifyIndexStatus()
-      return lastReport!
+      if (lastReport) return lastReport
+      throw new GlossaeError('E_SINK_STATE', `条目 ${entryId} 没有可重试的写入目标`)
     }
 
     // 优先选择仍存在 failed/pending 目标的记录（避免仅剩 blocked 的历史记录饿死待重试的新草稿），

@@ -180,6 +180,12 @@ import {
   restoreClipboardSnapshot,
   type ClipboardPortLike,
 } from '@main/platform/window'
+import {
+  getForegroundWindowMatchingNative,
+  normalizeWin32Hwnd,
+  parseWin32HwndString,
+  parseNativeHwndBuffer,
+} from '@main/platform/win32-native'
 import { WindowManager } from '@main/windows/manager'
 
 afterEach(() => {
@@ -363,5 +369,33 @@ describe('平台剪贴板物化还原与窗口崩溃恢复闭环', () => {
     }) as unknown as FakeBrowserWindow
     expect(rebuiltResultWin).not.toBe(firstResultWin)
     expect(rebuiltResultWin.isDestroyed()).toBe(false)
+  })
+
+  it('Win32 窗口句柄以完整指针宽度传递，不再被 32 位 LONG 截断', () => {
+    // active-win 的 (LONG)hwnd 会把高位句柄变成负数或错误值；原生路径必须返回完整十进制值
+    expect(normalizeWin32Hwnd(0)).toBeNull()
+    expect(normalizeWin32Hwnd(-1)).toBeNull()
+    expect(normalizeWin32Hwnd(0x0000_0001_2345_6789n)).toBe('4886718345')
+    expect(normalizeWin32Hwnd(0xffff_ffff_ffff_ffffn)).toBe('18446744073709551615')
+    expect(normalizeWin32Hwnd(0x1_0000_0000_0000_0000n)).toBeNull()
+
+    // 解析路径保持无损，覆盖超过 Number.MAX_SAFE_INTEGER 的指针
+    expect(parseWin32HwndString('4886718345')).toBe(0x0000_0001_2345_6789n)
+    expect(parseWin32HwndString('18446744073709551615')).toBe(0xffff_ffff_ffff_ffffn)
+    expect(parseWin32HwndString('0')).toBeNull()
+    expect(parseWin32HwndString('-1')).toBeNull()
+    expect(parseWin32HwndString('0x1234')).toBeNull()
+    expect(parseWin32HwndString('')).toBeNull()
+    expect(parseWin32HwndString('18446744073709551616')).toBeNull()
+
+    // Electron getNativeWindowHandle() 的 8 字节缓冲区同样保留完整句柄
+    const buf = Buffer.alloc(8)
+    buf.writeBigUInt64LE(0x0000_7fff_1234_5678n)
+    expect(parseNativeHwndBuffer(buf)).toBe(0x0000_7fff_1234_5678n)
+
+    // 非 Windows 环境没有原生绑定，校验函数必须安全返回 null 而非抛错
+    if (process.platform !== 'win32') {
+      expect(getForegroundWindowMatchingNative(0x12345678)).toBeNull()
+    }
   })
 })

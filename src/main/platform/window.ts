@@ -3,7 +3,11 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { app, clipboard, ClipboardItem, type ClipboardBookmark } from 'electron'
 import type { WindowInfo, WindowPort } from '@core/ports/index'
-import { activateWin32WindowNative, sendWin32CtrlKeyNative } from './win32-native'
+import {
+  activateWin32WindowNative,
+  getForegroundWindowMatchingNative,
+  sendWin32CtrlKeyNative,
+} from './win32-native'
 
 const execFileAsync = promisify(execFile)
 
@@ -190,7 +194,8 @@ export async function restoreClipboardSnapshot(
 export interface NativeWindowHandle {
   platform: 'macos' | 'windows' | 'other'
   pid: number
-  windowId: number
+  /** Windows 为十进制 HWND 字符串（64 位安全）；macOS 不使用 */
+  windowId: string
   bundleId?: string
   appName: string
   title?: string
@@ -230,7 +235,12 @@ export class ElectronWindowAdapter implements WindowPort {
               ? 'windows'
               : 'other',
         pid: result.owner.processId,
-        windowId: result.id,
+        // active-win 将 HWND 截断为 32 位有符号 LONG，不能用于精确激活；
+        // 优先以低 32 位校验当前前台窗口取得完整句柄，原生绑定不可用时退回截断值。
+        windowId:
+          result.platform === 'windows'
+            ? (getForegroundWindowMatchingNative(result.id) ?? String(result.id))
+            : String(result.id),
         ...(bundleId ? { bundleId } : {}),
         appName: result.owner.name,
         ...(result.title ? { title: result.title } : {}),
@@ -408,7 +418,7 @@ function isNativeWindowHandle(value: unknown): value is NativeWindowHandle {
     typeof value === 'object' &&
     value !== null &&
     typeof (value as NativeWindowHandle).pid === 'number' &&
-    typeof (value as NativeWindowHandle).windowId === 'number' &&
+    typeof (value as NativeWindowHandle).windowId === 'string' &&
     typeof (value as NativeWindowHandle).appName === 'string'
   )
 }
@@ -442,7 +452,7 @@ async function getMacFrontmostWindowFallback(): Promise<WindowInfo | null> {
     const handle: NativeWindowHandle = {
       platform: 'macos',
       pid,
-      windowId: 0,
+      windowId: '0',
       ...(bundleId ? { bundleId } : {}),
       appName,
       ...(windowTitle ? { title: windowTitle } : {}),
@@ -508,7 +518,7 @@ async function activateMacWindow(handle: NativeWindowHandle): Promise<boolean> {
 }
 
 async function activateWin32Window(handle: NativeWindowHandle): Promise<boolean> {
-  if (!Number.isInteger(handle.windowId) || handle.windowId <= 0) {
+  if (!/^[0-9]+$/.test(handle.windowId) || BigInt(handle.windowId) <= 0n) {
     return false
   }
   // 优先走进程内原生 Win32 API（零子进程，避免触发安全软件“隐藏执行 PowerShell”高危拦截）
@@ -517,7 +527,7 @@ async function activateWin32Window(handle: NativeWindowHandle): Promise<boolean>
     return nativeOk
   }
   const psScript = `
-    $hwnd = [IntPtr]${Math.trunc(handle.windowId)}
+    $hwnd = [IntPtr]::new([Int64]${handle.windowId})
     Add-Type @"
       using System;
       using System.Runtime.InteropServices;

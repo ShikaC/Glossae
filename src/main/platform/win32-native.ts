@@ -44,6 +44,39 @@ export interface PressedModifierState {
   rCtrl: boolean
 }
 
+export type Win32HwndValue = number | bigint
+
+/**
+ * 将 Win32 窗口句柄规范化为十进制字符串。
+ * HWND 在 64 位进程中是指针宽度整数，超过 2^53 时 koffi 返回 bigint；
+ * 统一以字符串跨函数传递，避免 double 精度丢失与 32 位截断。
+ */
+export function normalizeWin32Hwnd(value: Win32HwndValue): string | null {
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value <= 0) return null
+    return String(value)
+  }
+  if (typeof value === 'bigint') {
+    if (value <= 0n || value > 0xffffffffffffffffn) return null
+    return value.toString()
+  }
+  return null
+}
+
+/**
+ * 解析十进制 HWND 字符串；非法值、零值与超出指针宽度的值均返回 null。
+ */
+export function parseWin32HwndString(value: string): bigint | null {
+  if (!/^[0-9]+$/.test(value)) return null
+  try {
+    const hwnd = BigInt(value)
+    if (hwnd <= 0n || hwnd > 0xffffffffffffffffn) return null
+    return hwnd
+  } catch {
+    return null
+  }
+}
+
 interface Win32NativeBindings {
   // Win32 BOOL 是 32 位 int（任意非零为真），必须用 int32_t 而非 C99 bool（后者仅取 bit 0）
   isWindow: (hwnd: number | bigint) => number
@@ -226,15 +259,33 @@ export function parseNativeHwndBuffer(buf: Buffer): number | bigint | null {
 }
 
 /**
+ * 用 active-win 返回的 32 位 id 校验并返回当前前台窗口的完整 HWND。
+ *
+ * active-win 原生侧把 HWND 强转成 32 位有符号 LONG，只保留了低 32 位；
+ * 这里比较低 32 位而不是进程 PID，既能在异步读取期间用户已切换窗口时拒绝
+ * 误激活，也兼容前台窗口属于 ApplicationFrameHost 等代理进程的 UWP 应用。
+ */
+export function getForegroundWindowMatchingNative(truncatedId: number): string | null {
+  if (!Number.isInteger(truncatedId)) return null
+  const win32 = loadWin32Bindings()
+  if (!win32) return null
+  const hwnd = normalizeWin32Hwnd(win32.getForegroundWindow())
+  if (!hwnd) return null
+  const low32 = BigInt(hwnd) & 0xffff_ffffn
+  if (low32 !== BigInt(truncatedId >>> 0)) return null
+  return hwnd
+}
+
+/**
  * 在主进程内直接调用 Win32 API 激活目标窗口句柄，不拉起任何外部 PowerShell 进程。
  * 返回 null 表示原生绑定不可用，由调用方决定是否降级。
  */
-export function activateWin32WindowNative(windowId: number): boolean | null {
-  if (!Number.isInteger(windowId) || windowId <= 0) return false
+export function activateWin32WindowNative(windowId: string | bigint): boolean | null {
+  const hwnd = typeof windowId === 'string' ? parseWin32HwndString(windowId) : windowId
+  if (hwnd === null || hwnd <= 0n) return false
   const win32 = loadWin32Bindings()
   if (!win32) return null
 
-  const hwnd = Math.trunc(windowId)
   if (win32.isWindow(hwnd) === 0) return false
   if (win32.isIconic(hwnd) !== 0) {
     win32.showWindowAsync(hwnd, SW_RESTORE)

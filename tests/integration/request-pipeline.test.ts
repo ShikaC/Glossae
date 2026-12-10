@@ -234,7 +234,7 @@ describe('M1a 统一请求管线集成测试', () => {
         surface: 'external',
         capturedAt: '2026-12-01T00:00:00Z',
       },
-      { pid: 1234, windowId: 99 },
+      { pid: 1234, windowId: '99' },
     )
 
     const updOk = await router.dispatch(
