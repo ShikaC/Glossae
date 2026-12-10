@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { extractStreamingAnswerPreview, formatReadableAnswerText } from '@contracts/facade'
+import {
+  extractStreamingAnswerPreview,
+  formatReadableAnswerText,
+  getActionCapabilities,
+  isModelActionId,
+} from '@contracts/facade'
 import type {
   AppError,
   ArchivedConversationRecord,
@@ -163,10 +168,14 @@ export function ConversationThreadPane({
     () => buildPersonalizedSuggestions(recentConversations, currentConvId, isZh),
     [recentConversations, currentConvId, isZh],
   )
+  const conversationActionCaps =
+    conversation?.primaryAction && isModelActionId(conversation.primaryAction)
+      ? getActionCapabilities(conversation.primaryAction)
+      : null
   const webSearchOn =
     webSearchOverride?.convId === currentConvId
       ? webSearchOverride.value
-      : conversation?.primaryAction === 'polish'
+      : conversationActionCaps && !conversationActionCaps.autoWebSearch
         ? false
         : defaultWebSearchAuto
   const expandedImage = currentConvId !== null && expandedImageConvId === currentConvId
@@ -272,6 +281,7 @@ export function ConversationThreadPane({
   const composerDisabled = !hasActiveModel || isBusy || otherConversationBusy || submitting
   const canVerifyOnWeb = Boolean(
     conversation &&
+    (!conversationActionCaps || conversationActionCaps.showExplainQuickTools) &&
     conversation.turns.some((t) => Boolean(t.answer)) &&
     !isBusy &&
     !otherConversationBusy &&
@@ -422,10 +432,37 @@ export function ConversationThreadPane({
 
                   {turn.answer &&
                     (() => {
-                      const isPolishPureText =
-                        turn.actionId === 'polish' && turn.requestKind !== 'followUp'
+                      const isFirstTurn = turn.requestKind !== 'followUp'
+                      const isChatOrigin = conversation.origin === 'chat'
+                      const turnCaps = getActionCapabilities(turn.actionId)
+                      const isPolishPureText = turn.actionId === 'polish' && isFirstTurn
+                      const isTranslateFirst = turn.actionId === 'translate' && isFirstTurn
+                      const showKeyPointsSection = !isPolishPureText && !isTranslateFirst
+                      const showEvidenceSection =
+                        !isChatOrigin &&
+                        (isFirstTurn
+                          ? turnCaps.showEvidenceCard
+                          : Boolean(turn.answer.evidenceSpan))
+                      const showTermMetaBadges =
+                        !isChatOrigin && isFirstTurn && turnCaps.showTermMetaBadges
+                      const showAlternativesBadge =
+                        !isChatOrigin &&
+                        isFirstTurn &&
+                        turnCaps.showAlternativesBadge &&
+                        turn.answer.alternatives.length > 0
+                      const hasWebSources = Boolean(
+                        turn.answer.webSources && turn.answer.webSources.length > 0,
+                      )
+                      const hasWebSearchFailed = Boolean(
+                        turn.answer.degradedReasons?.includes('webSearchFailed'),
+                      )
+                      const hasAnyMetaBadge =
+                        showTermMetaBadges ||
+                        showAlternativesBadge ||
+                        hasWebSources ||
+                        hasWebSearchFailed
                       const primaryLabel =
-                        turn.requestKind === 'followUp'
+                        turn.requestKind === 'followUp' || isChatOrigin
                           ? isZh
                             ? '回复'
                             : 'Answer'
@@ -471,7 +508,7 @@ export function ConversationThreadPane({
                             </div>
                           </div>
 
-                          {!isPolishPureText && turn.answer.keyPoints.length > 0 && (
+                          {showKeyPointsSection && turn.answer.keyPoints.length > 0 && (
                             <div>
                               <div className={styles.sectionLabel}>
                                 {isZh ? '要点补充' : 'Key Points'}
@@ -484,7 +521,7 @@ export function ConversationThreadPane({
                             </div>
                           )}
 
-                          {!isPolishPureText && turn.answer.evidenceSpan && (
+                          {showEvidenceSection && turn.answer.evidenceSpan && (
                             <div className={styles.evidenceBox}>
                               <div className={styles.sectionLabel}>
                                 {isZh ? '证据片段' : 'Evidence'}
@@ -529,29 +566,36 @@ export function ConversationThreadPane({
                             </details>
                           )}
 
-                          {turn.actionId !== 'polish' && (
+                          {hasAnyMetaBadge && (
                             <div className={styles.metaRow}>
-                              <span className={styles.badge}>
-                                {isZh ? '置信度' : 'Confidence'}: {turn.answer.confidence}
-                              </span>
-                              {turn.answer.domain && (
+                              {showTermMetaBadges && (
+                                <span className={styles.badge}>
+                                  {isZh ? '置信度' : 'Confidence'}: {turn.answer.confidence}
+                                </span>
+                              )}
+                              {showTermMetaBadges && turn.answer.domain && (
                                 <span className={styles.badge}>
                                   {isZh ? '领域' : 'Domain'}: {turn.answer.domain}
                                 </span>
                               )}
-                              {turn.answer.site && (
+                              {showTermMetaBadges && turn.answer.site && (
                                 <span className={styles.badge}>
                                   {isZh ? '站点' : 'Site'}: {turn.answer.site}
                                 </span>
                               )}
-                              {turn.answer.webSources && turn.answer.webSources.length > 0 && (
+                              {showAlternativesBadge && (
+                                <span className={`${styles.badge} ${styles.badgeWrap}`}>
+                                  {isZh ? '备选' : 'Alt'}: {turn.answer.alternatives.join(' / ')}
+                                </span>
+                              )}
+                              {hasWebSources && turn.answer.webSources && (
                                 <span className={styles.badge}>
                                   {isZh
                                     ? `已联网查证（${turn.answer.webSources.length} 条）`
                                     : `Web Verified (${turn.answer.webSources.length})`}
                                 </span>
                               )}
-                              {turn.answer.degradedReasons?.includes('webSearchFailed') && (
+                              {hasWebSearchFailed && (
                                 <span className={`${styles.badge} ${styles.badgeWarn}`}>
                                   {isZh ? '联网检索失败' : 'Web Search Failed'}
                                 </span>

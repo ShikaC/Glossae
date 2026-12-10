@@ -312,6 +312,24 @@ test('M3 语境采集、页面抓取、长文分片与混合联网搜索真机�
       '本文介绍 Glossae M3 的安全页面正文抽取与混合联网查证设计',
       { timeout: 10000 },
     )
+    // 解释页面属于 explain 动作：左下角提供一键“联网查证”与“查术语库”按钮，点击“联网查证”追加新轮次并展示折叠参考来源
+    await expect(resultPage.getByRole('button', { name: /查术语库|Glossary/ })).toBeVisible()
+    await resultPage.getByRole('button', { name: /联网查证|Verify on Web/ }).click()
+    await expect(resultPage.getByRole('dialog', { name: 'Glossae Result' })).toContainText(
+      '本文介绍 Glossae M3 的安全页面正文抽取与混合联网查证设计',
+    )
+    await expect(resultPage.getByRole('dialog', { name: 'Glossae Result' })).toContainText(
+      'Pebrel（pebrel.com）是 Rust 开源语料与项目索引站',
+      { timeout: 15000 },
+    )
+    const webSourcesDetails = resultPage.getByLabel(/联网参考来源|Web Reference Sources/)
+    await expect(webSourcesDetails).not.toHaveAttribute('open', '')
+    await webSourcesDetails.locator('summary').click()
+    await expect(webSourcesDetails).toHaveAttribute('open', '')
+    await expect(
+      webSourcesDetails.getByRole('button', { name: /Pebrel — Rust Corpus Hub/ }),
+    ).toBeVisible()
+    expect(webSourcePromptSawPebrel).toBe(true)
 
     // 3. 发射长文选区（> 2000 字符）唤醒悬浮工具栏 -> 验证“总结全文”与语境卡片 L4 锁定 -> 验证分段 map-reduce
     const longDocument = [
@@ -363,8 +381,19 @@ test('M3 语境采集、页面抓取、长文分片与混合联网搜索真机�
     await docPreviewDialog.getByRole('button', { name: '关闭' }).click()
     await expect(docPreviewDialog).toHaveCount(0)
 
-    // 4. 点击结果面板底部“联网查证”按钮，验证不覆盖此前摘要而是追加新轮次，并展示可点击的“参考来源”
-    await resultPage.getByRole('button', { name: '联网查证' }).click()
+    // 4. 总结全文属于 summarize 动作：收敛隐藏置信度、证据片段与解释专属快捷按钮；仍可通过追问区手动开启联网开关追加联网追问
+    await expect(resultPage.getByRole('dialog', { name: 'Glossae Result' })).not.toContainText(
+      '置信度',
+    )
+    await expect(resultPage.getByRole('button', { name: /联网查证|Verify on Web/ })).toHaveCount(0)
+    await expect(resultPage.getByRole('button', { name: /查术语库|Glossary/ })).toHaveCount(0)
+    const webToggleBtn = resultPage.getByRole('button', { name: /^联网$|^Web$/ })
+    await expect(webToggleBtn).toHaveAttribute('aria-pressed', 'false')
+    await webToggleBtn.click()
+    await expect(webToggleBtn).toHaveAttribute('aria-pressed', 'true')
+    const followUpInput = resultPage.getByLabel(/追问输入框|Follow-up input/)
+    await followUpInput.fill('请联网核实 Pebrel 信息')
+    await followUpInput.press('Enter')
     await expect(resultPage.getByRole('dialog', { name: 'Glossae Result' })).toContainText(
       '全部分段已合并完成',
     )
@@ -372,15 +401,6 @@ test('M3 语境采集、页面抓取、长文分片与混合联网搜索真机�
       'Pebrel（pebrel.com）是 Rust 开源语料与项目索引站',
       { timeout: 15000 },
     )
-    // 联网参考来源默认折叠，点击小三角/标题后展开显示来源链接
-    const webSourcesDetails = resultPage.getByLabel('联网参考来源')
-    await expect(webSourcesDetails).not.toHaveAttribute('open', '')
-    await webSourcesDetails.locator('summary').click()
-    await expect(webSourcesDetails).toHaveAttribute('open', '')
-    await expect(
-      webSourcesDetails.getByRole('button', { name: /Pebrel — Rust Corpus Hub/ }),
-    ).toBeVisible()
-    expect(webSourcePromptSawPebrel).toBe(true)
 
     // 5. 点击结果面板顶栏“在主窗打开”，验证主窗口会话工作台已自动留档该会话并保留全部轮次
     await resultPage.getByRole('button', { name: '在主窗打开会话' }).click()

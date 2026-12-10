@@ -382,4 +382,165 @@ describe('ResultSurface 与 ReviewSurface 状态隔离回归', () => {
     })
     expect(copiedTexts).toEqual([polishedParagraphs])
   })
+
+  it('ResultSurface 按动作收敛回答标签与左下角快捷按钮：翻译保留单词备选与 token，隐藏置信度/领域/站点/证据及解释专属入口', async () => {
+    const { emit } = createMockGlossaeBridge(async (channel) => {
+      if (channel === 'app:getRuntimeConfig') {
+        const base = makeRuntimeConfig()
+        return {
+          ...base,
+          search: {
+            ...base.search,
+            webSearch: { mode: 'builtin', trigger: 'auto', provider: 'duckduckgo' },
+          },
+        }
+      }
+      if (channel === 'result:ready') return { ok: true }
+      return null
+    })
+
+    await act(async () => {
+      harness.root.render(<ResultSurface />)
+      await Promise.resolve()
+    })
+
+    // 1. translate 首轮（单词）：展示译文、备选译法与 token 估算；隐藏置信度/领域/站点/说明/证据片段及「联网查证」「查术语库」按钮
+    await act(async () => {
+      emit('result:open', {
+        requestId: 'req-tr-1',
+        baseRequestId: 'req-tr-1',
+        requestKind: 'first',
+        actionId: 'translate',
+        selectionId: null,
+        view: {
+          mode: 'selection',
+          origin: 'selection',
+          hasDocumentText: false,
+          hasOcrText: false,
+          selectionPreview: 'glossary',
+          preparation: 'ready',
+        },
+      } satisfies ResultOpenPayload)
+      emit('ai:started', {
+        requestId: 'req-tr-1',
+        modelName: 'gpt-test',
+        estimatedInputTokens: 128,
+      })
+      emit('ai:done', {
+        requestId: 'req-tr-1',
+        answer: {
+          title: 'glossary',
+          kind: 'term',
+          coreMeaning: '术语表',
+          keyPoints: ['兜底传入也不应展示的说明'],
+          evidenceSpan: 'glossary',
+          confidence: 'high',
+          alternatives: ['词汇表', '词典'],
+          domain: '语言',
+          site: 'github.com',
+        },
+      })
+    })
+
+    expect(harness.container.textContent).toContain('术语表')
+    expect(harness.container.textContent).toContain('备选: 词汇表 / 词典')
+    expect(harness.container.textContent).toContain('~128 tok')
+    expect(harness.container.textContent).not.toContain('置信度')
+    expect(harness.container.textContent).not.toContain('领域:')
+    expect(harness.container.textContent).not.toContain('站点:')
+    expect(harness.container.textContent).not.toContain('证据片段')
+    expect(harness.container.textContent).not.toContain('兜底传入也不应展示的说明')
+    expect(harness.container.querySelector('button[aria-label="联网查证"]')).toBeNull()
+    expect(harness.container.querySelector('button[aria-label="查术语库"]')).toBeNull()
+    // 追问区手动联网开关仍保留且在 translate 下默认关闭
+    const webToggle = harness.container.querySelector(
+      'button[aria-label="联网"]',
+    ) as HTMLButtonElement | null
+    expect(webToggle).not.toBeNull()
+    expect(webToggle!.getAttribute('aria-pressed')).toBe('false')
+
+    // 2. explain 首轮：完整展示置信度、领域、站点、证据片段、token 估算及「联网查证」「查术语库」按钮
+    await act(async () => {
+      emit('result:open', {
+        requestId: 'req-ex-1',
+        baseRequestId: 'req-ex-1',
+        requestKind: 'first',
+        actionId: 'explain',
+        selectionId: null,
+        view: {
+          mode: 'selection',
+          origin: 'selection',
+          hasDocumentText: false,
+          hasOcrText: false,
+          selectionPreview: 'MCP',
+          preparation: 'ready',
+        },
+      } satisfies ResultOpenPayload)
+      emit('ai:started', {
+        requestId: 'req-ex-1',
+        modelName: 'gpt-test',
+        estimatedInputTokens: 256,
+      })
+      emit('ai:done', {
+        requestId: 'req-ex-1',
+        answer: {
+          title: 'MCP',
+          kind: 'term',
+          coreMeaning: 'Model Context Protocol，模型上下文协议。',
+          keyPoints: ['用于连接大模型与外部工具'],
+          evidenceSpan: 'MCP',
+          confidence: 'high',
+          alternatives: [],
+          domain: 'AI',
+          site: 'github.com',
+        },
+      })
+    })
+
+    expect(harness.container.textContent).toContain('置信度: high')
+    expect(harness.container.textContent).toContain('领域: AI')
+    expect(harness.container.textContent).toContain('站点: github.com')
+    expect(harness.container.textContent).toContain('证据片段')
+    expect(harness.container.textContent).toContain('~256 tok')
+    expect(harness.container.querySelector('button[aria-label="联网查证"]')).not.toBeNull()
+    expect(harness.container.querySelector('button[aria-label="查术语库"]')).not.toBeNull()
+
+    // 3. explain 追问轮次：不再重复展示词条级置信度/领域/站点标签
+    await act(async () => {
+      emit('result:open', {
+        requestId: 'req-ex-2',
+        baseRequestId: 'req-ex-1',
+        requestKind: 'followUp',
+        actionId: 'explain',
+        selectionId: null,
+        view: {
+          mode: 'selection',
+          origin: 'selection',
+          hasDocumentText: false,
+          hasOcrText: false,
+          selectionPreview: 'MCP',
+          preparation: 'ready',
+        },
+      } satisfies ResultOpenPayload)
+      emit('ai:done', {
+        requestId: 'req-ex-2',
+        answer: {
+          title: 'MCP',
+          kind: 'term',
+          coreMeaning: '进一步说明其传输层支持 stdio 与 SSE。',
+          keyPoints: [],
+          evidenceSpan: '',
+          confidence: 'medium',
+          alternatives: ['不应在追问展示的备选'],
+          domain: '协议',
+          site: 'example.com',
+        },
+      })
+    })
+
+    expect(harness.container.textContent).toContain('进一步说明其传输层支持 stdio 与 SSE。')
+    expect(harness.container.textContent).not.toContain('置信度: medium')
+    expect(harness.container.textContent).not.toContain('领域: 协议')
+    expect(harness.container.textContent).not.toContain('不应在追问展示的备选')
+  })
 })

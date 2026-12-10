@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { extractStreamingAnswerPreview, formatReadableAnswerText } from '@contracts/facade'
+import {
+  extractStreamingAnswerPreview,
+  formatReadableAnswerText,
+  getActionCapabilities,
+} from '@contracts/facade'
 import type {
   AiStartedPayload,
   AnswerPayload,
@@ -250,7 +254,7 @@ export function ResultSurface() {
         setAutoSavedInResult(false)
         const curCfg = configRef.current
         setFollowUpWebSearch(
-          payload.actionId !== 'polish' &&
+          getActionCapabilities(payload.actionId).autoWebSearch &&
             Boolean(curCfg?.search.webSearch.enabled && curCfg.search.webSearch.trigger === 'auto'),
         )
         pendingFollowUpTextRef.current = null
@@ -1049,6 +1053,13 @@ export function ResultSurface() {
         >
           {turns.map((turn) => {
             const labels = getActionLabels(turn.actionId, isZh)
+            const turnCaps = getActionCapabilities(turn.actionId)
+            const isFirstTurn = turn.requestKind !== 'followUp'
+            const isPolishFirst = turn.actionId === 'polish' && isFirstTurn
+            const isTranslateFirst = turn.actionId === 'translate' && isFirstTurn
+            const showKeyPointsSection = !isPolishFirst && !isTranslateFirst
+            const showTermMetaBadges = isFirstTurn && turnCaps.showTermMetaBadges
+            const showAlternativesBadge = isFirstTurn && turnCaps.showAlternativesBadge
             const preview = turn.answer ? null : extractStreamingAnswerPreview(turn.rawTextBuffer)
             const targetCore = turn.answer ? turn.answer.coreMeaning : (preview?.coreMeaning ?? '')
             const targetPoints = turn.answer ? turn.answer.keyPoints : (preview?.keyPoints ?? [])
@@ -1379,26 +1390,24 @@ export function ResultSurface() {
                       </div>
                     )}
 
-                    {!turn.error &&
-                      !(turn.actionId === 'polish' && turn.requestKind !== 'followUp') &&
-                      progressive.keyPoints.length > 0 && (
-                        <div>
-                          <div className={styles.sectionLabel}>{labels.keyPoints}</div>
-                          <ul className={styles.keyPoints}>
-                            {progressive.keyPoints.map((point, index, list) => (
-                              <li key={`kp-${index}`}>
-                                {point}
-                                {showKeyPointCursor && index === list.length - 1 && (
-                                  <span className={styles.streamingCursor} aria-hidden="true" />
-                                )}
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
+                    {!turn.error && showKeyPointsSection && progressive.keyPoints.length > 0 && (
+                      <div>
+                        <div className={styles.sectionLabel}>{labels.keyPoints}</div>
+                        <ul className={styles.keyPoints}>
+                          {progressive.keyPoints.map((point, index, list) => (
+                            <li key={`kp-${index}`}>
+                              {point}
+                              {showKeyPointCursor && index === list.length - 1 && (
+                                <span className={styles.streamingCursor} aria-hidden="true" />
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
 
                     {!turn.error &&
-                      !(turn.actionId === 'polish' && turn.requestKind !== 'followUp') &&
+                      (isFirstTurn ? turnCaps.showEvidenceCard : true) &&
                       progressive.evidenceSpan && (
                         <div className={styles.evidenceBox}>
                           <div className={styles.evidenceHeader}>
@@ -1455,17 +1464,17 @@ export function ResultSurface() {
                                   : 'Saved to Glossary'}
                             </span>
                           )}
-                        {turn.actionId !== 'polish' && (
+                        {showTermMetaBadges && (
                           <span className={styles.badge}>
                             {isZh ? '置信度' : 'Confidence'}: {turn.answer.confidence}
                           </span>
                         )}
-                        {turn.actionId !== 'polish' && turn.answer.domain && (
+                        {showTermMetaBadges && turn.answer.domain && (
                           <span className={styles.badge}>
                             {isZh ? '领域' : 'Domain'}: {turn.answer.domain}
                           </span>
                         )}
-                        {turn.actionId !== 'polish' && turn.answer.site && (
+                        {showTermMetaBadges && turn.answer.site && (
                           <span className={styles.badge}>
                             {isZh ? '站点' : 'Site'}: {turn.answer.site}
                           </span>
@@ -1502,7 +1511,7 @@ export function ResultSurface() {
                             {isZh ? '已中断' : 'Interrupted'}
                           </span>
                         )}
-                        {turn.answer.evidenceUnverified && (
+                        {showTermMetaBadges && turn.answer.evidenceUnverified && (
                           <span className={`${styles.badge} ${styles.badgeWarn}`}>
                             {isCaptureOrigin && !resolvedOcrText
                               ? isZh
@@ -1513,7 +1522,7 @@ export function ResultSurface() {
                                 : 'Evidence Unverified'}
                           </span>
                         )}
-                        {turn.answer.alternatives.length > 0 && (
+                        {showAlternativesBadge && turn.answer.alternatives.length > 0 && (
                           <span className={`${styles.badge} ${styles.badgeWrap}`}>
                             {isZh ? '备选' : 'Alt'}: {turn.answer.alternatives.join(' / ')}
                           </span>
@@ -1688,51 +1697,59 @@ export function ResultSurface() {
                         : 'Web Search'}
                   </span>
                 </span>
-                {!streaming && (canRetry || Boolean(activeAnswer)) && (
-                  <span className={styles.iconBtnWrap}>
-                    <button
-                      type="button"
-                      className={styles.iconBtn}
-                      aria-label={isZh ? '联网查证' : 'Verify on Web'}
-                      aria-describedby="result-web-verify-tip"
-                      onClick={() => void handleVerifyOnWeb()}
-                    >
-                      <WebVerifyIcon />
-                    </button>
-                    <span id="result-web-verify-tip" role="tooltip" className={styles.iconTooltip}>
-                      {isZh ? '联网查证' : 'Verify on Web'}
-                    </span>
-                  </span>
-                )}
-                {!streaming && activeAnswer && (
-                  <span className={styles.iconBtnWrap}>
-                    <button
-                      type="button"
-                      className={styles.iconBtn}
-                      aria-label={isZh ? '查术语库' : 'Glossary'}
-                      aria-describedby="result-glossary-tip"
-                      onClick={() => void handleOpenKnowledge()}
-                    >
-                      <svg
-                        width="17"
-                        height="17"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.8"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
+                {getActionCapabilities(openPayload.actionId).showExplainQuickTools &&
+                  !streaming &&
+                  (canRetry || Boolean(activeAnswer)) && (
+                    <span className={styles.iconBtnWrap}>
+                      <button
+                        type="button"
+                        className={styles.iconBtn}
+                        aria-label={isZh ? '联网查证' : 'Verify on Web'}
+                        aria-describedby="result-web-verify-tip"
+                        onClick={() => void handleVerifyOnWeb()}
                       >
-                        <path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H11v17H4.5A2.5 2.5 0 0 0 2 22.5V5.5Z" />
-                        <path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H13v17h6.5a2.5 2.5 0 0 1 2.5 2.5V5.5Z" />
-                      </svg>
-                    </button>
-                    <span id="result-glossary-tip" role="tooltip" className={styles.iconTooltip}>
-                      {isZh ? '查术语库' : 'Glossary'}
+                        <WebVerifyIcon />
+                      </button>
+                      <span
+                        id="result-web-verify-tip"
+                        role="tooltip"
+                        className={styles.iconTooltip}
+                      >
+                        {isZh ? '联网查证' : 'Verify on Web'}
+                      </span>
                     </span>
-                  </span>
-                )}
+                  )}
+                {getActionCapabilities(openPayload.actionId).showExplainQuickTools &&
+                  !streaming &&
+                  activeAnswer && (
+                    <span className={styles.iconBtnWrap}>
+                      <button
+                        type="button"
+                        className={styles.iconBtn}
+                        aria-label={isZh ? '查术语库' : 'Glossary'}
+                        aria-describedby="result-glossary-tip"
+                        onClick={() => void handleOpenKnowledge()}
+                      >
+                        <svg
+                          width="17"
+                          height="17"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.8"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H11v17H4.5A2.5 2.5 0 0 0 2 22.5V5.5Z" />
+                          <path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H13v17h6.5a2.5 2.5 0 0 1 2.5 2.5V5.5Z" />
+                        </svg>
+                      </button>
+                      <span id="result-glossary-tip" role="tooltip" className={styles.iconTooltip}>
+                        {isZh ? '查术语库' : 'Glossary'}
+                      </span>
+                    </span>
+                  )}
               </div>
               <div className={styles.composerToolsRight}>
                 {streaming ? (
