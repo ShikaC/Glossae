@@ -6,6 +6,7 @@ import type { Rect, SearchState, SelectionSnapshot } from '@contracts/types'
 import { isBlockedPrivateHost, normalizeHostname } from '../platform/page-fetch'
 import type { StructuredLogger } from '../services/logger'
 import { isSafeExternalUrl } from './manager'
+import { waitForConnectResponse } from './connect-tunnel'
 import {
   createSearchDnsHostGuard,
   type ResolvedPublicIp,
@@ -282,17 +283,54 @@ function ensurePinnedSearchProxy(
             const authHost = target.host.includes(':')
               ? `[${target.host}]:${target.port}`
               : `${target.host}:${target.port}`
-            proxySock.write(`CONNECT ${authHost} HTTP/1.1\r\nHost: ${authHost}\r\n\r\n`)
-            if (head && head.length > 0) {
-              proxySock.write(head)
-            }
-            proxySock.pipe(clientSocket)
-            clientSocket.pipe(proxySock)
+            waitForConnectResponse(
+              proxySock,
+              Buffer.alloc(0),
+              (ok, statusCode, remainder) => {
+                if (!ok) {
+                  const responseCode = statusCode === 407 ? 407 : statusCode === 403 ? 403 : 502
+                  try {
+                    clientSocket.write(
+                      `HTTP/1.1 ${responseCode} ${
+                        responseCode === 407
+                          ? 'Proxy Authentication Required'
+                          : responseCode === 403
+                            ? 'Forbidden'
+                            : 'Bad Gateway'
+                      }\r\n\r\n`,
+                    )
+                  } catch {
+                    // ignore write after close
+                  }
+                  clientSocket.destroy()
+                  proxySock.destroy()
+                  return
+                }
+                clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+                if (head && head.length > 0) {
+                  proxySock.write(head)
+                }
+                if (remainder.length > 0) {
+                  clientSocket.write(remainder)
+                }
+                proxySock.pipe(clientSocket)
+                clientSocket.pipe(proxySock)
+              },
+              () => {
+                proxySock.write(`CONNECT ${authHost} HTTP/1.1\r\nHost: ${authHost}\r\n\r\n`)
+              },
+            )
           })
           proxySock.on('error', () => {
             clientSocket.destroy()
           })
+          proxySock.once('close', () => {
+            clientSocket.destroy()
+          })
           clientSocket.on('error', () => {
+            proxySock.destroy()
+          })
+          clientSocket.once('close', () => {
             proxySock.destroy()
           })
           return

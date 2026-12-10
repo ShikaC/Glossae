@@ -1235,6 +1235,93 @@ describe('M4 集成测试：草稿生命周期、多目标持久化、崩溃恢�
     expect(svc.retrySink(loraId).results.find((r) => r.sink === 'jsonl')?.status).toBe('failed')
     expect(svc.listEntries({ query: 'LoRA', domain: 'ML', limit: 20, offset: 0 })).toHaveLength(1)
 
+    // 3. 同一 entryId 同时存在「JSONL 已 ok、Obsidian 失败」与「JSONL 失败」记录时，
+    //    批处理重试必须覆盖前者，不能只遍历 JSONL 未落盘的记录。
+    let failObsidian = true
+    const partialDir = makeTempDir('glossae-kb-retry-partial-')
+    let failJsonlForDerived = false
+    const partialSettings = createConfiguredSettings(partialDir, {
+      obsidianEnabled: true,
+      obsidianVaultPath: makeTempDir('glossae-kb-retry-vault-'),
+    })
+    const partialSvc = new KnowledgeService({
+      userDataDir: partialDir,
+      settingsService: partialSettings,
+      appendGlossaryEntry: (entry) => {
+        if (failJsonlForDerived) throw new Error('disk full')
+        fs.appendFileSync(
+          path.join(partialDir, 'glossary.jsonl'),
+          `${JSON.stringify(entry)}\n`,
+          'utf8',
+        )
+      },
+      writeObsidianEntry: () => {
+        if (failObsidian) throw new Error('vault locked')
+      },
+    })
+    servicesToClose.push(partialSvc)
+    partialSvc.initializeAndRecover()
+
+    const derived = partialSvc.createManualDraft({
+      term: 'HybridRetry',
+      domain: 'AI',
+      coreMeaning: '派生目标重试',
+    })
+    const derivedEntryId = partialSvc.approveDrafts([derived.draftId]).reports[0]!.entryId
+    expect(
+      partialSvc.getSinkStatus(derived.draftId)?.results.find((r) => r.sink === 'jsonl')?.status,
+    ).toBe('ok')
+    expect(
+      partialSvc.getSinkStatus(derived.draftId)?.results.find((r) => r.sink === 'obsidian')?.status,
+    ).toBe('failed')
+
+    const unpersisted = partialSvc.createManualDraft({
+      term: 'HybridRetry',
+      domain: 'AI',
+      coreMeaning: '同词条待落盘修订',
+    })
+    partialSvc.updateDraft(unpersisted.draftId, { mergeMode: 'merge' })
+    // 让待落盘记录的目标集合不含 Obsidian，避免它在重放成功时顺带收敛上面的派生失败记录，
+    // 从而确保只有「先重放 JSONL、再补派生目标」的修复路径能让断言通过。
+    partialSettings.updateSettings({
+      knowledge: {
+        draftRetentionDays: 7,
+        obsidian: {
+          enabled: false,
+          vaultPath: null,
+          folder: 'Glossae',
+          fileNameTemplate: '{{term}}.md',
+        },
+        sqlite: { enabled: true },
+      },
+    })
+    failJsonlForDerived = true
+    const unpersistedEntryId = partialSvc.approveDrafts([unpersisted.draftId]).reports[0]!.entryId
+    expect(unpersistedEntryId).toBe(derivedEntryId)
+    expect(
+      partialSvc.getSinkStatus(unpersisted.draftId)?.results.find((r) => r.sink === 'jsonl')
+        ?.status,
+    ).toBe('failed')
+
+    partialSettings.updateSettings({
+      knowledge: {
+        draftRetentionDays: 7,
+        obsidian: {
+          enabled: true,
+          vaultPath: makeTempDir('glossae-kb-retry-vault-2-'),
+          folder: 'Glossae',
+          fileNameTemplate: '{{term}}.md',
+        },
+        sqlite: { enabled: true },
+      },
+    })
+    failObsidian = false
+    failJsonlForDerived = false
+    const derivedRetry = partialSvc.retrySink(derivedEntryId)
+    expect(derivedRetry.results.find((r) => r.sink === 'obsidian')?.status).toBe('ok')
+    expect(partialSvc.getDraft(derived.draftId).status).toBe('written')
+    expect(partialSvc.getDraft(unpersisted.draftId).status).not.toBe('failed')
+
     // 注入损坏 sink-retry.json + 过期 .bak（残留 c1），验证重启不复活 c1
     const sinkRetryPath = path.join(dir, 'sink-retry.json')
     fs.writeFileSync(
