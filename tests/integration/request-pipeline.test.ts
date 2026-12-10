@@ -1050,22 +1050,75 @@ describe('M1a 统一请求管线集成测试', () => {
     expect(autoDraftActions).toEqual([])
     expect(() => polishPipeline.createRevisionDraft(polishRequestId)).toThrow(/仅“解释”动作/)
 
-    // 总结与翻译同样不进入待审核知识库；仅解释进入待审核知识库
-    for (const actionId of ['summarize', 'translate', 'explain'] as const) {
+    // 验证 summarize 与 translate（长句与单词）的能力收敛：
+    // - 均不触发自动联网、跳过慢速 L2 等待（无 contextTimeout）、跳过证据强校验（无 evidenceUnverified）、不进入待审核知识库；
+    // - translate 长句自动清空 keyPoints / evidenceSpan / alternatives / domain / site；单词保留极简 alternatives；
+    // - translate 显式指定 enableWebSearch: true 时仍可按需手动联网；
+    // - 仅 explain 触发自动联网、等待 L2 并进入待审核知识库。
+    const runAction = async (
+      actionId: 'summarize' | 'translate' | 'explain',
+      text: string,
+      opts?: { enableWebSearch?: boolean },
+    ) => {
       polishDoneAnswer = null
-      const selId = `sel-${actionId}-1`
+      const selId = `sel-${actionId}-${Math.random().toString(36).slice(2, 7)}`
       slowL2SelectionService.handleSelectionDetected({
         id: selId,
-        text: '测试词条内容',
+        text,
         sourceApp: 'Notes',
         surface: 'external',
         bounds: { x: 10, y: 10, width: 100, height: 20 },
         capturedAt: '2026-12-07T00:00:00Z',
       })
-      polishPipeline.runToolbarAction({ actionId, selectionId: selId })
+      polishPipeline.runToolbarAction({
+        actionId,
+        selectionId: selId,
+        ...(opts?.enableWebSearch !== undefined ? { enableWebSearch: opts.enableWebSearch } : {}),
+      })
       polishPipeline.handleResultReady(polishRequestId)
       await waitFor(() => polishDoneAnswer !== null)
+      return polishDoneAnswer!
     }
+
+    // 1. summarize：不自动联网、不报 contextTimeout、不保留 evidenceSpan/alternatives/domain
+    const summarizeAns = await runAction('summarize', '一段用于测试总结收敛的长文本内容。')
+    expect(webSearchCalledForPolish).toBe(0)
+    expect(summarizeAns.degradedReasons ?? []).not.toContain('contextTimeout')
+    expect(summarizeAns.degradedReasons ?? []).not.toContain('webSearchFailed')
+    expect(summarizeAns.evidenceSpan).toBe('')
+    expect(summarizeAns.alternatives).toEqual([])
+    expect(summarizeAns.domain).toBeNull()
+    expect(summarizeAns.evidenceUnverified).toBeUndefined()
+
+    // 2. translate（整句）：不自动联网、不报 contextTimeout、清空 keyPoints/evidenceSpan/alternatives/domain
+    const translateSentenceAns = await runAction(
+      'translate',
+      'Local-first desktop reading assistant for macOS & Windows, with offline OCR.',
+    )
+    expect(webSearchCalledForPolish).toBe(0)
+    expect(translateSentenceAns.degradedReasons ?? []).not.toContain('contextTimeout')
+    expect(translateSentenceAns.degradedReasons ?? []).not.toContain('webSearchFailed')
+    expect(translateSentenceAns.keyPoints).toEqual([])
+    expect(translateSentenceAns.evidenceSpan).toBe('')
+    expect(translateSentenceAns.alternatives).toEqual([])
+    expect(translateSentenceAns.domain).toBeNull()
+    expect(translateSentenceAns.evidenceUnverified).toBeUndefined()
+
+    // 3. translate（单词）：保留极简 alternatives，仍清空 keyPoints/evidenceSpan/domain 且不自动联网
+    const translateWordAns = await runAction('translate', 'glossary')
+    expect(webSearchCalledForPolish).toBe(0)
+    expect(translateWordAns.keyPoints).toEqual([])
+    expect(translateWordAns.evidenceSpan).toBe('')
+    expect(translateWordAns.alternatives).toEqual(['备选'])
+    expect(translateWordAns.domain).toBeNull()
+
+    // 4. translate 显式开启联网时允许按需联网
+    await runAction('translate', 'glossary', { enableWebSearch: true })
+    expect(webSearchCalledForPolish).toBe(1)
+
+    // 5. explain：正常触发自动联网并进入待审核知识库
+    await runAction('explain', '测试词条内容')
+    expect(webSearchCalledForPolish).toBe(2)
     expect(autoDraftActions).toEqual(['explain'])
     polishPipeline.disposeAll()
   })

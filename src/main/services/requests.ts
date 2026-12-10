@@ -24,7 +24,7 @@ import type {
   ResultPreparationState,
   WebSourceRef,
 } from '@contracts/types'
-import { ACTION_REGISTRY } from '@core/actions/index'
+import { ACTION_REGISTRY, getActionCapabilities, isShortTranslationTerm } from '@core/actions/index'
 import { stripOcrTextFromAnswer } from '@core/review/transitions'
 import {
   buildActionPrompt,
@@ -307,9 +307,11 @@ export class RequestPipelineService {
 
     const hadPendingL2 = this.selectionService.hasPendingL2(params.selectionId)
     const frozenRecord = this.selectionService.freezeForRun(params.selectionId)
-    // 润色仅作用于选中文本本身，无需等待周围屏幕 OCR 前后文，避免 1.5s 无效阻塞与上下文超时误报
+    // 按动作能力策略决定是否等待慢速 L2 周边屏幕 OCR（仅 explain 需要周边语境消歧；translate / summarize / polish 直接跳过，避免 1.5s 无效阻塞与上下文超时降级）
     const shouldAwaitPendingL2 =
-      params.actionId !== 'polish' && hadPendingL2 && !frozenRecord.userEditedL2
+      getActionCapabilities(params.actionId).awaitPendingL2 &&
+      hadPendingL2 &&
+      !frozenRecord.userEditedL2
 
     // 新的首轮请求先中止并释放旧对话
     this.disposeActiveConversation()
@@ -822,7 +824,7 @@ export class RequestPipelineService {
       throw new GlossaeError('E_DRAFT_STATE', '知识库服务尚未初始化')
     }
     const record = this.requireCompletedRequest(requestId)
-    if (record.actionId !== 'explain') {
+    if (!getActionCapabilities(record.actionId).glossaryReview) {
       throw new GlossaeError('E_REQUEST_STATE', '仅“解释”动作的结果可收录至术语知识库')
     }
     if (record.answer.interrupted) {
@@ -1123,12 +1125,16 @@ export class RequestPipelineService {
       if (abortController.signal.aborted || !this.isCurrentRequest(record.requestId)) return
 
       // === 阶段 2：M3 混合联网搜索增强（builtin 四源 + 官网直抓 / native 原生透传） ===
-      // 润色动作为纯文本改写，不响应自动联网触发，仅在用户显式启用联网查证时执行
+      // 仅 explain（且非已抓取正文的“解释当前页面”首轮）默认响应自动联网；
+      // translate / summarize / polish 仅在用户显式启用联网（enableWebSearch === true）时执行
+      const actionCaps = getActionCapabilities(record.actionId)
       const webSearchCfg = settings.search.webSearch
+      const allowAutoWebSearch =
+        actionCaps.autoWebSearch && !(record.requestKind === 'first' && snapshot.origin === 'page')
       const wantsWebSearch =
         record.enableWebSearch === true ||
         (record.enableWebSearch !== false &&
-          record.actionId !== 'polish' &&
+          allowAutoWebSearch &&
           webSearchCfg.mode !== 'off' &&
           webSearchCfg.trigger === 'auto')
 
@@ -1160,7 +1166,7 @@ export class RequestPipelineService {
           : estimateTokens(snapshot.selection)
 
       const glossaryEntries: GlossaryEntry[] =
-        record.actionId === 'explain' && this.knowledgeService && snapshot.selection.trim()
+        actionCaps.glossaryFeedback && this.knowledgeService && snapshot.selection.trim()
           ? this.knowledgeService.lookupFeedbackEntries(snapshot.selection)
           : []
 
@@ -1917,10 +1923,10 @@ export class RequestPipelineService {
         ...(reasoningDurationMs !== undefined ? { reasoningDurationMs } : {}),
       })
 
-      // 仅首轮未中断的“解释”动作自动创建/刷新待审核草稿；润色、总结、翻译及追问均不进入待审核知识库
+      // 仅首轮未中断且启用术语审核能力的动作（explain）自动创建/刷新待审核草稿
       if (
         this.knowledgeService &&
-        record.actionId === 'explain' &&
+        actionCaps.glossaryReview &&
         record.requestKind === 'first' &&
         !finalAnswer.interrupted &&
         (!record.autoDraft || record.autoDraft.status === 'draft')
@@ -2266,14 +2272,37 @@ export class RequestPipelineService {
     }
 
     let answer = parsed.answer
+    const actionCaps = getActionCapabilities(record.actionId)
 
-    // 润色动作首轮直接输出完整改写文本片段，跳过原文证据匹配校验并收口分点与证据字段
-    if (record.actionId === 'polish' && record.requestKind !== 'followUp') {
+    // 非证据核验动作（polish / translate / summarize）首轮按各自契约收口多余字段，并跳过原文证据匹配与额外修复重试
+    if (record.requestKind !== 'followUp' && !actionCaps.verifyEvidence) {
+      if (record.actionId === 'polish') {
+        return {
+          ...answer,
+          keyPoints: [],
+          evidenceSpan: '',
+          alternatives: [],
+          domain: null,
+          site: null,
+        }
+      }
+      if (record.actionId === 'translate') {
+        return {
+          ...answer,
+          keyPoints: [],
+          evidenceSpan: '',
+          alternatives: isShortTranslationTerm(snapshot.selection) ? answer.alternatives : [],
+          domain: null,
+          site: null,
+        }
+      }
+      // summarize：保留核心摘要与分节要点，收口词条级元信息与重复证据
       return {
         ...answer,
-        keyPoints: [],
         evidenceSpan: '',
         alternatives: [],
+        domain: null,
+        site: null,
       }
     }
 
@@ -2651,7 +2680,7 @@ export class RequestPipelineService {
       const wantsWebSearch =
         params.enableWebSearch === true ||
         (params.enableWebSearch !== false &&
-          effectiveWorkspaceActionId !== 'polish' &&
+          getActionCapabilities(effectiveWorkspaceActionId).autoWebSearch &&
           webSearchCfg.mode !== 'off' &&
           webSearchCfg.trigger === 'auto')
       let useNativeWebSearch = wantsWebSearch && webSearchCfg.mode === 'native'
