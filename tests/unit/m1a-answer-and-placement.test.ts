@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { getActionCapabilities, isShortTranslationTerm } from '@core/actions/index'
 import {
   buildActionPrompt,
   buildEvidenceRepairPrompt,
@@ -559,7 +560,27 @@ describe('M1a: 提示词构造与悬浮窗口多边缘定位', () => {
         translationTargetLanguage: 'zh-CN',
         answerLanguage: locale,
       })
-      expect(reducePrompt.system).toContain(expected.purityMarker)
+      expect(reducePrompt.system).toContain('"evidenceSpan": ""')
+      expect(reducePrompt.system).toContain('"domain": null')
+      const explainReducePrompt = buildSegmentReducePrompt({
+        segmentSummaries: [{ index: 1, heading: 'Intro', summary: 'Summary text' }],
+        context: baseCtx,
+        actionId: 'explain',
+        translationTargetLanguage: 'zh-CN',
+        answerLanguage: locale,
+      })
+      expect(explainReducePrompt.system).toContain(expected.purityMarker)
+
+      // 翻译契约保持精简译文，仅允许单词/短语附带备选译法，固定清空 keyPoints / evidenceSpan / domain / site
+      const translatePrompt = buildActionPrompt({
+        actionId: 'translate',
+        context: baseCtx,
+        translationTargetLanguage: 'zh-CN',
+        answerLanguage: locale,
+      })
+      expect(translatePrompt.system).toContain('"keyPoints": []')
+      expect(translatePrompt.system).toContain('"evidenceSpan": ""')
+      expect(translatePrompt.system).toContain('"domain": null')
 
       // 润色契约同步表达风格约束与 Markdown 结构保留说明
       const polishPrompt = buildActionPrompt({
@@ -820,5 +841,66 @@ describe('M1a: 提示词构造与悬浮窗口多边缘定位', () => {
     expect(crossDisplay.x + 520).toBeLessThanOrEqual(1440)
     expect(crossDisplay.y).toBeGreaterThanOrEqual(0)
     expect(crossDisplay.y + 600).toBeLessThanOrEqual(900)
+  })
+
+  it('各动作能力边界与单词/短语翻译判定准确收敛', () => {
+    expect(getActionCapabilities('explain')).toMatchObject({
+      awaitPendingL2: true,
+      autoWebSearch: true,
+      glossaryFeedback: true,
+      verifyEvidence: true,
+      glossaryReview: true,
+      showEvidenceCard: true,
+      showTermMetaBadges: true,
+      showAlternativesBadge: true,
+      showExplainQuickTools: true,
+    })
+    expect(getActionCapabilities('translate')).toMatchObject({
+      awaitPendingL2: false,
+      autoWebSearch: false,
+      glossaryFeedback: false,
+      verifyEvidence: false,
+      glossaryReview: false,
+      showEvidenceCard: false,
+      showTermMetaBadges: false,
+      showAlternativesBadge: true,
+      showExplainQuickTools: false,
+    })
+    expect(getActionCapabilities('summarize')).toMatchObject({
+      awaitPendingL2: false,
+      autoWebSearch: false,
+      glossaryFeedback: false,
+      verifyEvidence: false,
+      glossaryReview: false,
+      showEvidenceCard: false,
+      showTermMetaBadges: false,
+      showAlternativesBadge: false,
+      showExplainQuickTools: false,
+    })
+    expect(getActionCapabilities('polish')).toMatchObject({
+      awaitPendingL2: false,
+      autoWebSearch: false,
+      glossaryFeedback: false,
+      verifyEvidence: false,
+      glossaryReview: false,
+      showEvidenceCard: false,
+      showTermMetaBadges: false,
+      showAlternativesBadge: false,
+      showExplainQuickTools: false,
+    })
+
+    // 单词与极短词组允许极简备选译法，整句/多句/带逗号或换行文本收口为纯净译文
+    expect(isShortTranslationTerm('glossary')).toBe(true)
+    expect(isShortTranslationTerm('local-first')).toBe(true)
+    expect(isShortTranslationTerm('context-grounded AI')).toBe(true)
+    expect(isShortTranslationTerm('本地优先')).toBe(true)
+    expect(
+      isShortTranslationTerm(
+        'Local-first desktop reading assistant for macOS & Windows with context-grounded AI actions, offline OCR, and Obsidian glossary sync.',
+      ),
+    ).toBe(false)
+    expect(isShortTranslationTerm('这是一句完整的话。')).toBe(false)
+    expect(isShortTranslationTerm('第一行\n第二行')).toBe(false)
+    expect(isShortTranslationTerm('   ')).toBe(false)
   })
 })

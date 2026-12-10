@@ -28,6 +28,8 @@ export interface PromptLocaleBundle {
   readonly webHint: string
   readonly untrustedBoundaryHint: string
   readonly jsonContract: string
+  readonly translateJsonContract: string
+  readonly summarizeJsonContract: string
   readonly polishJsonContract: string
   readonly followUpJsonContract: string
   readonly blockSelection: string
@@ -89,8 +91,8 @@ const ZH_CN_BUNDLE: PromptLocaleBundle = {
     '你是 Glossae 桌面阅读助手，专注于结合阅读现场语境提供准确、简洁、可查证的释义与文本处理。',
   outputLanguageExplainOrSummarize: (targetLanguage) =>
     `回答语言要求（最高优先级）：你必须使用 ${targetLanguage} 撰写 coreMeaning、keyPoints、alternatives、domain 与 title（必要专有名词或术语原名可按惯例保留）；evidenceSpan 必须保持与所给语境原文完全一致逐字复制，site 保持小写域名。`,
-  outputLanguageTranslate: (translationTarget, auxiliaryLanguage) =>
-    `语言要求：译文（coreMeaning）必须准确翻译为 ${translationTarget}；补充说明（keyPoints）、备选表达（alternatives）与领域标签（domain）使用 ${auxiliaryLanguage}；evidenceSpan 保持与原文逐字一致。`,
+  outputLanguageTranslate: (translationTarget) =>
+    `语言要求：译文（coreMeaning）必须准确自然地翻译为 ${translationTarget}；仅当待翻译内容是单个词或极短词组且存在多义时，在 alternatives 中使用 ${translationTarget} 给出 1–3 个极简备选译法；整句或段落翻译仅输出纯净译文，keyPoints 与 alternatives 均为 []。`,
   outputLanguagePolish: () =>
     '语言要求：润色结果（coreMeaning）必须严格保持原文语言不变，直接输出完整、自然、可直接替换原文使用的润色文本片段；keyPoints 必须为空数组 []。',
   outputLanguageFollowUp: (targetLanguage, actionId, translationTarget) =>
@@ -172,6 +174,43 @@ const ZH_CN_BUNDLE: PromptLocaleBundle = {
     '- 严禁将原文总结成几句话或改写为“该文本介绍了…”“本文说明了…”等第三人称元叙述。',
     '- 严禁将原本连贯的纯文本改写成条列式要点或把原文信息拆分塞进 keyPoints；keyPoints 必须保持为空数组 []。',
     '- 严禁输出修改说明、润色理由、前后对比或额外点评；evidenceSpan 与 alternatives 固定为空，domain 与 site 固定为 null。',
+  ].join('\n'),
+  translateJsonContract: [
+    '你必须且只能返回一个合法的 JSON 对象，最外层 JSON 不要使用 ```json 等 Markdown 代码围栏包裹，也不要附加额外前后说明文字（若原文包含 Markdown 语法或代码块，请在 coreMeaning 内保留结构并按 JSON 规范转义）。',
+    '请严格按以下字段顺序输出（务必最先输出 coreMeaning，以便界面流式实时展示）：',
+    '{',
+    '  "coreMeaning": "准确、自然、可直接使用的完整译文（保留原有段落结构与 Markdown 语法，多段之间使用 \\n\\n 分隔）",',
+    '  "keyPoints": [],',
+    '  "evidenceSpan": "",',
+    '  "title": "简短概括译文主题或原词",',
+    '  "kind": "term" | "phrase" | "sentence" | "passage" | "document",',
+    '  "confidence": "high",',
+    '  "alternatives": ["仅当原文为单个词或极短词组且有常见多义时，提供 1–3 个极简备选译法（每项不超过 15 字）；整句或段落翻译必须为 []"],',
+    '  "domain": null,',
+    '  "site": null',
+    '}',
+    '翻译输出严格约束：',
+    '- 直接输出译文，严禁在 keyPoints 中拆词讲解或附加解释说明；keyPoints 固定为空数组 []。',
+    '- evidenceSpan 固定为空字符串 ""，domain 与 site 固定为 null。',
+    '- 翻译整句或段落时，alternatives 必须为空数组 []；仅在翻译单个词或极短词组且确有常见不同语境译法时填写 1–3 个极简备选译法。',
+  ].join('\n'),
+  summarizeJsonContract: [
+    '你必须且只能返回一个合法的 JSON 对象，最外层 JSON 不要使用 ```json 等 Markdown 代码围栏包裹，也不要附加额外前后说明文字。',
+    '请严格按以下字段顺序输出（务必最先输出 coreMeaning，以便界面流式实时展示）：',
+    '{',
+    '  "coreMeaning": "用 1–2 个简洁流畅的自然段（段间使用空行 \\n\\n 分隔）提炼核心主旨与结论",',
+    '  "keyPoints": ["主题词：核心要点（按逻辑顺序列出 3–8 条，简洁明晰）"],',
+    '  "evidenceSpan": "",',
+    '  "title": "简短概括内容主题",',
+    '  "kind": "passage" | "document",',
+    '  "confidence": "high",',
+    '  "alternatives": [],',
+    '  "domain": null,',
+    '  "site": null',
+    '}',
+    '总结输出约束：',
+    '- 聚焦提炼内容主旨与分节要点，保持正面、直接陈述。',
+    '- evidenceSpan 固定为空字符串 ""，alternatives 固定为空数组 []，domain 与 site 固定为 null。',
   ].join('\n'),
   followUpJsonContract: [
     '你必须且只能返回一个合法的 JSON 对象，最外层 JSON 不要使用 ```json 等 Markdown 代码围栏包裹，也不要附加额外前后说明文字（若回复内容包含 Markdown 语法或代码块，请在 coreMeaning 字符串内按 JSON 规范转义后完整保留）。',
@@ -262,8 +301,8 @@ const ZH_TW_BUNDLE: PromptLocaleBundle = {
     '你是 Glossae 桌面閱讀助手，專注於結合閱讀現場語境提供準確、簡潔、可查證的釋義與文本處理。',
   outputLanguageExplainOrSummarize: (targetLanguage) =>
     `回答語言要求（最高優先順序）：你必須使用 ${targetLanguage} 撰寫 coreMeaning、keyPoints、alternatives、domain 與 title（必要專有名詞或術語原名可依慣例保留）；evidenceSpan 必須與所給語境原文完全一致逐字複製，site 保持小寫網域名稱。`,
-  outputLanguageTranslate: (translationTarget, auxiliaryLanguage) =>
-    `語言要求：譯文（coreMeaning）必須準確翻譯為 ${translationTarget}；補充說明（keyPoints）、備選表達（alternatives）與領域標籤（domain）使用 ${auxiliaryLanguage}；evidenceSpan 保持與原文逐字一致。`,
+  outputLanguageTranslate: (translationTarget) =>
+    `語言要求：譯文（coreMeaning）必須準確自然地翻譯為 ${translationTarget}；僅當待翻譯內容是單個詞或極短片語且存在多義時，在 alternatives 中使用 ${translationTarget} 提供 1–3 個極簡備選譯法；整句或段落翻譯僅輸出純淨譯文，keyPoints 與 alternatives 均為 []。`,
   outputLanguagePolish: () =>
     '語言要求：潤飾結果（coreMeaning）必須嚴格維持原文語言不變，直接輸出完整、自然、可直接替換原文使用的潤飾文本片段；keyPoints 必須為空陣列 []。',
   outputLanguageFollowUp: (targetLanguage, actionId, translationTarget) =>
@@ -345,6 +384,43 @@ const ZH_TW_BUNDLE: PromptLocaleBundle = {
     '- 嚴禁將原文總結成幾句話或改寫為「該文本介紹了…」「本文說明了…」等第三人稱元敘述。',
     '- 嚴禁將原本連貫的純文字改寫成條列式要點或把原文資訊拆分塞進 keyPoints；keyPoints 必須保持為空陣列 []。',
     '- 嚴禁輸出修改說明、潤飾理由、前後對比或額外點評；evidenceSpan 與 alternatives 固定為空，domain 與 site 固定為 null。',
+  ].join('\n'),
+  translateJsonContract: [
+    '你必須且只能回傳一個合法的 JSON 物件，最外層 JSON 不要使用 ```json 等 Markdown 程式碼圍欄包裹，也不要附加額外前後說明文字（若原文包含 Markdown 語法或程式碼區塊，請在 coreMeaning 內保留結構並依 JSON 規範跳脫）。',
+    '請嚴格依以下欄位順序輸出（務必最先輸出 coreMeaning，以便介面串流即時展示）：',
+    '{',
+    '  "coreMeaning": "準確、自然、可直接使用的完整譯文（保留原有段落結構與 Markdown 語法，多段之間使用 \\n\\n 分隔）",',
+    '  "keyPoints": [],',
+    '  "evidenceSpan": "",',
+    '  "title": "簡短概括譯文主題或原詞",',
+    '  "kind": "term" | "phrase" | "sentence" | "passage" | "document",',
+    '  "confidence": "high",',
+    '  "alternatives": ["僅當原文為單個詞或極短片語且有常見多義時，提供 1–3 個極簡備選譯法（每項不超過 15 字）；整句或段落翻譯必須為 []"],',
+    '  "domain": null,',
+    '  "site": null',
+    '}',
+    '翻譯輸出嚴格約束：',
+    '- 直接輸出譯文，嚴禁在 keyPoints 中拆詞講解或附加解釋說明；keyPoints 固定為空陣列 []。',
+    '- evidenceSpan 固定為空字串 ""，domain 與 site 固定為 null。',
+    '- 翻譯整句或段落時，alternatives 必須為空陣列 []；僅在翻譯單個詞或極短片語且確有常見不同語境譯法時填寫 1–3 個極簡備選譯法。',
+  ].join('\n'),
+  summarizeJsonContract: [
+    '你必須且只能回傳一個合法的 JSON 物件，最外層 JSON 不要使用 ```json 等 Markdown 程式碼圍欄包裹，也不要附加額外前後說明文字。',
+    '請嚴格依以下欄位順序輸出（務必最先輸出 coreMeaning，以便介面串流即時展示）：',
+    '{',
+    '  "coreMeaning": "用 1–2 個簡潔流暢的自然段（段間使用空行 \\n\\n 分隔）提煉核心主旨與結論",',
+    '  "keyPoints": ["主題詞：核心要點（依邏輯順序列出 3–8 條，簡潔明晰）"],',
+    '  "evidenceSpan": "",',
+    '  "title": "簡短概括內容主題",',
+    '  "kind": "passage" | "document",',
+    '  "confidence": "high",',
+    '  "alternatives": [],',
+    '  "domain": null,',
+    '  "site": null',
+    '}',
+    '總結輸出約束：',
+    '- 聚焦提煉內容主旨與分節要點，保持正面、直接陳述。',
+    '- evidenceSpan 固定為空字串 ""，alternatives 固定為空陣列 []，domain 與 site 固定為 null。',
   ].join('\n'),
   followUpJsonContract: [
     '你必須且只能回傳一個合法的 JSON 物件，最外層 JSON 不要使用 ```json 等 Markdown 程式碼圍欄包裹，也不要附加額外前後說明文字（若回覆內容包含 Markdown 語法或程式碼區塊，請在 coreMeaning 字串內依 JSON 規範跳脫後完整保留）。',
@@ -435,8 +511,8 @@ const EN_US_BUNDLE: PromptLocaleBundle = {
     'You are Glossae, a desktop reading assistant focused on providing accurate, concise, verifiable definitions and text processing grounded in the active reading context.',
   outputLanguageExplainOrSummarize: (targetLanguage) =>
     `Response Language Requirement (Highest Priority): You MUST write coreMeaning, keyPoints, alternatives, domain, and title in ${targetLanguage} (proper nouns and canonical term names may remain in their original script where appropriate). Keep evidenceSpan verbatim from the provided source context, and keep site as lowercase domain names.`,
-  outputLanguageTranslate: (translationTarget, auxiliaryLanguage) =>
-    `Language Requirement: Translate coreMeaning accurately into ${translationTarget}. Write keyPoints, alternatives, and domain in ${auxiliaryLanguage}. Keep evidenceSpan verbatim from the source context.`,
+  outputLanguageTranslate: (translationTarget) =>
+    `Language Requirement: Translate coreMeaning accurately and naturally into ${translationTarget}. Keep keyPoints as []. Only when translating a single word or short phrase with common alternate meanings, provide 1–3 concise alternatives in ${translationTarget}; for full sentences or paragraphs, keep alternatives as [].`,
   outputLanguagePolish: () =>
     'Language Requirement: Keep coreMeaning strictly in the original language of the selected text, outputting a complete, natural, drop-in polished text passage. keyPoints MUST be an empty array [].',
   outputLanguageFollowUp: (targetLanguage, actionId, translationTarget) =>
@@ -518,6 +594,43 @@ const EN_US_BUNDLE: PromptLocaleBundle = {
     '- NEVER compress the text into a short summary or reframe it as third-person meta-narration (e.g., "This text describes...").',
     '- NEVER convert continuous plain prose into bullet points or move content into keyPoints; keyPoints MUST remain an empty array [].',
     '- NEVER output editing notes, rationales, diffs, or commentary; keep evidenceSpan as "", alternatives as [], domain as null, and site as null.',
+  ].join('\n'),
+  translateJsonContract: [
+    'You MUST return strictly a single valid JSON object. Do NOT wrap the outer JSON response in Markdown code fences (such as ```json) and do not add text before or after (if the source text contains Markdown syntax or code blocks, preserve them intact inside coreMeaning with proper JSON escaping).',
+    'Output the fields in this exact order (coreMeaning MUST appear first for real-time streaming display):',
+    '{',
+    '  "coreMeaning": "Accurate, natural, ready-to-use translation preserving original paragraph breaks (separated by \\n\\n) and Markdown structure",',
+    '  "keyPoints": [],',
+    '  "evidenceSpan": "",',
+    '  "title": "Concise title or source term",',
+    '  "kind": "term" | "phrase" | "sentence" | "passage" | "document",',
+    '  "confidence": "high",',
+    '  "alternatives": ["ONLY for a single word or short phrase with common alternate meanings: 1–3 concise alternate translations (<= 15 chars each); MUST be [] for sentences or paragraphs"],',
+    '  "domain": null,',
+    '  "site": null',
+    '}',
+    'Strict Translation Output Rules:',
+    '- Output the translation directly; NEVER add word-by-word explanations or commentary in keyPoints (keep keyPoints as []).',
+    '- Keep evidenceSpan as "", domain as null, and site as null.',
+    '- For sentences or paragraphs, alternatives MUST be []; only include 1–3 concise alternate translations for single words or short phrases.',
+  ].join('\n'),
+  summarizeJsonContract: [
+    'You MUST return strictly a single valid JSON object with no Markdown code fences and no extra text before or after.',
+    'Output the fields in this exact order (coreMeaning MUST appear first for real-time streaming display):',
+    '{',
+    '  "coreMeaning": "1–2 clear, well-flowing paragraphs (separated by \\n\\n) synthesizing the main theme and core conclusions",',
+    '  "keyPoints": ["Topic: concise structured takeaway (3–8 items in logical order)"],',
+    '  "evidenceSpan": "",',
+    '  "title": "Concise topic title",',
+    '  "kind": "passage" | "document",',
+    '  "confidence": "high",',
+    '  "alternatives": [],',
+    '  "domain": null,',
+    '  "site": null',
+    '}',
+    'Summary Output Rules:',
+    '- Focus on distilling the main conclusions and structured key takeaways in clear, direct prose.',
+    '- Keep evidenceSpan as "", alternatives as [], domain as null, and site as null.',
   ].join('\n'),
   followUpJsonContract: [
     'You MUST return strictly a single valid JSON object. Do NOT wrap the outer JSON response in Markdown code fences (such as ```json) and do not add text before or after (if the response body contains Markdown syntax or code blocks, preserve them intact inside the coreMeaning JSON string with proper JSON escaping).',
@@ -609,8 +722,8 @@ const JA_JP_BUNDLE: PromptLocaleBundle = {
     'あなたは Glossae デスクトップ読書アシスタントです。読書中の文脈に基づき、正確で簡潔かつ検証可能な解説とテキスト処理を提供します。',
   outputLanguageExplainOrSummarize: (targetLanguage) =>
     `回答言語の要件（最優先）：coreMeaning、keyPoints、alternatives、domain、title は必ず ${targetLanguage} で記述してください（固有名詞や正式な用語名は慣例に従い原語表記を併用可）。evidenceSpan は提供された原文コンテキストから一字一句そのまま抜き出し、site は小文字のドメイン名にしてください。`,
-  outputLanguageTranslate: (translationTarget, auxiliaryLanguage) =>
-    `言語要件：訳文（coreMeaning）は正確に ${translationTarget} へ翻訳してください。補足（keyPoints）、別訳候補（alternatives）、分野タグ（domain）は ${auxiliaryLanguage} で記述し、evidenceSpan は原文から一字一句そのまま抜粋してください。`,
+  outputLanguageTranslate: (translationTarget) =>
+    `言語要件：訳文（coreMeaning）は正確かつ自然に ${translationTarget} へ翻訳してください。keyPoints は常に [] とします。単語や短い語句に複数の代表的な訳語がある場合のみ、alternatives に ${translationTarget} で 1〜3 件の簡潔な別訳を記載し、文や段落の翻訳では alternatives を [] にしてください。`,
   outputLanguagePolish: () =>
     '言語要件：推敲結果（coreMeaning）は原文の言語を厳格に維持し、そのまま原文を置き換えられる完全で自然な推敲テキストのみを出力してください。keyPoints は必ず空配列 [] にしてください。',
   outputLanguageFollowUp: (targetLanguage, actionId, translationTarget) =>
@@ -692,6 +805,43 @@ const JA_JP_BUNDLE: PromptLocaleBundle = {
     '- 原文を数文の要約に圧縮したり、「このテキストは〜を説明している」といった三人称の解説文へ変換したりしないでください。',
     '- 連続したプレーンテキストを箇条書きに変換したり、本文内容を keyPoints へ分割しないでください。keyPoints は必ず空配列 [] にしてください。',
     '- 修正説明、推敲理由、前後比較、コメントは一切出力せず、evidenceSpan は ""、alternatives は []、domain と site は null にしてください。',
+  ].join('\n'),
+  translateJsonContract: [
+    '有効な JSON オブジェクトを 1 つだけ返してください。最外層の JSON を ```json などの Markdown コードブロックで囲まず、前後の説明文も含めないでください（原文に Markdown 記法やコードブロックが含まれる場合は coreMeaning 内に構造を保持して JSON エスケープしてください）。',
+    'リアルタイム表示のため必ず以下のフィールド順序で出力してください（coreMeaning を先頭に配置）：',
+    '{',
+    '  "coreMeaning": "そのまま使える正確で自然な訳文（段落区切り \\n\\n と Markdown 構造を保持）",',
+    '  "keyPoints": [],',
+    '  "evidenceSpan": "",',
+    '  "title": "訳文の簡潔なタイトルまたは原語",',
+    '  "kind": "term" | "phrase" | "sentence" | "passage" | "document",',
+    '  "confidence": "high",',
+    '  "alternatives": ["単語や短い語句に代表的な多義がある場合に限り 1〜3 件の簡潔な別訳；文や段落の翻訳は必ず []"],',
+    '  "domain": null,',
+    '  "site": null',
+    '}',
+    '翻訳出力ルール：',
+    '- 訳文のみを簡潔に出力し、keyPoints に語句解説を付けないでください（keyPoints は必ず []）。',
+    '- evidenceSpan は ""、domain と site は null 固定とします。',
+    '- 文や段落の翻訳では alternatives を [] とし、単語や短い語句で代表的な別訳がある場合のみ 1〜3 件記載してください。',
+  ].join('\n'),
+  summarizeJsonContract: [
+    '有効な JSON オブジェクトを 1 つだけ返してください。Markdown コードブロックや前後の説明文は含めないでください。',
+    'リアルタイム表示のため必ず以下のフィールド順序で出力してください（coreMeaning を先頭に配置）：',
+    '{',
+    '  "coreMeaning": "1〜2 つの自然な段落（\\n\\n 区切り）で全体の要旨と結論を簡潔にまとめる",',
+    '  "keyPoints": ["トピック：要点（論理順に 3〜8 項目）"],',
+    '  "evidenceSpan": "",',
+    '  "title": "内容の簡潔なタイトル",',
+    '  "kind": "passage" | "document",',
+    '  "confidence": "high",',
+    '  "alternatives": [],',
+    '  "domain": null,',
+    '  "site": null',
+    '}',
+    '要約出力ルール：',
+    '- 要旨と構造化された要点の抽出に集中し、肯定的かつ直接的に記述してください。',
+    '- evidenceSpan は ""、alternatives は []、domain と site は null 固定とします。',
   ].join('\n'),
   followUpJsonContract: [
     '有効な JSON オブジェクトを 1 つだけ返してください。最外層の JSON を ```json などの Markdown コードブロックで囲まず、前後の説明文も含めないでください（本文に Markdown 記法やコードブロックを含む場合は JSON エスケープして coreMeaning 内にそのまま保持してください）。',
@@ -783,8 +933,8 @@ const KO_KR_BUNDLE: PromptLocaleBundle = {
     '당신은 Glossae 데스크톱 읽기 도우미입니다. 현재 읽기 맥락을 바탕으로 정확하고 간결하며 검증 가능한 해설과 텍스트 처리를 제공합니다.',
   outputLanguageExplainOrSummarize: (targetLanguage) =>
     `응답 언어 요구사항(최우선): coreMeaning, keyPoints, alternatives, domain, title은 반드시 ${targetLanguage}로 작성해야 합니다(고유명사나 공식 용어 원문 표기는 관례에 따라 병기 가능). evidenceSpan은 제공된 원문 컨텍스트에서 한 글자도 바꾸지 말고 그대로 복사하고, site는 소문자 도메인 형식을 유지하세요.`,
-  outputLanguageTranslate: (translationTarget, auxiliaryLanguage) =>
-    `언어 요구사항: 번역문(coreMeaning)은 정확하게 ${translationTarget}로 번역하세요. 보충 설명(keyPoints), 대안 표현(alternatives), 분야 태그(domain)는 ${auxiliaryLanguage}로 작성하고, evidenceSpan은 원문 그대로 유지하세요.`,
+  outputLanguageTranslate: (translationTarget) =>
+    `언어 요구사항: 번역문(coreMeaning)은 정확하고 자연스럽게 ${translationTarget}로 번역하세요. keyPoints는 항상 []로 유지하세요. 단일 단어 또는 짧은 구문에 대표적인 대안 번역이 있는 경우에만 alternatives에 ${translationTarget}로 1–3개의 간결한 대안 번역을 적고, 문장이나 단락 번역에서는 alternatives를 []로 두세요.`,
   outputLanguagePolish: () =>
     '언어 요구사항: 다듬기 결과(coreMeaning)는 원문 언어를 엄격히 유지하여 원문을 바로 대체할 수 있는 완전하고 자연스러운 텍스트 본문만 출력하세요. keyPoints는 반드시 빈 배열 []이어야 합니다.',
   outputLanguageFollowUp: (targetLanguage, actionId, translationTarget) =>
@@ -866,6 +1016,43 @@ const KO_KR_BUNDLE: PromptLocaleBundle = {
     '- 원문을 짧은 요약으로 압축하거나 "이 텍스트는 …을 설명한다" 같은 3인칭 메타 서술로 바꾸지 마세요.',
     '- 이어진 일반 산문을 글머리 기호 목록으로 바꾸거나 본문 내용을 keyPoints로 옮기지 마세요. keyPoints는 반드시 빈 배열 []로 유지하세요.',
     '- 수정 설명, 다듬기 이유, 비교 설명이나 논평을 출력하지 마세요. evidenceSpan은 "", alternatives는 [], domain과 site는 null로 고정하세요.',
+  ].join('\n'),
+  translateJsonContract: [
+    '반드시 유효한 단일 JSON 객체만 반환하세요. 최외곽 JSON 응답을 ```json 등의 Markdown 코드 펜스로 감싸지 말고 앞뒤 설명 문구도 넣지 마세요(원문에 Markdown 문법이나 코드 블록이 포함된 경우 coreMeaning 안에 구조를 유지하고 JSON 이스케이프하세요).',
+    '실시간 스트리밍 표시를 위해 반드시 아래 필드 순서를 지키세요(coreMeaning을 가장 먼저 출력):',
+    '{',
+    '  "coreMeaning": "바로 사용할 수 있는 정확하고 자연스러운 번역문(단락 구분 \\n\\n 및 Markdown 구조 유지)",',
+    '  "keyPoints": [],',
+    '  "evidenceSpan": "",',
+    '  "title": "번역 주제 또는 원어 제목",',
+    '  "kind": "term" | "phrase" | "sentence" | "passage" | "document",',
+    '  "confidence": "high",',
+    '  "alternatives": ["단일 단어 또는 짧은 구문에 대표적인 다의어가 있을 때만 1–3개의 짧은 대안 번역; 문장·단락 번역은 반드시 []"],',
+    '  "domain": null,',
+    '  "site": null',
+    '}',
+    '번역 출력 규칙:',
+    '- 번역문만 직접 출력하고 keyPoints에 단어별 해설을 붙이지 마세요(keyPoints는 항상 []).',
+    '- evidenceSpan은 "", domain과 site는 null로 고정하세요.',
+    '- 문장이나 단락 번역에서는 alternatives를 []로 유지하고, 단일 단어·짧은 구문일 때만 간결한 대안 번역을 1–3개 제공하세요.',
+  ].join('\n'),
+  summarizeJsonContract: [
+    '반드시 유효한 단일 JSON 객체만 반환하세요. Markdown 코드 펜스나 앞뒤 설명 문구를 넣지 마세요.',
+    '실시간 스트리밍 표시를 위해 반드시 아래 필드 순서를 지키세요(coreMeaning을 가장 먼저 출력):',
+    '{',
+    '  "coreMeaning": "1–2개의 간결한 자연 문단(\\n\\n 구분)으로 핵심 요지와 결론 정리",',
+    '  "keyPoints": ["주제어: 핵심 요점(논리 순서로 3–8개)"],',
+    '  "evidenceSpan": "",',
+    '  "title": "내용을 요약한 짧은 제목",',
+    '  "kind": "passage" | "document",',
+    '  "confidence": "high",',
+    '  "alternatives": [],',
+    '  "domain": null,',
+    '  "site": null',
+    '}',
+    '요약 출력 규칙:',
+    '- 핵심 요지와 구조화된 요점 추출에 집중하고 직접적이고 긍정적인 문체로 작성하세요.',
+    '- evidenceSpan은 "", alternatives는 [], domain과 site는 null로 고정하세요.',
   ].join('\n'),
   followUpJsonContract: [
     '반드시 유효한 단일 JSON 객체만 반환하세요. 최외곽 JSON 응답을 ```json 등의 Markdown 코드 펜스로 감싸지 말고 앞뒤 설명 문구도 넣지 마세요(응답 본문에 Markdown 문법이나 코드 블록이 포함된 경우 JSON 이스케이프 후 coreMeaning 안에 그대로 유지하세요).',
@@ -956,8 +1143,8 @@ const FR_FR_BUNDLE: PromptLocaleBundle = {
     'Vous êtes Glossae, un assistant de lecture bureautique dédié à fournir des définitions et traitements de texte précis, concis et vérifiables, ancrés dans le contexte de lecture.',
   outputLanguageExplainOrSummarize: (targetLanguage) =>
     `Exigence de langue de réponse (Priorité maximale) : Vous DEVEZ rédiger coreMeaning, keyPoints, alternatives, domain et title en ${targetLanguage} (les noms propres et termes officiels peuvent conserver leur forme d'origine selon l'usage). Conservez evidenceSpan exactement tel qu'il apparaît dans le contexte source, et site en noms de domaine minuscules.`,
-  outputLanguageTranslate: (translationTarget, auxiliaryLanguage) =>
-    `Exigence de langue : Traduisez coreMeaning avec précision en ${translationTarget}. Rédigez keyPoints, alternatives et domain en ${auxiliaryLanguage}. Conservez evidenceSpan mot pour mot depuis le contexte source.`,
+  outputLanguageTranslate: (translationTarget) =>
+    `Exigence de langue : Traduisez coreMeaning avec précision et naturel en ${translationTarget}. Laissez keyPoints à []. Uniquement pour un mot isolé ou une courte expression à plusieurs sens courants, indiquez 1 à 3 traductions alternatives concises en ${translationTarget} dans alternatives ; pour toute phrase ou paragraphe, laissez alternatives à [].`,
   outputLanguagePolish: () =>
     'Exigence de langue : Conservez strictement coreMeaning dans la langue d’origine du texte sélectionné, en produisant uniquement le passage révisé complet prêt à remplacer l’original. keyPoints DOIT être un tableau vide [].',
   outputLanguageFollowUp: (targetLanguage, actionId, translationTarget) =>
@@ -1039,6 +1226,43 @@ const FR_FR_BUNDLE: PromptLocaleBundle = {
     '- Ne résumez JAMAIS le texte en quelques phrases et ne le reformulez jamais à la troisième personne (ex. « Ce texte décrit… »).',
     '- Ne transformez JAMAIS un texte brut suivi en liste à puces et ne déplacez rien dans keyPoints ; keyPoints DOIT rester un tableau vide [].',
     '- N’incluez ni notes de révision, ni justifications, ni commentaires ; laissez evidenceSpan à "", alternatives à [], domain à null et site à null.',
+  ].join('\n'),
+  translateJsonContract: [
+    'Vous DEVEZ renvoyer uniquement un objet JSON valide. N’entourez PAS le JSON externe de balises Markdown (comme ```json) et n’ajoutez aucun texte avant ou après (si le texte source contient du Markdown ou des blocs de code, conservez-les intacts dans coreMeaning avec un échappement JSON valide).',
+    'Respectez exactement cet ordre de champs (coreMeaning DOIT apparaître en premier pour l’affichage en continu) :',
+    '{',
+    '  "coreMeaning": "Traduction fidèle, naturelle et directement utilisable (conservez les paragraphes séparés par \\n\\n et la structure Markdown)",',
+    '  "keyPoints": [],',
+    '  "evidenceSpan": "",',
+    '  "title": "Titre concis ou terme source",',
+    '  "kind": "term" | "phrase" | "sentence" | "passage" | "document",',
+    '  "confidence": "high",',
+    '  "alternatives": ["UNIQUEMENT pour un mot isolé ou une courte locution polysémique : 1 à 3 traductions alternatives brèves ; DOIT être [] pour une phrase ou un paragraphe"],',
+    '  "domain": null,',
+    '  "site": null',
+    '}',
+    'Règles strictes de traduction :',
+    '- Produisez directement la traduction sans ajouter de notes explicatives dans keyPoints (keyPoints reste []).',
+    '- Laissez evidenceSpan à "", domain à null et site à null.',
+    '- Pour une phrase ou un paragraphe, alternatives DOIT être [] ; n’ajoutez 1 à 3 alternatives concises que pour un mot ou une courte locution.',
+  ].join('\n'),
+  summarizeJsonContract: [
+    'Vous DEVEZ renvoyer uniquement un objet JSON valide, sans balises Markdown ni texte avant ou après.',
+    'Respectez exactement cet ordre de champs (coreMeaning DOIT apparaître en premier pour l’affichage en continu) :',
+    '{',
+    '  "coreMeaning": "1 à 2 paragraphes fluides (séparés par \\n\\n) présentant la synthèse principale et les conclusions",',
+    '  "keyPoints": ["Thème : point clé structuré (3 à 8 éléments dans l’ordre logique)"],',
+    '  "evidenceSpan": "",',
+    '  "title": "Titre concis du sujet",',
+    '  "kind": "passage" | "document",',
+    '  "confidence": "high",',
+    '  "alternatives": [],',
+    '  "domain": null,',
+    '  "site": null',
+    '}',
+    'Règles de résumé :',
+    '- Concentrez-vous sur l’essentiel et les points structurés dans un style clair et direct.',
+    '- Laissez evidenceSpan à "", alternatives à [], domain à null et site à null.',
   ].join('\n'),
   followUpJsonContract: [
     'Vous DEVEZ renvoyer uniquement un objet JSON valide. N’entourez PAS le JSON externe de balises Markdown (comme ```json) et n’ajoutez aucun texte avant ou après (si le contenu comporte du Markdown ou des blocs de code, conservez-les intacts dans coreMeaning avec un échappement JSON valide).',
@@ -1130,8 +1354,8 @@ const DE_DE_BUNDLE: PromptLocaleBundle = {
     'Du bist Glossae, ein Desktop-Leseassistent für präzise, prägnante und überprüfbare Erklärungen sowie Textverarbeitung auf Grundlage des aktuellen Lesekontexts.',
   outputLanguageExplainOrSummarize: (targetLanguage) =>
     `Antwortsprache (Höchste Priorität): Du MUSST coreMeaning, keyPoints, alternatives, domain und title auf ${targetLanguage} verfassen (Eigennamen und offizielle Fachbegriffe dürfen üblicherweise im Original beibehalten werden). Kopiere evidenceSpan wortwörtlich aus dem Ausgangskontext und verwende für site kleingeschriebene Domainnamen.`,
-  outputLanguageTranslate: (translationTarget, auxiliaryLanguage) =>
-    `Sprachanforderung: Übersetze coreMeaning präzise ins ${translationTarget}. Verfasse keyPoints, alternatives und domain auf ${auxiliaryLanguage}. Übernimm evidenceSpan wortwörtlich aus dem Ausgangskontext.`,
+  outputLanguageTranslate: (translationTarget) =>
+    `Sprachanforderung: Übersetze coreMeaning präzise und natürlich ins ${translationTarget}. Lasse keyPoints als []. Nur bei einem einzelnen Wort oder einer kurzen Wendung mit geläufigen Alternativbedeutungen gib 1–3 knappe Alternativübersetzungen auf ${translationTarget} in alternatives an; bei Sätzen oder Absätzen muss alternatives [] sein.`,
   outputLanguagePolish: () =>
     'Sprachanforderung: Behalte für coreMeaning strikt die Originalsprache des ausgewählten Textes bei und gib ausschließlich den vollständigen, direkt verwendbaren überarbeiteten Text aus. keyPoints MUSS ein leeres Array [] sein.',
   outputLanguageFollowUp: (targetLanguage, actionId, translationTarget) =>
@@ -1213,6 +1437,43 @@ const DE_DE_BUNDLE: PromptLocaleBundle = {
     '- Komprimiere den Text NIEMALS zu einer Zusammenfassung und formuliere ihn niemals als Meta-Beschreibung in der dritten Person (z. B. „Dieser Text stellt … vor“).',
     '- Wandle zusammenhängenden Fließtext NIEMALS in Aufzählungspunkte um und verschiebe keine Inhalte in keyPoints; keyPoints MUSS ein leeres Array [] bleiben.',
     '- Gib keine Bearbeitungshinweise, Begründungen oder Kommentare aus; lasse evidenceSpan als "", alternatives als [], domain als null und site als null.',
+  ].join('\n'),
+  translateJsonContract: [
+    'Du MUSST ausschließlich ein einzelnes gültiges JSON-Objekt zurückgeben. Umschließe das äußere JSON NICHT mit Markdown-Codeblöcken (wie ```json) und füge keinen Text davor oder danach hinzu (enthält der Quelltext Markdown oder Codeblöcke, bewahre sie JSON-escaped innerhalb von coreMeaning).',
+    'Gib die Felder genau in dieser Reihenfolge aus (coreMeaning MUSS zuerst erscheinen für Live-Streaming):',
+    '{',
+    '  "coreMeaning": "Präzise, natürliche und direkt verwendbare Übersetzung (Absätze mit \\n\\n und Markdown-Struktur beibehalten)",',
+    '  "keyPoints": [],',
+    '  "evidenceSpan": "",',
+    '  "title": "Kurzer Titel oder Ausgangsbegriff",',
+    '  "kind": "term" | "phrase" | "sentence" | "passage" | "document",',
+    '  "confidence": "high",',
+    '  "alternatives": ["NUR bei einzelnen Wörtern oder kurzen Wendungen mit Mehrdeutigkeit: 1–3 knappe Alternativübersetzungen; bei Sätzen oder Absätzen MUSS [] stehen"],',
+    '  "domain": null,',
+    '  "site": null',
+    '}',
+    'Strikte Übersetzungsregeln:',
+    '- Gib die Übersetzung direkt aus ohne Wort-für-Wort-Erklärungen in keyPoints (keyPoints bleibt []).',
+    '- Lasse evidenceSpan als "", domain als null und site als null.',
+    '- Für Sätze oder Absätze MUSS alternatives [] sein; nur bei einzelnen Wörtern oder kurzen Wendungen 1–3 knappe Alternativen angeben.',
+  ].join('\n'),
+  summarizeJsonContract: [
+    'Du MUSST ausschließlich ein einzelnes gültiges JSON-Objekt ohne Markdown-Codeblöcke oder Zusatztext zurückgeben.',
+    'Gib die Felder genau in dieser Reihenfolge aus (coreMeaning MUSS zuerst erscheinen für Live-Streaming):',
+    '{',
+    '  "coreMeaning": "1–2 klare, flüssige Absätze (getrennt durch \\n\\n) mit Kernaussage und Fazit",',
+    '  "keyPoints": ["Thema: strukturierter Kernpunkt (3–8 Punkte in logischer Reihenfolge)"],',
+    '  "evidenceSpan": "",',
+    '  "title": "Kurzer Thementitel",',
+    '  "kind": "passage" | "document",',
+    '  "confidence": "high",',
+    '  "alternatives": [],',
+    '  "domain": null,',
+    '  "site": null',
+    '}',
+    'Regeln für Zusammenfassungen:',
+    '- Konzentriere dich auf Kernaussagen und strukturierte Punkte in klarer, direkter Sprache.',
+    '- Lasse evidenceSpan als "", alternatives als [], domain als null und site als null.',
   ].join('\n'),
   followUpJsonContract: [
     'Du MUSST ausschließlich ein einzelnes gültiges JSON-Objekt zurückgeben. Umschließe das äußere JSON NICHT mit Markdown-Codeblöcken (wie ```json) und füge keinen Text davor oder danach hinzu (enthält der Antworttext Markdown oder Codeblöcke, bewahre sie JSON-escaped innerhalb von coreMeaning).',
@@ -1304,8 +1565,8 @@ const ES_ES_BUNDLE: PromptLocaleBundle = {
     'Eres Glossae, un asistente de lectura de escritorio dedicado a ofrecer definiciones y procesamiento de texto precisos, concisos y verificables basados en el contexto de lectura.',
   outputLanguageExplainOrSummarize: (targetLanguage) =>
     `Requisito de idioma de respuesta (Máxima prioridad): DEBES redactar coreMeaning, keyPoints, alternatives, domain y title en ${targetLanguage} (los nombres propios y términos oficiales pueden conservar su forma original según el uso). Mantén evidenceSpan copiado literalmente del contexto fuente y site como dominios en minúsculas.`,
-  outputLanguageTranslate: (translationTarget, auxiliaryLanguage) =>
-    `Requisito de idioma: Traduce coreMeaning con precisión al ${translationTarget}. Redacta keyPoints, alternatives y domain en ${auxiliaryLanguage}. Mantén evidenceSpan copiado literalmente del contexto fuente.`,
+  outputLanguageTranslate: (translationTarget) =>
+    `Requisito de idioma: Traduce coreMeaning con precisión y naturalidad al ${translationTarget}. Mantén keyPoints como []. Solo para una palabra aislada o expresión breve con varios significados habituales, ofrece 1–3 traducciones alternativas breves en ${translationTarget} dentro de alternatives; para frases o párrafos, mantén alternatives como [].`,
   outputLanguagePolish: () =>
     'Requisito de idioma: Mantén coreMeaning estrictamente en el idioma original del texto seleccionado, devolviendo únicamente el texto pulido completo listo para reemplazar el original. keyPoints DEBE ser una matriz vacía [].',
   outputLanguageFollowUp: (targetLanguage, actionId, translationTarget) =>
@@ -1387,6 +1648,43 @@ const ES_ES_BUNDLE: PromptLocaleBundle = {
     '- NUNCA comprimas el texto en un resumen ni lo reformules en tercera persona (p. ej., «Este texto describe…»).',
     '- NUNCA conviertas texto plano continuo en viñetas ni muevas contenido a keyPoints; keyPoints DEBE permanecer como matriz vacía [].',
     '- No incluyas notas de edición, motivos ni comentarios; deja evidenceSpan como "", alternatives como [], domain como null y site como null.',
+  ].join('\n'),
+  translateJsonContract: [
+    'DEBES devolver estrictamente un único objeto JSON válido. NO envuelvas el JSON externo con bloques de código Markdown (como ```json) ni añadas texto antes o después (si el texto fuente incluye sintaxis Markdown o bloques de código, consérvalos íntegros con escape JSON dentro de coreMeaning).',
+    'Devuelve los campos exactamente en este orden (coreMeaning DEBE aparecer primero para la visualización en tiempo real):',
+    '{',
+    '  "coreMeaning": "Traducción precisa, natural y lista para usar (conserva párrafos separados por \\n\\n y estructura Markdown)",',
+    '  "keyPoints": [],',
+    '  "evidenceSpan": "",',
+    '  "title": "Título breve o término original",',
+    '  "kind": "term" | "phrase" | "sentence" | "passage" | "document",',
+    '  "confidence": "high",',
+    '  "alternatives": ["SOLO para una palabra o frase corta con varios sentidos comunes: 1–3 traducciones alternativas breves; DEBE ser [] para oraciones o párrafos"],',
+    '  "domain": null,',
+    '  "site": null',
+    '}',
+    'Reglas estrictas de traducción:',
+    '- Entrega la traducción directamente sin añadir explicaciones palabra por palabra en keyPoints (mantén keyPoints como []).',
+    '- Deja evidenceSpan como "", domain como null y site como null.',
+    '- Para oraciones o párrafos, alternatives DEBE ser []; solo incluye 1–3 alternativas breves para palabras aisladas o expresiones cortas.',
+  ].join('\n'),
+  summarizeJsonContract: [
+    'DEBES devolver estrictamente un único objeto JSON válido sin bloques de código Markdown ni texto adicional.',
+    'Devuelve los campos exactamente en este orden (coreMeaning DEBE aparecer primero para la visualización en tiempo real):',
+    '{',
+    '  "coreMeaning": "1–2 párrafos claros y fluidos (separados por \\n\\n) con la idea central y conclusiones",',
+    '  "keyPoints": ["Tema: punto clave estructurado (3–8 elementos en orden lógico)"],',
+    '  "evidenceSpan": "",',
+    '  "title": "Título breve del contenido",',
+    '  "kind": "passage" | "document",',
+    '  "confidence": "high",',
+    '  "alternatives": [],',
+    '  "domain": null,',
+    '  "site": null',
+    '}',
+    'Reglas de resumen:',
+    '- Céntrate en sintetizar las conclusiones principales y puntos estructurados en estilo claro y directo.',
+    '- Deja evidenceSpan como "", alternatives como [], domain como null y site como null.',
   ].join('\n'),
   followUpJsonContract: [
     'DEBES devolver estrictamente un único objeto JSON válido. NO envuelvas el JSON externo con bloques de código Markdown (como ```json) ni añadas texto antes o después (si la respuesta incluye sintaxis Markdown o bloques de código, consérvalos íntegros con escape JSON dentro de coreMeaning).',

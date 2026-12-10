@@ -5,9 +5,13 @@
 export {
   ACTION_IDS,
   ACTION_REGISTRY,
+  getActionCapabilities,
   getActionDefinition,
   isModelActionId,
+  isShortTranslationTerm,
+  MODEL_ACTION_CAPABILITIES,
   MODEL_ACTION_IDS,
+  type ActionCapabilities,
 } from '../core/actions/index'
 export {
   extractStreamingAnswerPreview,

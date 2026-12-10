@@ -49,6 +49,18 @@ function formatWebSourcesBlock(
 
 export const MAX_FOLLOWUP_HISTORY_TURNS = 20
 
+function selectJsonContract(
+  bundle: PromptLocaleBundle,
+  actionId?: ModelActionId,
+  isFollowUp?: boolean,
+): string {
+  if (isFollowUp) return bundle.followUpJsonContract
+  if (actionId === 'polish') return bundle.polishJsonContract
+  if (actionId === 'translate') return bundle.translateJsonContract
+  if (actionId === 'summarize') return bundle.summarizeJsonContract
+  return bundle.jsonContract
+}
+
 function getActionInstruction(
   bundle: PromptLocaleBundle,
   actionId: ModelActionId,
@@ -204,11 +216,7 @@ export function buildActionPrompt(params: {
     isFollowUp,
   )
 
-  const jsonContract = isFollowUp
-    ? bundle.followUpJsonContract
-    : params.actionId === 'polish'
-      ? bundle.polishJsonContract
-      : bundle.jsonContract
+  const jsonContract = selectJsonContract(bundle, params.actionId, isFollowUp)
 
   const system = [
     bundle.roleAssistant,
@@ -368,7 +376,7 @@ export function buildSchemaRepairPrompt(
   messages: ProviderMessage[]
 } {
   const { bundle } = resolvePromptContext(answerLanguage)
-  const jsonContract = actionId === 'polish' ? bundle.polishJsonContract : bundle.jsonContract
+  const jsonContract = selectJsonContract(bundle, actionId, false)
   return {
     system: [bundle.schemaRepairSystemLead, jsonContract].join('\n\n'),
     messages: [
@@ -502,8 +510,7 @@ export function buildSegmentReducePrompt(params: {
 
   const reduceRole =
     params.actionId === 'polish' ? bundle.segmentReduceRolePolish : bundle.segmentReduceRole
-  const reduceContract =
-    params.actionId === 'polish' ? bundle.polishJsonContract : bundle.jsonContract
+  const reduceContract = selectJsonContract(bundle, params.actionId, false)
 
   const system = [
     reduceRole,
